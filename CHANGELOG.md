@@ -6,6 +6,12 @@ has actually been captured.
 
 ## Unreleased
 
+- The single-instance guard now takes an OS advisory lock instead of trusting
+  a pid file, so a lock left by a crash, an OOM kill or a reused pid no longer
+  refuses to start with "eterea is already running" when no eterea is running.
+  A stale file is reclaimed and rewritten; a second window while a real
+  instance holds the lock is still refused. Covered by unit tests and by
+  headless smoke checks for a stale pid, a live holder and release-after-exit.
 - Media and long-list memory is now bounded without changing the reading
   surface. Decoded images live in a byte-budgeted LRU cache (default 192 MiB,
   evicting off-screen images and dropping their request bookkeeping), are
