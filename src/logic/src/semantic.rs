@@ -60,16 +60,35 @@ pub fn reciprocal_rank_fusion(
     rank_constant: usize,
     limit: usize,
 ) -> Vec<(String, f32)> {
+    reciprocal_rank_fusion_weighted(keyword, semantic, rank_constant, 1.0, 1.0, limit)
+}
+
+/// Reciprocal rank fusion with a weight per side.
+///
+/// The semantic side is weighted above the keyword side in the app because a
+/// relaxed keyword query can match two common words and outrank a good vector
+/// neighbour; the keyword score remains a tie-breaker for exact matches.
+#[allow(clippy::too_many_arguments)]
+pub fn reciprocal_rank_fusion_weighted(
+    keyword: &[String],
+    semantic: &[String],
+    rank_constant: usize,
+    keyword_weight: f32,
+    semantic_weight: f32,
+    limit: usize,
+) -> Vec<(String, f32)> {
     if limit == 0 {
         return Vec::new();
     }
     let rank_constant = rank_constant.max(1);
     let mut scores: BTreeMap<&str, f32> = BTreeMap::new();
     for (rank, id) in keyword.iter().enumerate() {
-        *scores.entry(id.as_str()).or_insert(0.0) += 1.0 / (rank_constant + rank + 1) as f32;
+        *scores.entry(id.as_str()).or_insert(0.0) +=
+            keyword_weight / (rank_constant + rank + 1) as f32;
     }
     for (rank, id) in semantic.iter().enumerate() {
-        *scores.entry(id.as_str()).or_insert(0.0) += 1.0 / (rank_constant + rank + 1) as f32;
+        *scores.entry(id.as_str()).or_insert(0.0) +=
+            semantic_weight / (rank_constant + rank + 1) as f32;
     }
     let mut ranked: Vec<(String, f32)> = scores
         .into_iter()
@@ -88,7 +107,7 @@ pub fn reciprocal_rank_fusion(
 
 #[cfg(test)]
 mod tests {
-    use super::{dot, normalize, reciprocal_rank_fusion};
+    use super::{dot, normalize, reciprocal_rank_fusion, reciprocal_rank_fusion_weighted};
 
     fn ids(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
@@ -131,6 +150,12 @@ mod tests {
 
         let limited = reciprocal_rank_fusion(&keyword, &semantic, 60, 2);
         assert_eq!(limited.len(), 2);
+
+        // Weighting the semantic side lifts its first result over the keyword
+        // side's first result when they are otherwise tied.
+        let weighted = reciprocal_rank_fusion_weighted(&ids(&["a"]), &ids(&["b"]), 60, 1.0, 2.0, 2);
+        assert_eq!(weighted[0].0, "b");
+        assert!(weighted[0].1 > weighted[1].1);
     }
 
     #[test]

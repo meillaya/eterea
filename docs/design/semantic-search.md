@@ -1,15 +1,20 @@
 # Semantic search: proposal and measured utility
 
-Status: **backend foundation landed; embedder and desktop UI pending.**
-Schema v9 now carries `post_embeddings` and `embedding_queue` (with triggers on
+Status: **implemented behind the `semantic` feature; off in default builds.**
+Schema v9 carries `post_embeddings` and `embedding_queue` (with triggers on
 `bookmarks` and `quoted_tweets`), `Database` stores, loads and ranks vectors and
-fuses them with FTS5 through RRF, and `eterea-cli` exposes the path end to end
-(`embedding-status`, `embedding-import`, `embedding-search`, `hybrid-search`).
-What is not built is the embedder that fills the queue, the desktop toggle and
-paging. This document records what
-EmbeddingGemma 2 and two sibling local-first bookmark readers suggest for
-eterea, and what an experiment on the maintainer's 11,813-post live archive
-measured. It is the input to a go/no-go decision, not a release note.
+fuses them with FTS5 through RRF. The int4 ONNX text tower runs through ONNX
+Runtime in `src/backend/src/semantic_model.rs`; `eterea-cli embedding-index`
+fills the queue and `eterea-cli semantic-search` embeds a query and prints the
+hybrid ranking; the desktop shell built with `--features semantic` gains a
+`semantic search` palette toggle. Default builds do not compile the embedder
+and ship unchanged. Remaining work is an in-app model download and settings
+surface, facet-aware fusion, paging past the 200-candidate cap, and the
+multimodal encoders. The feature statically links ONNX Runtime: a release-fast
+desktop build grows from 36 MiB to 63 MiB, plus about 207 MB of model files.
+This document records what EmbeddingGemma 2 and two
+sibling local-first bookmark readers suggest for eterea, and what an experiment
+on the maintainer's 11,813-post live archive measured.
 
 ## Why consider it
 
@@ -79,18 +84,28 @@ throughput):
 | Text tower on disk, int4 | 174 MB (weights, graph and tokenizer) |
 | Query embedding, batch 1 | 18.7 ms mean, 20.1 ms p95 |
 | Bulk indexing | 17.0 docs/s at batch 8 |
-| Backfill of the live archive | about 11.6 min |
-| Backfill at 100k posts | about 1.6 hours |
+| Backfill of the live archive | about 11.6 min at the short-text benchmark; 25 min 33 s measured through the shipped pipeline |
+| Backfill at 100k posts | about 1.6 hours (extrapolated) |
 | Cosine scan, 11,813 x 768 float32 | 5.2 ms median, p95 10.0 |
 | Cosine scan, 100,000 x 768 float32 | 16.6 ms median, p95 22.0 |
 | RSS while loaded | about 250-300 MB |
 | Corpus shape | 61.3 tokens per post including the prefix |
 
 The ONNX graph already returns the pooled, projected and L2-normalised
-`sentence_embedding` (768d), so the Rust side is tokenize, run and store. Batch
-8 beats 16 and 32 on this kernel, and thread count matters more than batch size.
-An end-to-end hybrid query at 12k posts is therefore about 25 ms (19 ms encode,
-5 ms scan); at 100k it is about 40 ms.
+`sentence_embedding` (768d), so the Rust side is tokenize, run and store.
+
+The shipped pipeline measured on the same archive: `embedding-index` filled all
+11,813 bookmarks in **25 min 33 s (7.7 posts/s)** at batch 16, with the
+256-token cap and note/quote/tags text. That is slower than the short-text
+17 posts/s benchmark above because those documents were about 61 tokens; the
+long tail and the larger batches cost throughput. `semantic-search` (query
+encoding plus the fused ranking) measured **about 190 ms**, of which 19 ms is
+the query embedding: the first implementation reloads and decodes every vector
+from SQLite on each query, so the scan itself is a few milliseconds and the
+load dominates. Caching the vector matrix in the service is the obvious next
+optimisation; at 100k posts it becomes necessary, at 12k it is a sub-200 ms
+search that is acceptable for a submit-triggered search but not for
+search-as-you-type.
 
 The per-query comparison used the full float32 model against the app's FTS5
 baseline:

@@ -125,44 +125,53 @@ enum CommandItem {
     AddTagFilter,
     CheckAvailability,
     Trash,
+    #[cfg(feature = "semantic")]
+    SemanticSearch,
 }
 
-const COMMANDS: &[(&str, CommandItem)] = &[
-    ("feed", CommandItem::Feed),
-    ("favorites", CommandItem::Favorites),
-    ("unread", CommandItem::Unread),
-    ("authors", CommandItem::Authors),
-    ("topics", CommandItem::Topics),
-    ("graph", CommandItem::Graph),
-    ("calendar", CommandItem::Calendar),
-    ("import", CommandItem::Import),
-    ("history", CommandItem::History),
-    ("settings", CommandItem::Settings),
-    ("export", CommandItem::Export),
-    ("favorite", CommandItem::Favorite),
-    ("load media", CommandItem::LoadMedia),
-    ("copy link", CommandItem::CopyLink),
-    ("open on x", CommandItem::OpenOnX),
-    ("clear filter", CommandItem::ClearFilter),
-    ("reload", CommandItem::Reload),
-    ("repair media", CommandItem::RepairMedia),
-    ("cancel repair", CommandItem::CancelRepair),
-    ("backup now", CommandItem::BackupNow),
-    ("list backups", CommandItem::BackupList),
-    ("check integrity", CommandItem::IntegrityCheck),
-    ("restore backup", CommandItem::RestoreBackup),
-    ("restore last deleted", CommandItem::RestoreDeleted),
-    ("edit note", CommandItem::EditNote),
-    ("next unread", CommandItem::NextUnread),
-    ("rename tag", CommandItem::RenameTag),
-    ("prune tags", CommandItem::PruneTags),
-    ("save search", CommandItem::SaveSearch),
-    ("saved searches", CommandItem::SavedSearches),
-    ("add tag filter", CommandItem::AddTagFilter),
-    ("check availability", CommandItem::CheckAvailability),
-    ("trash", CommandItem::Trash),
-    ("retry media", CommandItem::RetryMedia),
-];
+static COMMANDS: std::sync::LazyLock<Vec<(&'static str, CommandItem)>> =
+    std::sync::LazyLock::new(|| {
+        #[allow(unused_mut)]
+        let mut commands = vec![
+            ("feed", CommandItem::Feed),
+            ("favorites", CommandItem::Favorites),
+            ("unread", CommandItem::Unread),
+            ("authors", CommandItem::Authors),
+            ("topics", CommandItem::Topics),
+            ("graph", CommandItem::Graph),
+            ("calendar", CommandItem::Calendar),
+            ("import", CommandItem::Import),
+            ("history", CommandItem::History),
+            ("settings", CommandItem::Settings),
+            ("export", CommandItem::Export),
+            ("favorite", CommandItem::Favorite),
+            ("load media", CommandItem::LoadMedia),
+            ("copy link", CommandItem::CopyLink),
+            ("open on x", CommandItem::OpenOnX),
+            ("clear filter", CommandItem::ClearFilter),
+            ("reload", CommandItem::Reload),
+            ("repair media", CommandItem::RepairMedia),
+            ("cancel repair", CommandItem::CancelRepair),
+            ("backup now", CommandItem::BackupNow),
+            ("list backups", CommandItem::BackupList),
+            ("check integrity", CommandItem::IntegrityCheck),
+            ("restore backup", CommandItem::RestoreBackup),
+            ("restore last deleted", CommandItem::RestoreDeleted),
+            ("edit note", CommandItem::EditNote),
+            ("next unread", CommandItem::NextUnread),
+            ("rename tag", CommandItem::RenameTag),
+            ("prune tags", CommandItem::PruneTags),
+            ("save search", CommandItem::SaveSearch),
+            ("saved searches", CommandItem::SavedSearches),
+            ("add tag filter", CommandItem::AddTagFilter),
+            ("check availability", CommandItem::CheckAvailability),
+            ("trash", CommandItem::Trash),
+            ("retry media", CommandItem::RetryMedia),
+        ];
+        #[cfg(feature = "semantic")]
+        commands.push(("semantic search", CommandItem::SemanticSearch));
+        commands
+    });
 
 enum InitResult {
     Ready(StoreHandle),
@@ -288,6 +297,9 @@ pub(crate) struct State {
     dark: Option<bool>,
     status: Option<Status>,
     feed_pending: bool,
+    /// Hybrid keyword + vector ranking for text queries (semantic feature).
+    #[cfg(feature = "semantic")]
+    semantic_search: bool,
     /// Whether the archive has feed posts past the ones loaded.
     feed_has_more: bool,
     /// Identity of the newest feed request; older replies are dropped so a
@@ -485,6 +497,8 @@ impl State {
             dark: None,
             status: None,
             feed_pending: false,
+            #[cfg(feature = "semantic")]
+            semantic_search: false,
             feed_has_more: false,
             feed_request: None,
             feed_scroll_offset: Live::new(0.0),
@@ -823,7 +837,8 @@ impl State {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-        self.feed_request = Some(store.feed(self.feed_query(0)));
+        let request = self.issue_feed(store, self.feed_query(0));
+        self.feed_request = Some(request);
         self.feed_pending = true;
     }
 
@@ -836,8 +851,23 @@ impl State {
             return;
         };
         let offset = self.posts.len();
-        self.feed_request = Some(store.feed(self.feed_query(offset)));
+        let request = self.issue_feed(store, self.feed_query(offset));
+        self.feed_request = Some(request);
         self.feed_pending = true;
+    }
+
+    /// Choose the plain or the semantic feed command for this query.
+    fn issue_feed(&self, store: &StoreHandle, query: BookmarkQuery) -> RequestId {
+        #[cfg(feature = "semantic")]
+        if self.semantic_search
+            && query
+                .query
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+        {
+            return store.semantic_feed(query);
+        }
+        store.feed(query)
     }
 
     /// Remember the route being left so the mouse back button can return to it.
@@ -1302,6 +1332,17 @@ impl State {
                 }
                 self.overlay = Overlay::SavedSearches;
                 self.saved_search_selected = 0;
+            }
+            #[cfg(feature = "semantic")]
+            CommandItem::SemanticSearch => {
+                self.semantic_search = !self.semantic_search;
+                let now = tx.clock();
+                if self.semantic_search {
+                    self.set_status("semantic search on (text queries)", now);
+                } else {
+                    self.set_status("semantic search off", now);
+                }
+                self.refresh_feed();
             }
             CommandItem::Trash => open_trash(self),
             CommandItem::CheckAvailability => {

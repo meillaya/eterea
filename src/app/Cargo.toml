@@ -9,6 +9,11 @@ license = "MIT"
 name = "eterea_app"
 path = "src/lib.rs"
 
+[features]
+default = []
+# Optional semantic search: pulls the ONNX embedder from eterea-core.
+semantic = ["eterea-core/semantic"]
+
 [dependencies]
 eterea-core = { path = "../backend" }
 eterea-media = { path = "../media" }

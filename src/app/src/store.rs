@@ -75,6 +75,10 @@ impl From<anyhow::Error> for StoreError {
 #[derive(Debug, Clone)]
 pub enum Command {
     Feed(BookmarkQuery),
+    /// Same as [`Command::Feed`], but the text query is ranked by the semantic
+    /// index as well as FTS5. Only compiled with the `semantic` feature.
+    #[cfg(feature = "semantic")]
+    SemanticFeed(BookmarkQuery),
     Detail(String),
     Thread(String),
     ToggleFavorite(String),
@@ -504,6 +508,11 @@ impl StoreHandle {
         self.issue(Command::Feed(query))
     }
 
+    #[cfg(feature = "semantic")]
+    pub fn semantic_feed(&self, query: BookmarkQuery) -> RequestId {
+        self.issue(Command::SemanticFeed(query))
+    }
+
     pub fn thread(&self, bookmark_id: impl Into<String>) -> RequestId {
         self.issue(Command::Thread(bookmark_id.into()))
     }
@@ -802,6 +811,11 @@ fn dispatch(services: &mut AppServices, request: Request) -> Response {
         Command::Feed(query) => Response::Feed {
             id,
             result: services.query_bookmarks(&query).map_err(StoreError::from),
+        },
+        #[cfg(feature = "semantic")]
+        Command::SemanticFeed(query) => Response::Feed {
+            id,
+            result: services.semantic_page(&query).map_err(StoreError::from),
         },
         Command::Thread(bookmark_id) => Response::Thread {
             id,

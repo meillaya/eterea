@@ -69,93 +69,47 @@ cargo-gc compacts the rest at the cost of a full rebuild.
 
 ## Semantic index (experimental)
 
-Schema v9 can store and rank precomputed embeddings, but no model runtime ships
-in the app yet. The CLI path is the way to exercise it, on a copy of an archive
-(`ETEREA_DB`):
+The semantic index is an optional build. The default build does not compile the
+ONNX embedder, so nothing changes for readers who do not turn it on.
 
 ```bash
-cp ~/.local/share/eterea/bookmarks.db /tmp/eterea-copy.db
+# build the CLI with the embedder
+cargo build -p eterea-core --features semantic --bin eterea-cli
+
+# build the desktop shell with the palette toggle
+cargo build -p eterea-desktop --features semantic
+```
+
+The feature statically links ONNX Runtime: a release-fast desktop build grows
+from 36 MiB to 63 MiB, and the model files add about 207 MB on disk. Builds
+with the feature need network access for the ONNX Runtime binary the first time.
+
+
+The model is not downloaded automatically. Put the int4 text tower and the
+tokenizer under `<cache dir>/eterea/models/embeddinggemma-2-onnx/`, or point
+`ETEREA_EMBED_MODEL` and `ETEREA_EMBED_TOKENIZER` at them:
+
+```bash
+base=https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/main
+dir="${XDG_CACHE_HOME:-$HOME/.cache}/eterea/models/embeddinggemma-2-onnx"
+mkdir -p "$dir/onnx"
+curl -L -o "$dir/onnx/model_q4.onnx" "$base/onnx/model_q4.onnx"
+curl -L -o "$dir/onnx/model_q4.onnx_data" "$base/onnx/model_q4.onnx_data"
+curl -L -o "$dir/tokenizer.json" "$base/tokenizer.json"
+```
+
+Fill the queue (about 25 minutes for 11.8k posts on the reference host) and
+search. `ETEREA_DB` points the CLI at a copy, matching the rest of the CLI:
+
+```bash
 export ETEREA_DB=/tmp/eterea-copy.db
-eterea-cli embedding-status semantic-256
-eterea-cli embedding-import semantic-256 vectors.jsonl
-eterea-cli hybrid-search semantic-256 query.json "search words"
+eterea-cli embedding-index --limit 500      # fill up to 500 queued posts
+eterea-cli embedding-status
+eterea-cli semantic-search how to learn japanese
 ```
 
-The design, measured costs and the remaining model work are in
+In the desktop shell built with `--features semantic`, the command palette gains
+`semantic search`, which toggles hybrid ranking for text queries; a filtered
+feed (tag, author, date, favorites, unread, media) keeps the keyword path. The
+design, measured costs and the remaining gaps are in
 [`docs/design/semantic-search.md`](design/semantic-search.md).
-
-`verification/kani` and `verification/miri` are standalone crates with their own
-lockfiles and are intentionally not workspace members. Run them through the
-scripts above or `scripts/verify/ci.sh`.
-
-Formatting and clippy require rustfmt and clippy in the active toolchain. This
-host's rustup-free toolchain does not include them; devenv's toolchain does.
-
-## Live checks
-
-Run the app on a graphical session and check:
-
-- the window opens decorated at 1280x820 and resizes to the 960x640 minimum
-- an empty data directory shows the onboarding state and a real file picker
-- CSV, JSON and X archive imports preview before writing and skip duplicates
-- search filters while typing; Enter opens the first result
-- `j`/`k`, `Enter`, `Esc`, `/`, `:`, `?`, `f`, `c`, `o`, `m` and `Space` work
-- author and tag filters return to the feed and clear with `Esc`
-- the graph and calendar routes use the archive data
-- light, dark and text-size choices survive a restart
-- remote images stay hidden until `m`, and images open in the lightbox
-- video downloads through the app and plays with the system `ffmpeg`
-
-## Test-only switches
-
-These environment variables exist for headless captures and tests; they are not
-user settings:
-
-| Variable | Effect |
-|:---|:---|
-| `ETEREA_DEMO=1` | Use the local eight-post deck and bundle assets; no database or network. |
-| `ETEREA_ROUTE=feed\|authors\|topics\|graph\|calendar\|import\|settings\|detail` | Start on a route. |
-| `ETEREA_SELECTED=N` | Select a feed index after the first page loads. |
-| `ETEREA_PLAY=1` | Start the selected post's video after the feed arrives. |
-| `ETEREA_MEMORY_LOG=1` | Print `eterea: memory image_cache_bytes=… image_cache_slots=… image_cache_pending=… image_cache_evictions=…` to stderr about once a second. |
-| `ETEREA_IMAGE_BUDGET_MB=N` | Override the decoded-image budget (default 192 MiB, clamped 16–1024). |
-| `ETEREA_DEMO_STRESS_ROWS=N` | With `ETEREA_DEMO=1`, repeat the demo deck N times; `ETEREA_DEMO_STRESS_MEDIA=1` also gives every row unique media/avatar keys mapped to the same bundled assets. Test-only memory-harness switches. |
-| `ETEREA_STRESS_SCROLL_TO=N` | Walk the feed selection to row N one step per 100 ms, loading pages, so a windowed memory run has a deterministic deep scroll. |
-| `ETEREA_TEST_CLEAR_CACHE_AT=SECONDS` | Run the Settings "clear cache" action once at that app-clock time, so the memory harness can measure recovery. |
-| `ETEREA_IMPORT=PATH` | Preview a file without opening the picker. |
-| `ETEREA_DB=PATH` | Open a specific SQLite database instead of the platform default. |
-| `ETEREA_CONFIG_DIR=PATH` | Keep `settings.json` in a test directory. |
-
-Headless rendering needs a Vulkan adapter. Without a GPU, Mesa lavapipe works:
-
-```bash
-export VK_ICD_FILENAMES=/nix/store/1vkzwrp4ny20iljfnv9valq0bfn8czlv-mesa-26.2.3/share/vulkan/icd.d/lvp_icd.x86_64.json
-export LD_LIBRARY_PATH=/nix/store/1vkzwrp4ny20iljfnv9valq0bfn8czlv-mesa-26.2.3/lib
-```
-
-## UI captures
-
-The Rune compositor can render without a window:
-
-```bash
-.work/rune-spike/target/debug/eterea \
-  --snap docs/assets/previews/feed-light.png \
-  --theme light --size 1280x820 --at 2
-```
-
-Scenes are listed with `--list-scenes`. The headless UI harness runs the full
-scene and route matrix; see
-[`verification/ui-harness.md`](verification/ui-harness.md).
-
-## Build storage
-
-The workspace carries an `.mbx.toml` policy for
-[mbx](https://mr-boxington.jdx.dev). With mbx installed:
-
-```bash
-mbx build -p eterea-desktop --release
-mbx stats
-```
-
-Do not commit machine-specific mbx paths or cache budgets. The repository policy
-contains only workspace-wide build settings.

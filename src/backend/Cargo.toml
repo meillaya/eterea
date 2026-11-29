@@ -17,7 +17,18 @@ path = "src/main.rs"
 name = "migrate"
 path = "../../scripts/migrate.rs"
 
+[features]
+default = []
+# Optional local embedding model (ONNX) used by the semantic index. The
+# default build does not compile it: it downloads a matching ONNX Runtime at
+# build time and needs the model files at runtime.
+semantic = ["dep:ort", "dep:tokenizers"]
+
 [dependencies]
+# Optional semantic-index inference; not built unless `--features semantic`.
+ort = { version = "2.0.0-rc.15", features = ["download-binaries"], optional = true }
+tokenizers = { version = "0.23.2", optional = true }
+
 # Pure domain logic (URL classification, video variant selection, color validation)
 eterea-logic = { path = "../logic" }
 

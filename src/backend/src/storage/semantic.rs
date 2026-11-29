@@ -18,6 +18,11 @@ use eterea_logic::semantic as vectors;
 use rusqlite::params;
 use tracing::warn;
 
+/// How much more the vector ranking counts than the relaxed keyword ranking in
+/// the fused order. Exact keyword matches still contribute as a tie-breaker.
+const SEMANTIC_WEIGHT: f32 = 2.0;
+/// Name stored with vectors produced by the shipped embedder.
+pub const DEFAULT_MODEL: &str = "embeddinggemma-2-int4-768d-v1";
 /// Reciprocal-rank-fusion constant, matching the semantic-search proposal.
 pub const RRF_RANK_CONSTANT: usize = 60;
 /// Candidates taken from each side before fusion.
@@ -183,6 +188,17 @@ impl Database {
         Ok(ids)
     }
 
+    /// Hydrated bookmarks for a ranked id list, preserving that order.
+    pub fn bookmarks_by_ids(&self, ids: &[String]) -> Result<Vec<crate::models::Bookmark>> {
+        let mut bookmarks = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(bookmark) = self.get_bookmark(id)? {
+                bookmarks.push(bookmark);
+            }
+        }
+        Ok(bookmarks)
+    }
+
     /// Fuse the keyword ranking and the vector ranking with RRF.
     ///
     /// Both sides are taken over the same archive; facet filters are the
@@ -194,18 +210,35 @@ impl Database {
         query_vector: &[f32],
         limit: usize,
     ) -> Result<Vec<String>> {
+        Ok(self
+            .hybrid_search_scored(query, model, query_vector, limit)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    /// The fused ranking with its RRF scores, for callers that show them.
+    pub fn hybrid_search_scored(
+        &self,
+        query: &str,
+        model: &str,
+        query_vector: &[f32],
+        limit: usize,
+    ) -> Result<Vec<(String, f32)>> {
         let keyword = self.keyword_ids(query, HYBRID_CANDIDATES)?;
         let semantic: Vec<String> = self
             .vector_search(model, query_vector, HYBRID_CANDIDATES)?
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        Ok(
-            vectors::reciprocal_rank_fusion(&keyword, &semantic, RRF_RANK_CONSTANT, limit)
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect(),
-        )
+        Ok(vectors::reciprocal_rank_fusion_weighted(
+            &keyword,
+            &semantic,
+            RRF_RANK_CONSTANT,
+            1.0,
+            SEMANTIC_WEIGHT,
+            limit,
+        ))
     }
 
     /// Drop every vector (for example after a model change) and queue the whole

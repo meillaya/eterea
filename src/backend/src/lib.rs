@@ -7,6 +7,8 @@ pub mod error;
 pub mod ingestion;
 pub mod models;
 pub mod search;
+#[cfg(feature = "semantic")]
+pub mod semantic_model;
 pub mod storage;
 
 pub use error::{Error, Result};
@@ -19,4 +21,5 @@ pub use models::{
 pub use storage::{
     BackupInfo, BookmarkQuery, BookmarkSelection, Database, ExportFormat, ExportRequest,
     ExportScope, ExportSummary, IntegrityReport, RestoreSummary, TagRenameReport, TagSuggestion,
+    DEFAULT_MODEL,
 };

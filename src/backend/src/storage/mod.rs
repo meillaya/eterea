@@ -40,6 +40,7 @@ pub use queries::{AuthorStats, BookmarkStats};
 pub use query::{
     BookmarkQuery, BookmarkSelection, ExportFormat, ExportRequest, ExportScope, ExportSummary,
 };
+pub use semantic::DEFAULT_MODEL;
 pub use tag_management::{TagRenameReport, TagSuggestion};
 pub use trash::{TrashEntry, TRASH_LIMIT};
 pub use writes::{BatchImportOutcome, FileImportOutcome};

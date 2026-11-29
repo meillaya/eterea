@@ -11,6 +11,8 @@ mod import_preview;
 mod mutations;
 mod query;
 mod saved_searches;
+#[cfg(feature = "semantic")]
+mod semantic;
 
 #[cfg(test)]
 mod tests;
@@ -20,6 +22,10 @@ pub struct AppServices {
     /// Path of the file-backed archive, when there is one; backups and restore
     /// need it. In-memory archives (tests/previews) leave this `None`.
     db_path: Option<PathBuf>,
+    /// Loaded lazily on the first semantic query; the model is large, so a
+    /// reader who never turns semantic search on never pays for it.
+    #[cfg(feature = "semantic")]
+    embedder: std::sync::Mutex<Option<eterea_core::semantic_model::Embedder>>,
 }
 
 impl AppServices {
@@ -29,6 +35,8 @@ impl AppServices {
         Ok(Self {
             db,
             db_path: Some(path),
+            #[cfg(feature = "semantic")]
+            embedder: std::sync::Mutex::new(None),
         })
     }
 
@@ -38,12 +46,19 @@ impl AppServices {
         Ok(Self {
             db,
             db_path: Some(path.to_path_buf()),
+            #[cfg(feature = "semantic")]
+            embedder: std::sync::Mutex::new(None),
         })
     }
 
     pub fn open_memory() -> Result<Self> {
         let db = Database::open_memory().context("failed to open in-memory database")?;
-        Ok(Self { db, db_path: None })
+        Ok(Self {
+            db,
+            db_path: None,
+            #[cfg(feature = "semantic")]
+            embedder: std::sync::Mutex::new(None),
+        })
     }
 
     /// Write a consistent manual copy of the archive beside the database.

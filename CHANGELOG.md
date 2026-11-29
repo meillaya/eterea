@@ -6,6 +6,23 @@ has actually been captured.
 
 ## Unreleased
 
+- Optional semantic search now has its runtime. Building with `--features
+  semantic` compiles the int4 ONNX text tower of EmbeddingGemma 2 through ONNX
+  Runtime (`src/backend/src/semantic_model.rs`: 768 dimensions, task prefixes,
+  empty modality inputs), `eterea-cli embedding-index` fills the queue, and
+  `eterea-cli semantic-search` embeds a query and prints the fused ranking. The
+  desktop shell built with the feature gains a `semantic search` palette toggle
+  that switches text queries to hybrid ranking; a feed with other filters keeps
+  the keyword path. The fusion weights the vector side 2:1 over the relaxed
+  keyword side, because two common words could otherwise outrank a good
+  semantic neighbour. Measured on the 11,813-post archive: full indexing
+  25 min 33 s at batch 16 (batch 8 measured 9.3 posts/s on a sample, which is
+  the CLI default), and a semantic query about 190 ms, mostly reloading vectors
+  from SQLite; caching the matrix is the next optimisation. Model files are not
+  downloaded automatically: `docs/development.md` has the paths and
+  `ETEREA_EMBED_MODEL`/`ETEREA_EMBED_TOKENIZER`, and
+  `docs/design/semantic-search.md` has the measurements. Default builds are
+  unchanged and do not compile ONNX Runtime.
 - The archive schema is now v9, with the storage half of the optional semantic
   index: `post_embeddings` holds one vector per bookmark keyed by model name,
   `embedding_queue` is kept fed by triggers on bookmark and quoted-post text,

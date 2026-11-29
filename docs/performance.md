@@ -62,6 +62,26 @@ cargo build --profile release-fast -p eterea-desktop
 target/release-fast/eterea
 ```
 
+## Semantic index (optional feature)
+
+Built with `--features semantic`; default builds omit it. Measured on the
+reference host on 2026-11-29 with the int4 ONNX text tower:
+
+| Measurement | Result |
+|:---|--:|
+| Full archive indexing, batch 16 | 11,813 posts in 25 min 33 s (7.7 posts/s) |
+| Batch sweep sample, 160 posts | 9.3 posts/s at batch 8, 6.9 posts/s at batch 16 |
+| Semantic query (embed + fused ranking) | about 190 ms, of which 19 ms is query embedding |
+| Vector storage, 768d f32 | 36.3 MB for 11,813 posts |
+| Release-fast desktop binary | 36 MiB without, 63 MiB with the feature |
+| Model files | about 207 MB on disk |
+
+The query cost is dominated by reloading and decoding the vector BLOBs from
+SQLite on each search; the dot-product scan itself is a few milliseconds.
+Caching the matrix in a service is the next optimisation and is required before
+100k posts. The measured results and ranking trade-offs are in
+[`docs/design/semantic-search.md`](design/semantic-search.md).
+
 ## Cargo build space
 
 The workspace runs Cargo through [cargo-gc](https://github.com/leostera/cargo-gc):
