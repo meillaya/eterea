@@ -6,6 +6,18 @@ has actually been captured.
 
 ## Unreleased
 
+- Build space is now bounded instead of growing with every configuration that
+  has ever been built. The workspace adopts
+  [cargo-gc](https://github.com/leostera/cargo-gc) (`.cargo/config.toml`:
+  `keep = 4`, `max-size = 12G` per profile) and `scripts/buildspace.sh` to
+  report, preview and reclaim it. On the development host the accumulated
+  `target/` was 20.7 GiB for a project whose clean debug and release build is
+  5.2 GiB; the first collection passes removed 3.1 GiB of attributable stale
+  units and one `cargo clean` plus rebuild compacted the rest. A clean debug
+  build takes 2 min 01 s, a clean release build 5 min 44 s, an app-file rebuild
+  1.8-2.5 s, and `target/` stays at 5.2-5.3 GiB across repeated builds. The
+  no-op overhead of the wrapper is about 20 ms. Measurements and reproduce
+  commands are in `docs/performance.md`.
 - The single-instance guard now takes an OS advisory lock instead of trusting
   a pid file, so a lock left by a crash, an OOM kill or a reused pid no longer
   refuses to start with "eterea is already running" when no eterea is running.

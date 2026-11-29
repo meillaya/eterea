@@ -46,6 +46,24 @@ bash scripts/verify/all.sh --strict --fast
 FUZZ_TIME=10 bash scripts/verify/fuzz.sh
 ```
 
+Run Cargo through [cargo-gc](https://github.com/leostera/cargo-gc) when you
+build repeatedly: `cargo gc build` and `cargo gc test` behave like the plain
+commands, then collect the artifacts that no recent build can use, so `target/`
+stays near the size of one build. The workspace policy is in
+`.cargo/config.toml`, and `scripts/buildspace.sh` reports the space, previews a
+collection and reclaims it. The measurements are in
+[`docs/performance.md`](performance.md#cargo-build-space). cargo-gc is not the
+crates.io package of that name:
+
+```bash
+cargo install --git https://github.com/leostera/cargo-gc --locked
+devenv shell -- cargo gc build -p eterea-desktop
+```
+
+If `target/` predates cargo-gc, `scripts/buildspace.sh --dry-run` shows what a
+collection would remove; one `cargo clean` followed by a rebuild through
+cargo-gc compacts the rest at the cost of a full rebuild.
+
 `verification/kani` and `verification/miri` are standalone crates with their own
 lockfiles and are intentionally not workspace members. Run them through the
 scripts above or `scripts/verify/ci.sh`.

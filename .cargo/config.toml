@@ -1,0 +1,17 @@
+# cargo-gc keeps ./target near the size of one build instead of growing with
+# every commit that gets built. `cargo gc <command>` runs the command unchanged
+# and then collects the artifacts no recent build of the current Cargo.lock and
+# toolchain can use. Plain `cargo` ignores this section; the workspace documents
+# the command in docs/development.md and measures it in docs/performance.md.
+#
+# cargo-gc is not the crates.io package of that name. Install a release or
+# `cargo install --git https://github.com/leostera/cargo-gc --locked`.
+
+[gc]
+# Keep four generations of a build unit, so switching back to a branch built a
+# few commits ago does not force a rebuild. Machine-wide budgets live in
+# ~/.cargo/config.toml, not here.
+keep = 4
+# Soft ceiling per profile directory (target/debug, target/release, ...): the
+# oldest generations go first, and the newest build is never collected.
+max-size = "12G"

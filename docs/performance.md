@@ -34,6 +34,49 @@ build restores matching outputs from the store, so the target is rebuilt from
 cache rather than from scratch. Machine-specific cache budgets stay in the
 user's global mbx configuration; the repository only carries workspace policy.
 
+## Cargo build space
+
+The workspace runs Cargo through [cargo-gc](https://github.com/leostera/cargo-gc):
+`cargo gc <command>` runs the command unchanged, then collects the build
+artifacts that the current `Cargo.lock` and toolchain cannot use and that no
+recent generation of builds touched. It only ever costs a rebuild: Cargo
+rebuilds what is missing, and the newest build is never collected. The
+workspace policy is in `.cargo/config.toml` (`keep = 4`, `max-size = "12G"` per
+profile directory), and `scripts/buildspace.sh` reports use, previews a
+collection and reclaims. Plain `cargo` ignores the `[gc]` section.
+
+Measured on the reference host with cargo-gc 0.1 on 2026-11-29:
+
+| Measurement | Result |
+|:---|:---|
+| Legacy `target/` before cargo-gc | 22-23 GiB on disk; `cargo clean` then removed 20.7 GiB (39,894 files) |
+| First `cargo gc build` (debug) | collected 2.0 GiB of stale units (446 units) |
+| First `cargo gc build --release` | collected 1.1 GiB of stale units (461 units) |
+| Clean debug build through cargo-gc | 2 min 01 s, `target/debug` 3.9 GiB |
+| Clean release build through cargo-gc | 5 min 44 s, `target/release` 1.3 GiB (5.2 GiB total; captured while an unrelated CPU-heavy install ran, so this is an upper bound — the mbx table above measures 4 min 14 s for an uncontended release build) |
+| Rebuild after touching `src/desktop/src/app.rs` | 1.8-2.5 s; `target/` stayed at 5.2-5.3 GiB across repeated builds |
+| No-op build overhead | 0.18-0.19 s plain Cargo vs 0.20-0.21 s through cargo-gc |
+
+The 20.7 GiB had accumulated for a project whose whole debug and release build
+is 5.2 GiB: stale `eterea` test binaries (several 400-700 MiB each), two earlier
+`librune` rlibs of 405 MiB each, and incremental caches for crates that no
+longer existed. cargo-gc collected the units it could attribute; the rest was
+only reachable with one `cargo clean`. That one-time compaction costs a full
+rebuild; after it, the directory is bounded by the policy above rather than by
+how many configurations have ever been built.
+
+```bash
+# cargo-gc is not the crates.io package of that name.
+cargo install --git https://github.com/leostera/cargo-gc --locked
+
+scripts/buildspace.sh                 # report target and scratch use
+scripts/buildspace.sh --dry-run       # preview what would be collected
+scripts/buildspace.sh --reclaim       # collect it
+
+devenv shell -- cargo gc build -p eterea-desktop --release
+devenv shell -- cargo gc test --workspace
+```
+
 ## Headless render
 
 Rune's headless compositor with Mesa lavapipe reports its own frame timings.
