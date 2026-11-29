@@ -63,7 +63,31 @@ Measured cost (this host, 8 CPU threads, float32):
 | Index size, 256d int8 | 3.0 MB |
 | Model download, BF16 | 1.5 GB (740M parameters) |
 
-What the per-query comparison showed:
+The full checkpoint is not what a release would ship. A second measurement
+on the same host used an ONNX int4 export of the text tower (ONNX Runtime
+1.32, CPU execution provider, 8 intra-op threads; 16 threads halved
+throughput):
+
+| Measurement | Result |
+|:---|--:|
+| Text tower on disk, int4 | 174 MB (weights, graph and tokenizer) |
+| Query embedding, batch 1 | 18.7 ms mean, 20.1 ms p95 |
+| Bulk indexing | 17.0 docs/s at batch 8 |
+| Backfill of the live archive | about 11.6 min |
+| Backfill at 100k posts | about 1.6 hours |
+| Cosine scan, 11,813 x 768 float32 | 5.2 ms median, p95 10.0 |
+| Cosine scan, 100,000 x 768 float32 | 16.6 ms median, p95 22.0 |
+| RSS while loaded | about 250-300 MB |
+| Corpus shape | 61.3 tokens per post including the prefix |
+
+The ONNX graph already returns the pooled, projected and L2-normalised
+`sentence_embedding` (768d), so the Rust side is tokenize, run and store. Batch
+8 beats 16 and 32 on this kernel, and thread count matters more than batch size.
+An end-to-end hybrid query at 12k posts is therefore about 25 ms (19 ms encode,
+5 ms scan); at 100k it is about 40 ms.
+
+The per-query comparison used the full float32 model against the app's FTS5
+baseline:
 
 - **Six of the ten natural-language queries returned nothing from FTS5** because
   the current grammar requires every typed term and its prefix to be present:
@@ -88,11 +112,12 @@ What the per-query comparison showed:
 ## Verdict
 
 - **Text semantic search is worth prototyping**, as an opt-in index, not a
-  default. Storage at 256 dimensions is 12 MB for the live archive, query cost
-  is about 65 ms on CPU, and the hybrid ranking is strictly additive. The cost
-  is the model: 1.5 GB on disk and a one-time indexing pass of about 17 minutes
-  for 11.8k posts. A 270M text-only export (ONNX int8 or GGUF) is the deployment
-  candidate; the full multimodal checkpoint is not.
+  default. The deployment shape is the int4 ONNX text tower: 174 MB on disk,
+  about 19 ms per query, about 12 minutes to index the live archive, and 36 MB
+  of vectors at 768 dimensions. Keep 768 dimensions rather than the 256d MRL
+  truncation: the 24 MB saved is not worth the accuracy loss now that the model
+  fits on disk. The full BF16 multimodal checkpoint (1.5 GB plus a second vision
+  graph) is not the first target.
 - **Do not make it the default search.** FTS5 is exact, instant, dependency-free
   and already ships. Semantic results are worse at returning the post a reader
   can name from memory, and a false-positive "similar" result undermines trust
@@ -109,31 +134,50 @@ What the per-query comparison showed:
    The model is never downloaded automatically. A settings action explains the
    size, asks for the download, and stores the model under the platform cache
    directory with a checksum.
-2. Schema v9: `bookmark_embeddings(bookmark_id TEXT PRIMARY KEY, model TEXT,
-   dim INTEGER, vector BLOB NOT NULL, indexed_at INTEGER)` with the model id and
-   dimension recorded so a model change re-indexes instead of mixing spaces.
-   Vectors are 256d normalised `f32` (12 MB at 11.8k) or `i8` (3 MB); start
-   with `f32`, keep `i8` as a storage decision once the model choice is fixed.
-3. A background indexer, progress in the existing status line, resumable:
-   only posts without an embedding for the current model are encoded; deletes
-   cascade (the FK does it). Index only text fields that search already covers.
+2. Schema v9 keeps vectors in a side table, not on `bookmarks`, so imports and
+   backups do not carry them and a model change can drop them:
+   `post_embeddings(bookmark_id TEXT PRIMARY KEY REFERENCES bookmarks(id) ON
+   DELETE CASCADE, model TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT
+   NULL)` plus `embedding_queue(bookmark_id TEXT PRIMARY KEY, queued_at INTEGER
+   NOT NULL)`. Vectors are 768d normalised `f32` (36.3 MB at 11.8k, 307 MB at
+   100k). Triggers on `bookmarks` and `quoted_tweets` enqueue the id, which
+   reuses the pattern that already keeps FTS5 in sync and makes the queue the
+   cursor; a version string in `model` invalidates every vector on a model
+   change.
+3. A background indexer in the existing store actor: drain the queue in batches
+   of 8, write vectors, delete queue rows, show progress in the status line.
+   Pause on hidden/idle; deletes cascade. Index only the text fields search
+   already covers, one vector per post rather than one per field.
 4. Query path: keep the FTS5 path as the fast/primary; when the reader enables
    semantic search or types `emb:`, encode the query, run the brute-force cosine
-   scan (1-2 ms at this scale), and fuse with RRF (k = 60) before the existing
-   paging. The `emb:` operator from Xray composes with the query syntax added in the same
-   change: `emb:"daily sketch practice" author:ada`.
+   scan (5 ms at this scale), and fuse the union of FTS5 `bm25` top-200 and
+   vector top-200 with RRF (k = 60). Apply tag/author/date/favorite facets in SQL
+   before the union, and materialise the ranked `(score, id)` list per query so
+   paging stays deterministic. The `emb:` operator from Xray composes with the
+   query syntax added in the same change:
+   `emb:"daily sketch practice" author:ada`.
 5. A minimum-similarity floor so a query with no semantically close post shows
-   "no matches" rather than the least-bad ten; Xray makes this a setting and
-   this design should too.
+   "no matches" rather than the least-bad ten. Do not copy Xray's 0.76: that
+   value belongs to Qwen3-Embedding-0.6B and will not transfer to this model's
+   score distribution. Calibrate on this archive (about 20 queries against 200
+   random posts, take the elbow of the histogram) and keep the value in
+   settings, with a debug overlay while tuning.
 6. Explainability: a result card that came only from the semantic side says so
    (or at least does not claim a text match); highlight terms only on text hits.
 
 ## Open questions
 
-- Which runtime: `ort` (ONNX Runtime, a dynamic library next to the binary) vs
-  llama.cpp's embedding path vs `candle` (pure Rust, but Gemma 4 support is
-  young). The ONNX community export `onnx-community/embeddinggemma-2-ONNX`
-  exists; the text-only subset and int8 quantization need validation.
+- The runtime is chosen: `ort` with an int4 ONNX export. The open packaging
+  question is how it meets Nix — `load-dynamic` against a nixpkgs
+  `onnxruntime`, or a vendored shared library beside the release tarball's
+  `lib/`. Both are testable; neither is prototyped.
+- int4 quality on this archive is unmeasured. The published delta is small
+  (about 0.4 MTEB points), but the archive's own recall should be checked
+  before the quantization is accepted.
+- Vision, later: key image vectors to `media.id`, never to a cache path (the
+  media cache evicts by design), skip avatars and posters, and only walk images
+  that were actually fetched. Only 409 of the 12,084 image rows carry alt text,
+  which is the gap image embeddings would close.
 - License and redistribution: the model card serves Apache-2.0; the app ships
   without the model either way, and the download screen must say the licence.
 - Re-indexing cost after a model update: acceptable at 20 minutes per 12k posts,
