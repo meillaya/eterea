@@ -6,6 +6,17 @@ has actually been captured.
 
 ## Unreleased
 
+- The search field now accepts a small additive query syntax, learned from
+  readers of similar local archives: `"a phrase"` matches phrase occurrences,
+  `-term` excludes, `OR` (or `|`) matches either side, and `field:value`
+  restricts a term to one indexed column (`text:`/`body:`, `note:`, `author:`
+  for handle or display name, `tag:`, `quote:`, `alt:`, `link:`/`url:`). Bare
+  terms keep the previous prefix-match and AND behaviour, and an unknown prefix
+  such as `12:30` stays a literal term instead of becoming a syntax error. The
+  translation lives in `src/backend/src/search/query_syntax.rs` with unit tests
+  for the generated FTS5 expression and integration tests that run it against a
+  real index (phrases, OR, exclusions, column filters, the author field spanning
+  handle and name).
 - Build space is now bounded instead of growing with every configuration that
   has ever been built. The workspace adopts
   [cargo-gc](https://github.com/leostera/cargo-gc) (`.cargo/config.toml`:

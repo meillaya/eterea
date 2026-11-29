@@ -1,0 +1,358 @@
+//! User-facing search syntax translated into an FTS5 `MATCH` expression.
+//!
+//! The reader types into one search field, so the syntax stays small and
+//! additive. A bare term is still a prefix match and terms still combine with
+//! AND, which is what every previous release did; on top of that:
+//!
+//! - `"a phrase"` matches the phrase (the last word stays a prefix match);
+//! - `-term` and `-"a phrase"` exclude matches;
+//! - `OR` or `|` between terms matches either side;
+//! - `field:value` restricts one term or phrase to a column:
+//!   `text:`/`body:` content, `note:` private notes, `author:` handle or name,
+//!   `tag:` tags, `quote:` quoted posts, `alt:` media alt text,
+//!   `link:`/`url:` link targets.
+//!
+//! Unknown prefixes such as `12:30` stay literal terms. The output is always a
+//! syntactically valid FTS5 expression, because column names, grouping and
+//! quoting are produced here rather than by the user.
+
+/// Field prefixes a reader can use, and the FTS5 column expression each one
+/// becomes. An author search spans both the handle and the display name, which
+/// FTS5 writes as a braced column group.
+const FIELD_COLUMNS: &[(&str, &str)] = &[
+    ("text", "content"),
+    ("body", "content"),
+    ("note", "note_text"),
+    ("author", "{author_handle author_name}"),
+    ("tag", "tags_text"),
+    ("quote", "quote_text"),
+    ("alt", "alt_text"),
+    ("link", "links_text"),
+    ("url", "links_text"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Token {
+    value: String,
+    phrase: bool,
+    negated: bool,
+    or: bool,
+}
+
+fn tokenize(input: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut current = String::new();
+    let mut phrase = false;
+    let mut in_quotes = false;
+    let mut token_started = false;
+    let mut escaped = false;
+
+    let push = |current: &mut String,
+                phrase: bool,
+                in_quotes: bool,
+                token_started: &mut bool,
+                tokens: &mut Vec<Token>| {
+        if !*token_started || current.is_empty() {
+            return;
+        }
+        let text = current.trim();
+        let mut negated = false;
+        let mut value = text.to_string();
+        if let Some(rest) = value.strip_prefix('-') {
+            if !rest.is_empty() && !in_quotes {
+                negated = true;
+                value = rest.to_string();
+            }
+        }
+        let operator = !in_quotes && !phrase;
+        let is_or = operator && value == "OR";
+        let is_and = operator && value == "AND";
+        if is_and {
+            // An explicit AND is the implicit default; drop the token.
+            current.clear();
+            *token_started = false;
+            return;
+        }
+        tokens.push(Token {
+            value,
+            phrase,
+            negated,
+            or: is_or,
+        });
+        current.clear();
+        *token_started = false;
+    };
+
+    while i < chars.len() {
+        let c = chars[i];
+        if escaped {
+            current.push(c);
+            escaped = false;
+            token_started = true;
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' if in_quotes => {
+                escaped = true;
+                i += 1;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                phrase = true;
+                token_started = true;
+                i += 1;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                push(
+                    &mut current,
+                    phrase,
+                    in_quotes,
+                    &mut token_started,
+                    &mut tokens,
+                );
+                phrase = false;
+                i += 1;
+            }
+            '|' if !in_quotes => {
+                push(
+                    &mut current,
+                    phrase,
+                    in_quotes,
+                    &mut token_started,
+                    &mut tokens,
+                );
+                tokens.push(Token {
+                    value: String::new(),
+                    phrase: false,
+                    negated: false,
+                    or: true,
+                });
+                phrase = false;
+                i += 1;
+            }
+            _ => {
+                current.push(c);
+                token_started = true;
+                i += 1;
+            }
+        }
+    }
+    push(
+        &mut current,
+        phrase,
+        in_quotes,
+        &mut token_started,
+        &mut tokens,
+    );
+    tokens
+}
+
+fn escape_phrase(value: &str) -> String {
+    value.replace('"', "\"\"")
+}
+
+fn field_prefix(name: &str) -> Option<&'static str> {
+    FIELD_COLUMNS
+        .iter()
+        .find(|(field, _)| field.eq_ignore_ascii_case(name))
+        .map(|(_, columns)| *columns)
+}
+
+fn render(token: &Token) -> String {
+    let (prefix, value) = match token.value.split_once(':') {
+        Some((name, rest)) if !rest.trim().is_empty() && !token.phrase => {
+            match field_prefix(name) {
+                Some(columns) => (Some(columns), rest.trim()),
+                None => (None, token.value.as_str()),
+            }
+        }
+        _ => match token.value.split_once(':') {
+            // A quoted value can carry a field prefix too, e.g. tag:"two words".
+            Some((name, rest)) if !rest.trim().is_empty() => match field_prefix(name) {
+                Some(columns) => (Some(columns), rest.trim()),
+                None => (None, token.value.as_str()),
+            },
+            _ => (None, token.value.as_str()),
+        },
+    };
+    let phrase = escape_phrase(value.trim());
+    match prefix {
+        Some(columns) => format!("{columns}:\"{phrase}\"*"),
+        None => format!("\"{phrase}\"*"),
+    }
+}
+
+/// Translate a reader's search string into an FTS5 `MATCH` expression.
+pub(crate) fn to_fts_match(input: &str) -> String {
+    let tokens = tokenize(input);
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut negatives: Vec<String> = Vec::new();
+    let mut pending_or = false;
+
+    for token in &tokens {
+        if token.or {
+            pending_or = true;
+            continue;
+        }
+        if token.value.trim().is_empty() {
+            continue;
+        }
+        if token.negated {
+            negatives.push(render(token));
+            continue;
+        }
+        let rendered = render(token);
+        if pending_or && !current.is_empty() {
+            current.push(rendered);
+            pending_or = false;
+        } else {
+            if !current.is_empty() {
+                groups.push(std::mem::take(&mut current));
+            }
+            current.push(rendered);
+        }
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+
+    if groups.is_empty() {
+        // Negation needs a positive term before NOT: a reader who only types
+        // exclusions still gets those words searched.
+        if negatives.is_empty() {
+            return String::new();
+        }
+        return negatives.join(" ");
+    }
+
+    let mut expression = groups
+        .iter()
+        .map(|group| {
+            if group.len() == 1 {
+                group[0].clone()
+            } else {
+                format!("({})", group.join(" OR "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    for negative in negatives {
+        expression.push_str(" NOT ");
+        expression.push_str(&negative);
+    }
+    expression
+}
+
+/// The words a reader is looking for, for highlighting a result body.
+///
+/// Operators, exclusions and field prefixes are syntax, not content, so they
+/// are removed here; a phrase contributes each of its words. Exact duplicates
+/// are dropped.
+pub(crate) fn highlight_terms(input: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for token in tokenize(input) {
+        if token.or || token.negated || token.value.trim().is_empty() {
+            continue;
+        }
+        let value = match token.value.split_once(':') {
+            Some((name, rest)) if !rest.trim().is_empty() && field_prefix(name).is_some() => {
+                rest.trim()
+            }
+            _ => token.value.as_str(),
+        };
+        for word in value.split_whitespace() {
+            let word = word.trim_matches('"');
+            if !word.is_empty() && !terms.iter().any(|seen| seen == word) {
+                terms.push(word.to_string());
+            }
+        }
+    }
+    terms
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{highlight_terms, to_fts_match};
+
+    #[test]
+    fn bare_terms_stay_prefix_and_conjunctive() {
+        assert_eq!(
+            to_fts_match("film photography"),
+            "\"film\"* \"photography\"*"
+        );
+        assert_eq!(to_fts_match("  deep-dive  "), "\"deep-dive\"*");
+    }
+
+    #[test]
+    fn quoted_text_is_a_phrase() {
+        assert_eq!(to_fts_match("\"graphic design\""), "\"graphic design\"*");
+        assert_eq!(
+            to_fts_match("say \"two words\" now"),
+            "\"say\"* \"two words\"* \"now\"*"
+        );
+    }
+
+    #[test]
+    fn field_prefixes_map_to_columns() {
+        assert_eq!(
+            to_fts_match("author:ada design"),
+            "{author_handle author_name}:\"ada\"* \"design\"*"
+        );
+        assert_eq!(
+            to_fts_match("tag:\"machine learning\""),
+            "tags_text:\"machine learning\"*"
+        );
+        assert_eq!(to_fts_match("note:book"), "note_text:\"book\"*");
+    }
+
+    #[test]
+    fn unknown_prefixes_stay_literal() {
+        assert_eq!(to_fts_match("12:30"), "\"12:30\"*");
+        assert_eq!(to_fts_match("C:\\tmp"), "\"C:\\tmp\"*");
+    }
+
+    #[test]
+    fn or_groups_alternatives() {
+        assert_eq!(to_fts_match("rust OR go"), "(\"rust\"* OR \"go\"*)");
+        assert_eq!(to_fts_match("rust | go"), "(\"rust\"* OR \"go\"*)");
+        assert_eq!(
+            to_fts_match("rust OR go design"),
+            "(\"rust\"* OR \"go\"*) \"design\"*"
+        );
+    }
+
+    #[test]
+    fn negation_excludes_terms() {
+        assert_eq!(to_fts_match("design -spam"), "\"design\"* NOT \"spam\"*");
+        assert_eq!(
+            to_fts_match("-spam"),
+            "\"spam\"*",
+            "a query with only exclusions still searches the words"
+        );
+    }
+
+    #[test]
+    fn escaped_and_doubled_quotes_stay_inside_the_phrase() {
+        assert_eq!(to_fts_match("\"a \\\"b\\\" c\""), "\"a \"\"b\"\" c\"*");
+    }
+
+    #[test]
+    fn empty_input_is_empty() {
+        assert_eq!(to_fts_match(""), "");
+        assert_eq!(to_fts_match("   "), "");
+    }
+
+    #[test]
+    fn highlight_terms_drop_syntax_and_keep_content() {
+        assert_eq!(
+            highlight_terms("author:ada -spam \"graphic design\" OR art"),
+            vec!["ada", "graphic", "design", "art"]
+        );
+        assert_eq!(highlight_terms("-spam"), Vec::<String>::new());
+        assert_eq!(highlight_terms("12:30"), vec!["12:30"]);
+    }
+}

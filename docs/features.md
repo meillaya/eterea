@@ -14,7 +14,12 @@ same actions.
 - Searches text, names, handles and tags over SQLite FTS5. The feed, and with it
   every search result, pages in as you scroll, so the whole archive is reachable
   rather than a demo cap. Author and topic lists filter and page the same way,
-  with an inline filter field (`/` while the list is open).
+  with an inline filter field (`/` while the list is open). The search field
+  accepts a small additive syntax: `"a phrase"`, `-excluded`, `OR` (or `|`
+  between terms), and `field:value` for `text:`/`body:`, `note:`, `author:`,
+  `tag:`, `quote:`, `alt:` and `link:`/`url:`. A bare term is still a prefix
+  match and bare terms still combine with AND, so existing searches read the
+  same.
 - Loads avatars and media automatically for the visible archive, at the best
   rendition, and decodes photos at their on-screen size instead of full
   resolution. A byte budget keeps the decoded working set bounded while

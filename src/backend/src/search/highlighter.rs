@@ -10,7 +10,7 @@ pub fn highlight_matches(
     let haystack = text.to_ascii_lowercase();
     let mut matches = Vec::<(usize, usize)>::new();
 
-    for term in query.split_whitespace() {
+    for term in crate::search::highlight_terms(query) {
         let needle = term.to_ascii_lowercase();
         if needle.is_empty() {
             continue;

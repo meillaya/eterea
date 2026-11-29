@@ -4,8 +4,10 @@
 //! Can be extended with Tantivy for advanced features.
 
 mod highlighter;
+mod query_syntax;
 
 pub use highlighter::highlight_matches;
+pub(crate) use query_syntax::{highlight_terms, to_fts_match};
 
 /// Extract search snippets with context
 pub fn extract_snippet(text: &str, query: &str, context_chars: usize) -> String {

@@ -44,18 +44,13 @@ impl Database {
         Ok(bookmarks)
     }
 
-    /// Prepare FTS5 query (add prefix matching for better UX)
+    /// Translate the reader's search string into an FTS5 `MATCH` expression.
+    ///
+    /// Bare terms keep the historical prefix-and-AND behaviour; phrases,
+    /// `-exclusions`, `OR`/`|` alternatives and `field:value` prefixes are
+    /// supported on top. See [`crate::search::query_syntax`].
     pub(crate) fn prepare_fts_query(query: &str) -> String {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|term| {
-                // Escape special FTS5 characters
-                let escaped = term.replace('"', "\"\"");
-                format!("\"{}\"*", escaped)
-            })
-            .collect();
-
-        terms.join(" ")
+        crate::search::to_fts_match(query)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -768,5 +763,110 @@ mod composed_filter_tests {
             .unwrap();
         assert_eq!(items.len(), 1);
         assert!(items[0].content.contains("fixture 1"));
+    }
+}
+
+#[cfg(test)]
+mod reader_search_syntax_tests {
+    use crate::models::Bookmark;
+    use crate::models::BookmarkBuilder;
+    use crate::storage::{BookmarkQuery, Database};
+    use chrono::{TimeZone, Utc};
+
+    fn post(id: &str, content: &str, handle: &str, name: &str, tags: &[&str]) -> Bookmark {
+        let mut builder = BookmarkBuilder::new()
+            .tweet_url(format!("https://x.com/syntax/status/{id}"))
+            .content(content.to_string())
+            .tweeted_at(Utc.with_ymd_and_hms(2024, 5, 1, 12, 0, 0).unwrap())
+            .author_handle(handle)
+            .author_name(name);
+        for tag in tags {
+            builder = builder.add_tag(*tag);
+        }
+        builder.build().unwrap()
+    }
+
+    fn fixture() -> Database {
+        let db = Database::open_memory().unwrap();
+        db.insert_bookmarks(&[
+            post(
+                "1",
+                "Rust service boundaries in a desktop app",
+                "ada",
+                "Ada Lovelace",
+                &["rust"],
+            ),
+            post(
+                "2",
+                "Editorial layouts for a magazine",
+                "bea",
+                "Bea Writer",
+                &["design"],
+            ),
+            post(
+                "3",
+                "Film photography notes",
+                "ada",
+                "Ada Lovelace",
+                &["film"],
+            ),
+        ])
+        .unwrap();
+        db
+    }
+
+    fn contents(db: &Database, query: &str) -> Vec<String> {
+        let page = db
+            .search_query_page(&BookmarkQuery {
+                query: Some(query.to_string()),
+                limit: 10,
+                ..BookmarkQuery::default()
+            })
+            .unwrap();
+        page.0
+            .into_iter()
+            .map(|bookmark| bookmark.content)
+            .collect()
+    }
+
+    #[test]
+    fn phrases_or_and_exclusions_reach_fts5() {
+        let db = fixture();
+        assert_eq!(
+            contents(&db, "\"service boundaries\""),
+            vec!["Rust service boundaries in a desktop app"]
+        );
+        assert!(contents(&db, "\"service desktop\"").is_empty());
+
+        let either = contents(&db, "photography OR magazine");
+        assert_eq!(either.len(), 2, "OR must match both sides: {either:?}");
+
+        assert_eq!(
+            contents(&db, "desktop -magazine"),
+            vec!["Rust service boundaries in a desktop app"]
+        );
+        // A query that is only exclusions still searches those words.
+        assert_eq!(contents(&db, "-magazine").len(), 1);
+    }
+
+    #[test]
+    fn field_prefixes_narrow_the_columns() {
+        let db = fixture();
+        assert_eq!(contents(&db, "author:bea").len(), 1);
+        assert_eq!(
+            contents(&db, "author:bea"),
+            vec!["Editorial layouts for a magazine"]
+        );
+        // The author field spans the display name too.
+        assert_eq!(contents(&db, "author:lovelace").len(), 2);
+        assert_eq!(contents(&db, "tag:rust").len(), 1);
+        assert!(contents(&db, "author:bea rust").is_empty());
+    }
+
+    #[test]
+    fn unknown_prefixes_stay_literal_instead_of_erroring() {
+        let db = fixture();
+        assert!(contents(&db, "12:30").is_empty());
+        assert_eq!(contents(&db, "rust desktop").len(), 1);
     }
 }
