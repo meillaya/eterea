@@ -297,6 +297,52 @@ BEGIN
     WHERE author_handle = NEW.author_handle;
 END;
 
+-- Optional semantic index. Vectors are derived, disposable data: keyed by model
+-- so a change of model re-indexes instead of mixing embedding spaces, and
+-- cascade-deleted with the bookmark.
+CREATE TABLE IF NOT EXISTS post_embeddings (
+    bookmark_id TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL,          -- f32 little-endian, L2-normalised
+    indexed_at INTEGER NOT NULL,
+    FOREIGN KEY (bookmark_id) REFERENCES bookmarks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_post_embeddings_model ON post_embeddings(model);
+
+-- Work queue for the background embedder. The triggers below keep it fed; the
+-- worker drains it, so the queue is the cursor and a restart loses nothing.
+CREATE TABLE IF NOT EXISTS embedding_queue (
+    bookmark_id TEXT PRIMARY KEY,
+    queued_at INTEGER NOT NULL,
+    FOREIGN KEY (bookmark_id) REFERENCES bookmarks(id) ON DELETE CASCADE
+);
+
+CREATE TRIGGER IF NOT EXISTS embedding_queue_bookmark_insert
+AFTER INSERT ON bookmarks BEGIN
+    INSERT OR REPLACE INTO embedding_queue (bookmark_id, queued_at)
+    VALUES (NEW.id, CAST(strftime('%s', 'now') AS INTEGER));
+END;
+
+CREATE TRIGGER IF NOT EXISTS embedding_queue_bookmark_text_update
+AFTER UPDATE OF content, note_text ON bookmarks BEGIN
+    INSERT OR REPLACE INTO embedding_queue (bookmark_id, queued_at)
+    VALUES (NEW.id, CAST(strftime('%s', 'now') AS INTEGER));
+END;
+
+CREATE TRIGGER IF NOT EXISTS embedding_queue_quote_insert
+AFTER INSERT ON quoted_tweets BEGIN
+    INSERT OR REPLACE INTO embedding_queue (bookmark_id, queued_at)
+    VALUES (NEW.bookmark_id, CAST(strftime('%s', 'now') AS INTEGER));
+END;
+
+CREATE TRIGGER IF NOT EXISTS embedding_queue_quote_update
+AFTER UPDATE OF content ON quoted_tweets BEGIN
+    INSERT OR REPLACE INTO embedding_queue (bookmark_id, queued_at)
+    VALUES (NEW.bookmark_id, CAST(strftime('%s', 'now') AS INTEGER));
+END;
+
 "#;
 
 pub const PRAGMAS: &str = r#"

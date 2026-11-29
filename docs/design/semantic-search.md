@@ -1,6 +1,12 @@
 # Semantic search: proposal and measured utility
 
-Status: **proposal, no shipped behaviour**. This document records what
+Status: **backend foundation landed; embedder and desktop UI pending.**
+Schema v9 now carries `post_embeddings` and `embedding_queue` (with triggers on
+`bookmarks` and `quoted_tweets`), `Database` stores, loads and ranks vectors and
+fuses them with FTS5 through RRF, and `eterea-cli` exposes the path end to end
+(`embedding-status`, `embedding-import`, `embedding-search`, `hybrid-search`).
+What is not built is the embedder that fills the queue, the desktop toggle and
+paging. This document records what
 EmbeddingGemma 2 and two sibling local-first bookmark readers suggest for
 eterea, and what an experiment on the maintainer's 11,813-post live archive
 measured. It is the input to a go/no-go decision, not a release note.
@@ -199,6 +205,24 @@ database through SQLite's backup API (never locking the app), download the model
 to a local HF cache, and write the corpus, vectors and result log there. They
 are deliberately not in `scripts/`: nothing in the build is allowed to reach the
 network, and an experiment that downloads 1.5 GB is not a workspace command.
+
+The storage path can be exercised with precomputed vectors, without a model, on
+a copy of an archive:
+
+```bash
+cp ~/.local/share/eterea/bookmarks.db /tmp/eterea-copy.db
+export ETEREA_DB=/tmp/eterea-copy.db
+eterea-cli embedding-status semantic-256      # pending count after the v9 backfill
+eterea-cli embedding-import semantic-256 vectors.jsonl
+eterea-cli embedding-search semantic-256 query.json
+eterea-cli hybrid-search semantic-256 query.json "kanji"
+```
+
+Measured on the 11,813-post archive copy with 256d vectors: import 3.6 s,
+vector search 18.8 ms, hybrid search 17.9 ms in a release build (a debug build
+is about 166 ms, which is why the CLI is not the interface). Each JSONL line is
+`{"bookmark_id": "...", "vector": [ ... ]}`; the query file is
+`{"vector": [ ... ]}`.
 
 ## References
 

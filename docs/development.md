@@ -67,6 +67,23 @@ If `target/` predates cargo-gc, `scripts/buildspace.sh --dry-run` shows what a
 collection would remove; one `cargo clean` followed by a rebuild through
 cargo-gc compacts the rest at the cost of a full rebuild.
 
+## Semantic index (experimental)
+
+Schema v9 can store and rank precomputed embeddings, but no model runtime ships
+in the app yet. The CLI path is the way to exercise it, on a copy of an archive
+(`ETEREA_DB`):
+
+```bash
+cp ~/.local/share/eterea/bookmarks.db /tmp/eterea-copy.db
+export ETEREA_DB=/tmp/eterea-copy.db
+eterea-cli embedding-status semantic-256
+eterea-cli embedding-import semantic-256 vectors.jsonl
+eterea-cli hybrid-search semantic-256 query.json "search words"
+```
+
+The design, measured costs and the remaining model work are in
+[`docs/design/semantic-search.md`](design/semantic-search.md).
+
 `verification/kani` and `verification/miri` are standalone crates with their own
 lockfiles and are intentionally not workspace members. Run them through the
 scripts above or `scripts/verify/ci.sh`.

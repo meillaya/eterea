@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod image_budget;
+pub mod semantic;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

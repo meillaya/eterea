@@ -4,9 +4,10 @@ use super::database::{Database, AUTHOR_STATS_METADATA_KEY};
 use super::schema::{PRAGMAS, SCHEMA};
 use crate::{Error, Result};
 use rusqlite::types::ValueRef;
+use rusqlite::OptionalExtension;
 use tracing::debug;
 
-pub const CURRENT_SCHEMA_USER_VERSION: i64 = 8;
+pub const CURRENT_SCHEMA_USER_VERSION: i64 = 9;
 
 /// Pre-v3 FTS external-content document table. The name ended with `_content`,
 /// which is an FTS5 shadow-table suffix for the `bookmarks_fts` virtual table;
@@ -92,6 +93,7 @@ impl Database {
             self.ensure_has_media_column()?;
             self.ensure_author_stats_snapshot()?;
             self.backfill_playback_urls()?;
+            self.backfill_embedding_queue_once()?;
             self.stamp_schema_version()?;
             Ok(())
         })();
@@ -204,6 +206,36 @@ impl Database {
         ))?;
         self.rebuild_search_index()?;
         Ok(true)
+    }
+
+    /// Schema v9: queue the archive for embedding once, when the semantic
+    /// tables first appear on a database that already has bookmarks. The marker
+    /// lives in `app_metadata` so later opens do not re-queue a reader's whole
+    /// archive; posts that already carry a vector stay out of the queue.
+    fn backfill_embedding_queue_once(&self) -> Result<()> {
+        let done: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_metadata WHERE key = 'semantic_queue_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO embedding_queue (bookmark_id, queued_at)
+             SELECT id, CAST(strftime('%s', 'now') AS INTEGER) FROM bookmarks
+             WHERE id NOT IN (SELECT bookmark_id FROM post_embeddings)",
+            [],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO app_metadata (key, value)
+             VALUES ('semantic_queue_v1', '1')",
+            [],
+        )?;
+        Ok(())
     }
 
     fn ensure_supported_user_version(&self) -> Result<()> {

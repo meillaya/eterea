@@ -1081,3 +1081,62 @@ fn create_v2_fts_shadow_database(path: &Path) -> crate::Result<()> {
     )?;
     Ok(())
 }
+
+#[test]
+fn upgrading_an_archive_queues_missing_embeddings_once() -> crate::Result<()> {
+    use crate::models::BookmarkBuilder;
+
+    let temp_dir = TempDir::new()?;
+    let db_path = temp_dir.path().join("semantic-backfill.db");
+    let ids = {
+        let db = Database::open(&db_path)?;
+        let bookmarks: Vec<_> = (1..=2)
+            .map(|index| {
+                BookmarkBuilder::new()
+                    .tweet_url(format!("https://x.com/semantic/status/{index}"))
+                    .content(format!("semantic upgrade {index}"))
+                    .tweeted_at(chrono::Utc::now())
+                    .author_handle("semantic")
+                    .author_name("Semantic")
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let ids: Vec<String> = bookmarks
+            .iter()
+            .map(|bookmark| bookmark.id.clone())
+            .collect();
+        db.insert_bookmarks(&bookmarks)?;
+        db.store_embedding(&ids[0], "m1", &[1.0, 0.0])?;
+        db.store_embedding(&ids[1], "m1", &[0.0, 1.0])?;
+        assert_eq!(db.pending_embedding_count()?, 0);
+        // Simulate a v8 archive arriving without the marker and without vectors.
+        db.conn.execute(
+            "DELETE FROM app_metadata WHERE key = 'semantic_queue_v1'",
+            [],
+        )?;
+        db.conn.execute("DELETE FROM post_embeddings", [])?;
+        ids
+    };
+
+    let db = Database::open(&db_path)?;
+    assert_eq!(
+        db.pending_embedding_count()?,
+        2,
+        "the upgrade queues every bookmark once"
+    );
+    db.store_embedding(&ids[0], "m1", &[1.0, 0.0])?;
+    db.conn.execute(
+        "DELETE FROM app_metadata WHERE key = 'semantic_queue_v1'",
+        [],
+    )?;
+    drop(db);
+
+    let db = Database::open(&db_path)?;
+    assert_eq!(
+        db.pending_embedding_count()?,
+        1,
+        "bookmarks that already carry a vector stay out of the queue"
+    );
+    Ok(())
+}

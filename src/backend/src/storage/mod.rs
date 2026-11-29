@@ -18,6 +18,7 @@ mod queries;
 mod query;
 mod read_queries;
 mod schema;
+mod semantic;
 mod stats;
 mod tag_colors;
 mod tag_management;

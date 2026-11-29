@@ -6,6 +6,18 @@ has actually been captured.
 
 ## Unreleased
 
+- The archive schema is now v9, with the storage half of the optional semantic
+  index: `post_embeddings` holds one vector per bookmark keyed by model name,
+  `embedding_queue` is kept fed by triggers on bookmark and quoted-post text,
+  and opening an existing archive queues its bookmarks once while leaving posts
+  that already carry a vector out. `Database` can store, load and rank vectors
+  and fuse that ranking with FTS5 through reciprocal rank fusion. `eterea-cli`
+  exposes the path end to end (`embedding-status`, `embedding-import`,
+  `embedding-search`, `hybrid-search`) against `ETEREA_DB`, so precomputed
+  vectors can be tried on an archive copy: 11,813 256d vectors import in 3.6 s,
+  a release hybrid search takes 17.9 ms. No model runtime or desktop surface
+  ships yet; the embedder that fills the queue is the next step, and the design
+  and measurements are in `docs/design/semantic-search.md`.
 - A `release-fast` profile now exists for local performance checks. It inherits
   the shipped `release` settings and swaps fat LTO and one codegen unit for thin
   LTO and sixteen, which took a cold desktop build from 5 min 44 s to 1 min 42 s
