@@ -41,6 +41,9 @@ devenv shell -- cargo test --workspace
 # Release build
 devenv shell -- cargo build -p eterea-desktop --release
 
+# Release-like build for local performance checks (thin LTO; much faster link)
+devenv shell -- cargo build --profile release-fast -p eterea-desktop
+
 # Verification gate (pinned tools in .tools/)
 bash scripts/verify/all.sh --strict --fast
 FUZZ_TIME=10 bash scripts/verify/fuzz.sh

@@ -6,6 +6,14 @@ has actually been captured.
 
 ## Unreleased
 
+- A `release-fast` profile now exists for local performance checks. It inherits
+  the shipped `release` settings and swaps fat LTO and one codegen unit for thin
+  LTO and sixteen, which took a cold desktop build from 5 min 44 s to 1 min 42 s
+  and an app-file rebuild from 2 min 43 s to 36 s on the development host, for a
+  36 MiB instead of 28 MiB stripped binary. A headless demo capture is
+  byte-identical to the `release` capture and the frame figures are within noise
+  (p50 11.54 vs 11.05 ms). The release profile still ships. Measurements are in
+  `docs/performance.md`.
 - The search field now accepts a small additive query syntax, learned from
   readers of similar local archives: `"a phrase"` matches phrase occurrences,
   `-term` excludes, `OR` (or `|`) matches either side, and `field:value`

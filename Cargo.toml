@@ -27,6 +27,14 @@ incremental = false
 debug = false
 overflow-checks = false
 
+# A release-like profile for local performance checks. Thin LTO and more codegen
+# units compile much faster than the shipped fat-LTO build and land within a few
+# percent at runtime; the release profile above stays the one that ships.
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
 # Rune is pre-release and pins its own patched crates. Cargo does not inherit
 # patches from a dependency, so the workspace carries the same set at the same
 # revision. See https://github.com/anomalyco/rune, "Depending on Rune".

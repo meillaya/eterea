@@ -34,6 +34,34 @@ build restores matching outputs from the store, so the target is rebuilt from
 cache rather than from scratch. Machine-specific cache budgets stay in the
 user's global mbx configuration; the repository only carries workspace policy.
 
+## Release-fast profile
+
+`release-fast` inherits the shipped `release` profile (same `opt-level`,
+`panic = "abort"`, `strip`, overflow checks) and changes only the two expensive
+knobs: `lto = "thin"` and 16 codegen units instead of fat LTO and one. It is for
+local performance checks, not for shipping. Measured on the reference host on
+2026-11-29:
+
+| Measurement | `release` | `release-fast` |
+|:---|--:|--:|
+| Cold build, `-p eterea-desktop` | 5 min 44 s (under load; 4 min 14 s in the table above) | 1 min 42 s |
+| Rebuild after touching `src/desktop/src/app.rs` | 2 min 43 s | 36 s |
+| Stripped binary | 28 MiB | 36 MiB |
+| Headless demo capture, frame CPU p50 | 11.05 ms | 11.54 ms |
+| Headless demo capture, frame CPU p95 | 13.69 ms | 13.16 ms |
+| Demo capture image | — | byte-identical to the `release` capture |
+
+The capture was the deterministic demo deck at 1280x820 with media, software
+rendered through Mesa lavapipe. The two PNGs hash the same, so the profile does
+not change what the app draws; the frame figures are close and noisy in this
+environment. Use it when a change needs a realistic build without the fat-LTO
+link, and keep `--release` for the packaged binary and release measurements.
+
+```bash
+cargo build --profile release-fast -p eterea-desktop
+target/release-fast/eterea
+```
+
 ## Cargo build space
 
 The workspace runs Cargo through [cargo-gc](https://github.com/leostera/cargo-gc):
