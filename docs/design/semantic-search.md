@@ -89,12 +89,17 @@ An end-to-end hybrid query at 12k posts is therefore about 25 ms (19 ms encode,
 The per-query comparison used the full float32 model against the app's FTS5
 baseline:
 
-- **Six of the ten natural-language queries returned nothing from FTS5** because
-  the current grammar requires every typed term and its prefix to be present:
-  `how to get better at drawing` needs "how", "to", "get", "better" and
-  "drawing"; `Rust memory safety` needs "safety", which almost no post has
-  alongside the other two. Semantic search returned plausible posts for all six
-  (a transcription of a recipe, a video on Rust memory layout, drawing posts).
+- **Six of the ten natural-language queries returned nothing from FTS5** at the
+  time of the experiment, because the grammar required every typed term and its
+  prefix to be present: `how to get better at drawing` needed "how", "to",
+  "get", "better" and "drawing"; `Rust memory safety` needed "safety", which
+  almost no post has alongside the other two. Semantic search returned plausible
+  posts for all six (a transcription of a recipe, a video on Rust memory layout,
+  drawing posts). The grammar has since learned stopword dropping and
+  one-missing-term relaxation for three or more bare terms, which took the same
+  ten queries from four with results to eight; the remaining gap is ranking
+  quality rather than zero results, and the semantic case now rests on the
+  different ordering rather than on recall alone.
 - Where FTS5 did return results, they were exact and often better than
   semantic: a distinctive film title or a product name is still a text match.
   Top-10 overlap was 0/10 for nine queries and 1/10 for one, which is the

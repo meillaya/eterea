@@ -11,12 +11,19 @@ has actually been captured.
   `-term` excludes, `OR` (or `|`) matches either side, and `field:value`
   restricts a term to one indexed column (`text:`/`body:`, `note:`, `author:`
   for handle or display name, `tag:`, `quote:`, `alt:`, `link:`/`url:`). Bare
-  terms keep the previous prefix-match and AND behaviour, and an unknown prefix
-  such as `12:30` stays a literal term instead of becoming a syntax error. The
-  translation lives in `src/backend/src/search/query_syntax.rs` with unit tests
-  for the generated FTS5 expression and integration tests that run it against a
-  real index (phrases, OR, exclusions, column filters, the author field spanning
-  handle and name).
+  terms stay prefix matches, but recall no longer requires every word: common
+  English stopwords are dropped when a content term remains, and a query of
+  three or more bare terms matches a post that misses one of them, with full
+  matches ranked first. Two-word queries still require both terms, and quoted
+  phrases and field filters are always required; an unknown prefix such as
+  `12:30` stays a literal term instead of becoming a syntax error. On the live
+  archive this took the ten natural-language probe queries from four with
+  results to eight (for example `Rust memory safety` now finds nine Rust memory
+  posts instead of none). The translation lives in
+  `src/backend/src/search/query_syntax.rs` with unit tests for the generated
+  FTS5 expression and integration tests that run it against a real index
+  (phrases, OR, exclusions, column filters, author field spanning handle and
+  name, stopword and partial-match recall).
 - Build space is now bounded instead of growing with every configuration that
   has ever been built. The workspace adopts
   [cargo-gc](https://github.com/leostera/cargo-gc) (`.cargo/config.toml`:

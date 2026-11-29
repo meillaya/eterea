@@ -17,9 +17,11 @@ same actions.
   with an inline filter field (`/` while the list is open). The search field
   accepts a small additive syntax: `"a phrase"`, `-excluded`, `OR` (or `|`
   between terms), and `field:value` for `text:`/`body:`, `note:`, `author:`,
-  `tag:`, `quote:`, `alt:` and `link:`/`url:`. A bare term is still a prefix
-  match and bare terms still combine with AND, so existing searches read the
-  same.
+  `tag:`, `quote:`, `alt:` and `link:`/`url:`. A bare term is a prefix match;
+  common English stopwords are not required when other terms are present, and a
+  query of three or more bare terms finds posts that miss one of them, with
+  full matches ranked first. Two-word queries still require both terms, and
+  quoted phrases and field filters are always required.
 - Loads avatars and media automatically for the visible archive, at the best
   rendition, and decodes photos at their on-screen size instead of full
   resolution. A byte budget keeps the decoded working set bounded while

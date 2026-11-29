@@ -810,6 +810,20 @@ mod reader_search_syntax_tests {
                 "Ada Lovelace",
                 &["film"],
             ),
+            post(
+                "4",
+                "Rust memory layout notes",
+                "lin",
+                "Lin Systems",
+                &["systems"],
+            ),
+            post(
+                "5",
+                "Practice drawing every day to get better",
+                "cora",
+                "Cora Studio",
+                &["art"],
+            ),
         ])
         .unwrap();
         db
@@ -861,6 +875,25 @@ mod reader_search_syntax_tests {
         assert_eq!(contents(&db, "author:lovelace").len(), 2);
         assert_eq!(contents(&db, "tag:rust").len(), 1);
         assert!(contents(&db, "author:bea rust").is_empty());
+    }
+
+    #[test]
+    fn stopwords_and_partial_matches_find_natural_language_queries() {
+        let db = fixture();
+        // "safety" is absent from every post; the other two terms still find
+        // the Rust memory note instead of returning nothing.
+        assert_eq!(
+            contents(&db, "Rust memory safety"),
+            vec!["Rust memory layout notes"]
+        );
+        // "how", "to" and "at" are stopwords, so the query reduces to three
+        // content terms and matches the practice post.
+        assert_eq!(
+            contents(&db, "how to get better at drawing"),
+            vec!["Practice drawing every day to get better"]
+        );
+        // Two-term queries still require both terms.
+        assert!(contents(&db, "rust drawing").is_empty());
     }
 
     #[test]

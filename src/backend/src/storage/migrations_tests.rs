@@ -524,7 +524,9 @@ fn migrates_v2_fts_shadow_table_and_preserves_search() -> crate::Result<()> {
     // A v2 database stored the FTS document table under the FTS5 shadow-table
     // name `bookmarks_fts_content`. Schema v3 must move the rows to
     // `bookmarks_search_docs`, recreate the virtual table and triggers, rebuild
-    // the postings, and leave search working for both old and new rows.
+    // the postings, and leave search working for both old and new rows. The
+    // queries are quoted phrases because bare three-term queries now allow one
+    // term to be missing.
     let temp_dir = TempDir::new()?;
     let db_path = temp_dir.path().join("v2-fts-upgrade.db");
     create_v2_fts_shadow_database(&db_path)?;
@@ -535,7 +537,7 @@ fn migrates_v2_fts_shadow_table_and_preserves_search() -> crate::Result<()> {
     assert_table_absent(&db.conn, LEGACY_FTS_CONTENT_TABLE)?;
     assert_eq!(db.count_bookmarks()?, 1);
     assert_eq!(
-        db.search("migrated fts row", 10)?.len(),
+        db.search("\"migrated fts row\"", 10)?.len(),
         1,
         "the rebuilt index keeps pre-migration matches"
     );
@@ -543,7 +545,7 @@ fn migrates_v2_fts_shadow_table_and_preserves_search() -> crate::Result<()> {
     // New writes keep syncing through the new document table and triggers.
     let parsed = crate::ingestion::Ingester::new().parse_content("json", MIGRATION_JSON)?;
     assert_eq!(db.insert_bookmarks(&parsed)?, 1);
-    assert_eq!(db.search("post migration row", 10)?.len(), 1);
+    assert_eq!(db.search("\"post migration row\"", 10)?.len(), 1);
     let document_rows: i64 =
         db.conn
             .query_row("SELECT COUNT(*) FROM bookmarks_search_docs", [], |row| {
@@ -572,8 +574,8 @@ fn migrates_v2_fts_shadow_table_and_preserves_search() -> crate::Result<()> {
         current_user_version(&reopened.conn)?,
         CURRENT_SCHEMA_USER_VERSION
     );
-    assert_eq!(reopened.search("migrated fts row", 10)?.len(), 1);
-    assert_eq!(reopened.search("post migration row", 10)?.len(), 1);
+    assert_eq!(reopened.search("\"migrated fts row\"", 10)?.len(), 1);
+    assert_eq!(reopened.search("\"post migration row\"", 10)?.len(), 1);
     Ok(())
 }
 
