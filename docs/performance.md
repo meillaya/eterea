@@ -71,15 +71,19 @@ reference host on 2026-11-29 with the int4 ONNX text tower:
 |:---|--:|
 | Full archive indexing, batch 16 | 11,813 posts in 25 min 33 s (7.7 posts/s) |
 | Batch sweep sample, 160 posts | 9.3 posts/s at batch 8, 6.9 posts/s at batch 16 |
-| Semantic query (embed + fused ranking) | about 190 ms, of which 19 ms is query embedding |
+| Semantic query, first call (model + vectors load) | about 950 ms |
+| Semantic query, later calls (service vector cache) | about 50 ms, of which 19 ms is query embedding |
+| Semantic query through the CLI (reloads per process) | about 190 ms |
 | Vector storage, 768d f32 | 36.3 MB for 11,813 posts |
 | Release-fast desktop binary | 36 MiB without, 63 MiB with the feature |
 | Model files | about 207 MB on disk |
 
-The query cost is dominated by reloading and decoding the vector BLOBs from
-SQLite on each search; the dot-product scan itself is a few milliseconds.
-Caching the matrix in a service is the next optimisation and is required before
-100k posts. The measured results and ranking trade-offs are in
+The desktop service caches the decoded 36 MB matrix and reloads it only when
+the stored index fingerprint (row count and newest write) changes; the second
+query in a process measured 47.6 ms against 956.7 ms for the first, which
+includes model and matrix load. The CLI reloads per process, so a single
+`semantic-search` invocation stays around 190 ms. The measured results and
+ranking trade-offs are in
 [`docs/design/semantic-search.md`](design/semantic-search.md).
 
 ## Cargo build space

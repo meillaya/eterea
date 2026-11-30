@@ -6,6 +6,13 @@ has actually been captured.
 
 ## Unreleased
 
+- Semantic queries in the desktop service now reuse a cached vector matrix.
+  The decoded 36 MB matrix is loaded on the first query and reloaded only when
+  the stored index fingerprint (row count and newest write) changes, so the
+  second query in a process measured 47.6 ms against 956.7 ms for the first
+  (which includes model and matrix load). The CLI still reloads per process,
+  which keeps a single `semantic-search` near 190 ms. The ranking helper moved
+  into the pure logic crate with tests for malformed rows.
 - Optional semantic search now has its runtime. Building with `--features
   semantic` compiles the int4 ONNX text tower of EmbeddingGemma 2 through ONNX
   Runtime (`src/backend/src/semantic_model.rs`: 768 dimensions, task prefixes,

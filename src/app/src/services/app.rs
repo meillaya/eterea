@@ -26,6 +26,9 @@ pub struct AppServices {
     /// reader who never turns semantic search on never pays for it.
     #[cfg(feature = "semantic")]
     embedder: std::sync::Mutex<Option<eterea_core::semantic_model::Embedder>>,
+    /// Decoded vector matrix, reloaded only when the stored index changes.
+    #[cfg(feature = "semantic")]
+    vector_cache: std::sync::Mutex<Option<semantic::VectorCache>>,
 }
 
 impl AppServices {
@@ -37,6 +40,8 @@ impl AppServices {
             db_path: Some(path),
             #[cfg(feature = "semantic")]
             embedder: std::sync::Mutex::new(None),
+            #[cfg(feature = "semantic")]
+            vector_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -48,6 +53,8 @@ impl AppServices {
             db_path: Some(path.to_path_buf()),
             #[cfg(feature = "semantic")]
             embedder: std::sync::Mutex::new(None),
+            #[cfg(feature = "semantic")]
+            vector_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -58,6 +65,8 @@ impl AppServices {
             db_path: None,
             #[cfg(feature = "semantic")]
             embedder: std::sync::Mutex::new(None),
+            #[cfg(feature = "semantic")]
+            vector_cache: std::sync::Mutex::new(None),
         })
     }
 

@@ -49,6 +49,31 @@ pub fn dot(left: &[f32], right: &[f32]) -> Option<f32> {
     Some(total as f32)
 }
 
+/// Rank rows of a row-major matrix against a query vector.
+///
+/// Returns `(row_index, score)` pairs, best first, with ties broken by row
+/// index. A row with the wrong dimension or a non-finite score is skipped
+/// instead of poisoning the ranking.
+pub fn rank_rows(rows: &[f32], dim: usize, query: &[f32], limit: usize) -> Vec<(usize, f32)> {
+    if dim == 0 || query.len() != dim || limit == 0 {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, f32)> = rows
+        .chunks_exact(dim)
+        .enumerate()
+        .filter_map(|(index, row)| dot(query, row).map(|score| (index, score)))
+        .collect();
+    scored.sort_by(|left, right| {
+        right
+            .1
+            .partial_cmp(&left.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    scored.truncate(limit);
+    scored
+}
+
 /// Fuse two ranked id lists with reciprocal rank fusion.
 ///
 /// The score for an id is `1 / (rank_constant + rank)` summed over the lists it
@@ -107,7 +132,9 @@ pub fn reciprocal_rank_fusion_weighted(
 
 #[cfg(test)]
 mod tests {
-    use super::{dot, normalize, reciprocal_rank_fusion, reciprocal_rank_fusion_weighted};
+    use super::{
+        dot, normalize, rank_rows, reciprocal_rank_fusion, reciprocal_rank_fusion_weighted,
+    };
 
     fn ids(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
@@ -136,6 +163,16 @@ mod tests {
         assert_eq!(dot(&[1.0], &[1.0, 2.0]), None);
         assert_eq!(dot(&[1.0, f32::INFINITY], &[1.0, 0.0]), None);
         assert_eq!(dot(&[], &[]), None);
+    }
+
+    #[test]
+    fn rank_rows_skips_bad_rows_and_orders_by_score() {
+        let rows = vec![0.0, 1.0, 1.0, 0.0, f32::NAN, 1.0];
+        let ranked = rank_rows(&rows, 2, &[1.0, 0.0], 5);
+        assert_eq!(ranked, vec![(1, 1.0), (0, 0.0)]);
+        assert!(rank_rows(&rows, 2, &[1.0], 5).is_empty());
+        assert!(rank_rows(&rows, 0, &[1.0], 5).is_empty());
+        assert!(rank_rows(&rows, 2, &[1.0, 0.0], 0).is_empty());
     }
 
     #[test]

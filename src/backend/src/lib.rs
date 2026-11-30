@@ -21,5 +21,5 @@ pub use models::{
 pub use storage::{
     BackupInfo, BookmarkQuery, BookmarkSelection, Database, ExportFormat, ExportRequest,
     ExportScope, ExportSummary, IntegrityReport, RestoreSummary, TagRenameReport, TagSuggestion,
-    DEFAULT_MODEL,
+    DEFAULT_MODEL, HYBRID_CANDIDATES, RRF_RANK_CONSTANT, SEMANTIC_WEIGHT,
 };

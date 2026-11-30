@@ -83,6 +83,9 @@ cargo build -p eterea-desktop --features semantic
 The feature statically links ONNX Runtime: a release-fast desktop build grows
 from 36 MiB to 63 MiB, and the model files add about 207 MB on disk. Builds
 with the feature need network access for the ONNX Runtime binary the first time.
+If cargo reports an `ort-sys` extraction failure such as `File exists` after
+switching feature sets or profiles, remove the stale `target/*/build/ort-sys-*`
+directories and rebuild; the build script reuses its output directory.
 
 
 The model is not downloaded automatically. Put the int4 text tower and the

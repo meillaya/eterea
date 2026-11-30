@@ -20,7 +20,7 @@ use tracing::warn;
 
 /// How much more the vector ranking counts than the relaxed keyword ranking in
 /// the fused order. Exact keyword matches still contribute as a tie-breaker.
-const SEMANTIC_WEIGHT: f32 = 2.0;
+pub const SEMANTIC_WEIGHT: f32 = 2.0;
 /// Name stored with vectors produced by the shipped embedder.
 pub const DEFAULT_MODEL: &str = "embeddinggemma-2-int4-768d-v1";
 /// Reciprocal-rank-fusion constant, matching the semantic-search proposal.
@@ -126,6 +126,17 @@ impl Database {
             "SELECT COUNT(*) FROM post_embeddings WHERE model = ?1",
             params![model],
             |row| row.get(0),
+        )?)
+    }
+
+    /// Cheap change token for the stored vectors of one model: row count and
+    /// the newest write. A cached matrix is stale when either differs.
+    pub fn embedding_fingerprint(&self, model: &str) -> Result<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(indexed_at), 0)
+             FROM post_embeddings WHERE model = ?1",
+            params![model],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
     }
 

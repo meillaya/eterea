@@ -99,13 +99,13 @@ The shipped pipeline measured on the same archive: `embedding-index` filled all
 256-token cap and note/quote/tags text. That is slower than the short-text
 17 posts/s benchmark above because those documents were about 61 tokens; the
 long tail and the larger batches cost throughput. `semantic-search` (query
-encoding plus the fused ranking) measured **about 190 ms**, of which 19 ms is
-the query embedding: the first implementation reloads and decodes every vector
-from SQLite on each query, so the scan itself is a few milliseconds and the
-load dominates. Caching the vector matrix in the service is the obvious next
-optimisation; at 100k posts it becomes necessary, at 12k it is a sub-200 ms
-search that is acceptable for a submit-triggered search but not for
-search-as-you-type.
+encoding plus the fused ranking) measured **956.7 ms on the first call** (model
+and matrix load) and **47.6 ms on the second**, because the desktop service now
+caches the decoded 36 MB matrix and reloads it only when the stored index
+fingerprint changes. The CLI reloads per process, so a single `semantic-search`
+invocation stays around 190 ms. At 100k posts the cached matrix is about
+307 MB (or 102 MB at 256d), which is the point where an ANN index or a
+disk-backed scan becomes worth revisiting.
 
 The per-query comparison used the full float32 model against the app's FTS5
 baseline:
