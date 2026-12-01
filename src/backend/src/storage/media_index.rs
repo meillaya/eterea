@@ -240,15 +240,6 @@ impl Database {
         )?;
         Ok(changed)
     }
-
-    /// Change token for gallery caches: analysis count and newest write.
-    pub fn media_analysis_fingerprint(&self) -> Result<(i64, i64)> {
-        Ok(self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(analyzed_at), 0) FROM media_analysis",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?)
-    }
 }
 
 #[cfg(test)]
