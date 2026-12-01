@@ -78,10 +78,10 @@ this way on the reference archive, mostly from imported example data.
   hue sequence reads left to right down the page.
 - Aspect ratios come from `media.width`/`media.height`, clamped to
   `0.6..1.8`; unknown sizes fall back to a square.
-- Columns come from the window width (one per ~280 pt, 2–6). The layout is
-  recomputed when the width changes, and the image-demand pass reuses the same
-  geometry so only tiles within a screen above and two below the viewport are
-  requested.
+- Columns come from the window width (one per ~280 pt, 2–6); `[`/`]` set an
+  explicit count from 1 to 8 for the session. The layout is recomputed when the
+  width or count changes, and the image-demand pass reuses the same geometry so
+  only tiles within a screen above and two below the viewport are requested.
 - Pagination: `GALLERY_PAGE = 60` tiles; `on_at_bottom` loads the next page.
 - Click a tile to open its post. The bookmark is loaded by id and replaces the
   in-memory feed page; Back returns to the gallery at its previous scroll

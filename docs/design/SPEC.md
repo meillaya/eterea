@@ -104,6 +104,7 @@ No visual/multi-select mode. One selected post at a time.
 | `h` | history and undo | history | no |
 | `e` | export CSV/JSON | export | no |
 | `,` | settings | settings | no |
+| `[` / `]` | no | no | no (gallery: columns) |
 | `g` then `g` | top of feed | top | no |
 | `G` | end of loaded feed | end | no |
 | mouse back | close overlay or text mode, then previous route | back to feed | close |
@@ -160,11 +161,11 @@ Same column; 740px when a gallery needs it. Post, media at full size, quote, edi
 
 ### Command palette
 
-`:` or `Ctrl/Cmd-P`. 560px wide, top 80px, centered, `bg` panel with a 1px `line` border, 2px radius. One field, one list. Commands, lowercase, no descriptions, keycaps only where a shortcut exists: feed, favorites, authors, topics, graph, calendar, import, settings, favorite, load media, copy link, open on x, clear filter, reload, repair media, cancel repair. `repair media` is the only command that touches the network after import; it reports progress in the footer and `cancel repair` (shown only while one is running) stops it. Filter with substring; arrows move; Enter runs; Esc closes. No footer hints.
+`:` or `Ctrl/Cmd-P`. 560px wide, top 80px, centered, `bg` panel with a 1px `line` border, 2px radius. One field, one list. Commands, lowercase, no descriptions, keycaps only where a shortcut exists: feed, favorites, authors, topics, gallery, graph, calendar, import, settings, favorite, load media, copy link, open on x, clear filter, reload, repair media, cancel repair. `repair media` is the only command that touches the network after import; it reports progress in the footer and `cancel repair` (shown only while one is running) stops it. Filter with substring; arrows move; Enter runs; Esc closes. No footer hints.
 
 ### Key sheet
 
-`?` or the footer's `keys` hint. A clean tooltip anchored at the bottom right, 320px, 1px `line`, 2px radius, no scrim. A `keys` header row carries `esc`; a press anywhere outside folds it back to the hint. Rows: `j k move`, `enter open`, `esc close`, `/ search`, `mouse back back`, `mouse forward forward`, `f favorite`, `c copy link`, `o open on x`, `m media / sound`, `← → carousel`, `space play`, `x select`, `shift j k extend`, `cmd a page`, `cmd shift a all`, `t tags`, `d delete`, `u unread · r read`, `h history`, `e export`, `: commands`. No all-caps, no categories, no letter-spacing.
+`?` or the footer's `keys` hint. A clean tooltip anchored at the bottom right, 320px, 1px `line`, 2px radius, no scrim. A `keys` header row carries `esc`; a press anywhere outside folds it back to the hint. Rows: `j k move`, `enter open`, `esc close`, `/ search`, `mouse back back`, `mouse forward forward`, `f favorite`, `c copy link`, `o open on x`, `m media / sound`, `← → carousel`, `space play`, `x select`, `shift j k extend`, `cmd a page`, `cmd shift a all`, `t tags`, `d delete`, `u unread · r read`, `h history`, `e export`, `: commands`, `[ ] gallery columns`. No all-caps, no categories, no letter-spacing.
 
 ### Authors, topics
 
@@ -181,6 +182,24 @@ Nodes are tags: colored dots (drawn in one canvas batch, hit-tested against the 
 While a node is focused the footer announces it for keyboard and screen-reader users (`tag: design · 12 saved posts · enter filters`), and the canvas accessibility label names the focused tag and count; Tab cycles, Enter filters.
 
 Label level of detail keeps a thousand tags legible: up to 140 tags show every label; larger graphs label the 36 most-saved tags plus whatever is focused, and the rest stay as dots. Click a tag to filter the feed; Esc returns. Hover/Tab focuses a node; `c` opens eight token color swatches and a persisted per-tag override. Enter filters. No counts on nodes; the count can appear in the status line while a node is focused.
+
+### Gallery
+
+Full-bleed like the graph: after the 56px header and 24px footer, a hue-ordered
+masonry of every analysed image, inset 40px, 10px gaps, 2px radius. Tiles keep
+their intrinsic aspect ratio (recorded during the media pass when the import
+carried none), clamped between 0.6 and 1.8; unknown sizes fall back to a square.
+A tile joins whichever column currently ends highest, so the hue sequence reads
+left to right down the page. Mono images (chroma below 12) sort after the
+spectrum. No captions, no badges, no hover-only controls.
+
+Columns follow the window: one per ~280px, between 2 and 6. `[` and `]` set an
+explicit count from 1 to 8 until the shell restarts. The header is one 34px
+line inside the scroll: the analysed count at the left in 10.5px mono, `hue →
+mono` at the right. Pages of 60 load at the bottom with a muted `loading` row
+while they arrive. Clicking a tile opens its post; Back returns to the gallery
+at the previous scroll offset, then to the feed. Empty state: `no images
+analysed yet` until the first pass stores a palette.
 
 ### Calendar
 

@@ -404,6 +404,8 @@ pub(crate) struct State {
     gallery_scroll: Live<f32>,
     /// Scroll offset to restore when the gallery is drawn again after a post.
     gallery_restore: Option<f32>,
+    /// Explicit gallery column count; `None` follows the window width.
+    gallery_columns: Option<usize>,
     graph: Option<GraphData>,
     /// In-flight graph fetch, so a superseded response cannot overwrite the
     /// snapshot rebuilt after a delete or tag edit.
@@ -579,6 +581,7 @@ impl State {
             gallery_viewport: Live::new([0.0, 0.0]),
             gallery_scroll: Live::new(0.0),
             gallery_restore: None,
+            gallery_columns: None,
             graph: None,
             graph_request: None,
             calendar: None,
@@ -2002,8 +2005,8 @@ fn refresh_media_demand(state: &mut State) {
             // are asked for; the masonry geometry is the same one the view uses.
             let width = state.gallery_width.get();
             if width > 0.0 && !state.gallery.is_empty() {
-                let available = (width - 80.0).max(1.0);
-                let columns = eterea_logic::masonry::columns_for(available, GALLERY_TILE_TARGET, 6);
+                let available = width.max(1.0);
+                let columns = gallery_columns_now(state);
                 let aspects: Vec<f32> = state
                     .gallery
                     .iter()
@@ -3263,6 +3266,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
+    if gallery_key(state, event) {
+        return true;
+    }
     if let Some(handled) = graph_key(state, event) {
         return handled;
     }
@@ -3854,6 +3860,24 @@ fn navigate_forward(state: &mut State, _tx: &mut Tx) {
 fn restore_feed_filter(state: &mut State, filter: Option<Filter>) {
     if state.route == Route::Feed && filter.is_some() {
         state.request_feed(filter);
+    }
+}
+
+/// Gallery keys: `[` / `]` choose the column density.
+fn gallery_key(state: &mut State, event: &KeyEvent) -> bool {
+    if state.route != Route::Gallery {
+        return false;
+    }
+    match &event.key {
+        Key::Text(t) if t.as_str() == "[" => {
+            state.gallery_columns = Some(gallery_columns_now(state).saturating_sub(1).max(1));
+            true
+        }
+        Key::Text(t) if t.as_str() == "]" => {
+            state.gallery_columns = Some((gallery_columns_now(state) + 1).min(8));
+            true
+        }
+        _ => false,
     }
 }
 
@@ -5476,6 +5500,16 @@ fn feed_row(state: &State, index: usize, p: Palette, highlight: Option<&str>) ->
     )
 }
 
+/// Columns the gallery is drawn in: the explicit count from `[`/`]`, or one per
+/// [`GALLERY_TILE_TARGET`] points of the laid-out width.
+fn gallery_columns_now(state: &State) -> usize {
+    if let Some(count) = state.gallery_columns {
+        return count.clamp(1, 8);
+    }
+    let available = state.gallery_width.get().max(1.0);
+    eterea_logic::masonry::columns_for(available, GALLERY_TILE_TARGET, 6)
+}
+
 /// Colour gallery: every analysed image as a tile, sorted by hue, mono last.
 ///
 /// Rune has no masonry primitive, so the tiles are placed absolutely from
@@ -5483,13 +5517,10 @@ fn feed_row(state: &State, index: usize, p: Palette, highlight: Option<&str>) ->
 /// paginated rather than virtualised: a page is small and appending is cheap.
 fn gallery_view(state: &State, p: Palette) -> El {
     const PAD: f32 = 40.0;
-    let width = state.gallery_width.get();
-    let available = if width > 0.0 {
-        (width - PAD * 2.0).max(1.0)
-    } else {
-        1.0
-    };
-    let columns = eterea_logic::masonry::columns_for(available, GALLERY_TILE_TARGET, 6);
+    // The scrolling area is already inside the page padding, so its width is
+    // the room the grid has.
+    let available = state.gallery_width.get().max(1.0);
+    let columns = gallery_columns_now(state);
 
     let column = col().w_full().grow(1.0).min_h(0.0).px(PAD).pt(28.0);
     if state.gallery.is_empty() {
@@ -5597,6 +5628,7 @@ fn gallery_tile(
         .absolute(rect.x, rect.y)
         .w(rect.w)
         .h(rect.h)
+        .motion(crate::motion::MEDIA)
         .radius(2.0)
         .clip_rounded(2.0)
         .fill(p.band)
@@ -6771,6 +6803,7 @@ fn overlay_view(state: &State, p: Palette) -> El {
                 "h history",
                 "e export",
                 ": commands",
+                "[ ] gallery columns",
             ];
             let mut panel = col()
                 .w(320.0)
