@@ -72,6 +72,14 @@ same actions.
   restart-at-offset) with a live position/duration readout.
 - Loads media only for rows that are actually visible (scrolling loads more) and
   resumes interrupted video downloads with HTTP ranges instead of restarting.
+- Shows saved images as a hue-ordered masonry gallery (palette command
+  `gallery`): a model-free pass decodes a thumbnail of each image, stores a
+  chroma-weighted hue in Lab, and the route lays the tiles out by column in that
+  order, mono images last. Tiles keep their real aspect ratio (recorded from the
+  decode when the import carried none), it pages in at 60 and `[`/`]` set the
+  column count. Clicking a tile opens its post; back returns to the previous
+  scroll offset. `eterea-cli media-index` fills the palettes from already-cached
+  images; `--fetch` opts into downloading the rest.
 - Keeps filters as reusable saved searches: compose query, tags, author, date,
   read/favorite and media facets into one predicate, save it under a name, and
   remove facets from the chip line; `add tag filter` composes tags.
