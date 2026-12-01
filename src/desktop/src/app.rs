@@ -16,10 +16,10 @@ use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use eterea_app::{
     AuthorSummary, BookmarkQuery, BookmarkSelection, BookmarkStats, CalendarData, CalendarRequest,
     CalendarYearData, CalendarYearRequest, DirectoryPageRequest, ExportFormat, ExportRequest,
-    ExportScope, FilterSpec, GalleryTile, GraphData, GraphRequest, HistoryDetail, HistoryEvent,
-    HistoryKind, HistoryListRequest, HistoryState, ImportBatchPreview, ImportBatchSummary,
-    ImportProgress, RepairEvent, RepairOptions, RequestId, Response, SavedSearch, StoreHandle,
-    TagMutation, TagSuggestion, TopicSummary, TrashEntry,
+    ExportScope, FilterSpec, GalleryOrder, GalleryTile, GraphData, GraphRequest, HistoryDetail,
+    HistoryEvent, HistoryKind, HistoryListRequest, HistoryState, ImportBatchPreview,
+    ImportBatchSummary, ImportProgress, RepairEvent, RepairOptions, RequestId, Response,
+    SavedSearch, StoreHandle, TagMutation, TagSuggestion, TopicSummary, TrashEntry,
 };
 use eterea_media::{ImageKind, VideoCache, VideoCacheConfig, VideoPlayer, VideoPlayerOptions};
 use eterea_ui_model::{Mode, Route};
@@ -407,6 +407,8 @@ pub(crate) struct State {
     gallery_since: Option<std::time::Instant>,
     /// Column count, persisted in settings (3..8).
     gallery_columns: usize,
+    /// Wall order, persisted in settings.
+    gallery_order: GalleryOrder,
     /// Laid-out wall width in points, for the next commit's geometry.
     gallery_width: Live<f32>,
     /// Laid-out wall viewport and its scroll offset, for image demand.
@@ -591,6 +593,7 @@ impl State {
             gallery_request: None,
             gallery_since: None,
             gallery_columns: GALLERY_DEFAULT_COLUMNS,
+            gallery_order: GalleryOrder::default(),
             gallery_width: Live::new(0.0),
             gallery_viewport: Live::new([0.0, 0.0]),
             gallery_scroll: Live::new(0.0),
@@ -894,7 +897,7 @@ impl State {
         self.gallery_error = None;
         self.gallery_since = Some(std::time::Instant::now());
         self.pending_views += 1;
-        self.gallery_request = Some(store.gallery());
+        self.gallery_request = Some(store.gallery(self.gallery_order));
     }
 
     /// Change the column count and keep the selected tile at the same screen
@@ -916,6 +919,24 @@ impl State {
             gallery_geometry(self).rects.get(self.gallery_selected),
         ) {
             self.gallery_restore = Some((rect.y - screen_y).max(0.0));
+        }
+    }
+
+    /// Cycle the wall's order and reload it from the top. The old read is
+    /// superseded by the request id, so a late answer cannot overwrite the new
+    /// order's list.
+    fn set_gallery_order(&mut self, order: GalleryOrder) {
+        if order == self.gallery_order {
+            return;
+        }
+        self.gallery_order = order;
+        settings::save_gallery_order(gallery_order_name(order));
+        if self.route == Route::Gallery {
+            self.gallery_pending = false;
+            self.gallery_request = None;
+            self.gallery_scroll.set(0.0);
+            self.gallery_restore = Some(0.0);
+            self.request_gallery();
         }
     }
 
@@ -1097,7 +1118,30 @@ impl State {
     /// the app restarts. Clearing here makes the next visit rebuild from
     /// SQLite; the reload below covers a mutation answered while the screen is
     /// already visible (undo and restore can arrive on either route).
-    fn invalidate_graph_and_calendar(&mut self) {
+    /// One place that knows what each route derives from the archive, so a
+    /// mutation cannot leave a stale view behind.
+    ///
+    /// Every mutating response calls exactly one of [`Self::archive_removed`],
+    /// [`Self::archive_added`], [`Self::archive_edited`] or
+    /// [`Self::archive_media_changed`]. Derived caches are dropped; only the
+    /// route on screen is asked to reload, so an off-screen view costs nothing
+    /// and is rebuilt when it is entered.
+    fn forget_derived(&mut self, keep_gallery: bool) {
+        if !keep_gallery {
+            // A reload keeps the reader on the same tile when it still exists.
+            let selected = self
+                .gallery
+                .get(self.gallery_selected)
+                .map(|tile| tile.media_id);
+            self.gallery.clear();
+            self.gallery_chromatic = 0;
+            self.gallery_selected = 0;
+            self.gallery_pending = false;
+            self.gallery_request = None;
+            if selected.is_some() {
+                self.gallery_restore_selection = selected;
+            }
+        }
         self.graph = None;
         self.graph_request = None;
         self.graph_focus = None;
@@ -1108,19 +1152,80 @@ impl State {
         self.calendar_request = None;
         self.calendar_year_data = None;
         self.calendar_year_request = None;
+        self.authors.clear();
+        self.authors_total = 0;
+        self.authors_pending = false;
+        self.authors_request = None;
+        self.directory_generation = self.directory_generation.wrapping_add(1);
+        self.visible_directory.set(None);
+        self.topics.clear();
+        self.topics_total = 0;
+        self.topics_pending = false;
+        self.topics_request = None;
+        self.stats = None;
+        self.backup_count = None;
+    }
+
+    /// Reload the data the current route shows, without changing routes.
+    fn reload_active_route(&mut self) {
         match self.route {
+            Route::Feed | Route::Detail | Route::Import => self.refresh_feed(),
+            Route::Gallery => self.request_gallery(),
             Route::Graph => self.request_graph(),
-            Route::Calendar => match self.calendar_mode {
-                CalendarMode::Month => {
-                    let month = self.calendar_month.clone();
-                    if !month.is_empty() {
-                        self.request_calendar_month(month.clone());
-                        self.ensure_calendar_year(month_year(&month));
-                    }
-                }
-                CalendarMode::Year => self.ensure_calendar_year(self.calendar_year),
-            },
+            Route::Calendar => self.reload_calendar(),
+            Route::Authors => self.request_authors(0),
+            Route::Topics => self.request_topics(0),
+            Route::History => self.request_history(),
             _ => {}
+        }
+    }
+
+    fn reload_calendar(&mut self) {
+        match self.calendar_mode {
+            CalendarMode::Month => {
+                let month = self.calendar_month.clone();
+                if !month.is_empty() {
+                    self.request_calendar_month(month.clone());
+                    self.ensure_calendar_year(month_year(&month));
+                }
+            }
+            CalendarMode::Year => self.ensure_calendar_year(self.calendar_year),
+        }
+    }
+
+    /// Rows were removed. The feed has already pruned its page, so it keeps its
+    /// scroll; every other derived view is dropped and the visible one reloads.
+    fn archive_removed(&mut self) {
+        self.latest_month = None;
+        self.forget_derived(false);
+        if self.route != Route::Feed {
+            self.reload_active_route();
+        }
+    }
+
+    /// Rows were added (import, restore, undo, backup restore): the feed is no
+    /// longer the page it was, so the visible route reloads from the top.
+    fn archive_added(&mut self) {
+        self.latest_month = None;
+        self.forget_derived(false);
+        self.reload_active_route();
+    }
+
+    /// A row changed in place (tags, note, favorite, read): the row on screen is
+    /// already updated, so only derived aggregates and the graph are dropped.
+    fn archive_edited(&mut self) {
+        self.forget_derived(true);
+        if matches!(self.route, Route::Graph | Route::Calendar) {
+            self.reload_active_route();
+        }
+    }
+
+    /// Media rows changed (repair): the wall's tiles may have new bytes or new
+    /// media rows, and the open post may have new media.
+    fn archive_media_changed(&mut self) {
+        self.forget_derived(false);
+        if self.route == Route::Gallery {
+            self.request_gallery();
         }
     }
 
@@ -1612,6 +1717,11 @@ fn setup(state: &mut State, waker: Waker) {
         .gallery_columns
         .unwrap_or(GALLERY_DEFAULT_COLUMNS)
         .clamp(GALLERY_MIN_COLUMNS, GALLERY_MAX_COLUMNS);
+    state.gallery_order = match stored.gallery_order.as_deref() {
+        Some("hue-desc") => GalleryOrder::HueDescending,
+        Some("lightness") => GalleryOrder::Lightness,
+        _ => GalleryOrder::HueAscending,
+    };
     theme::set_text_scale(match state.text_size {
         1 => 1.12,
         2 => 1.24,
@@ -2793,8 +2903,7 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                         format!("restored deleted post by @{}", bookmark.author_handle),
                         now,
                     );
-                    state.refresh_feed();
-                    state.invalidate_graph_and_calendar();
+                    state.archive_added();
                 }
                 Ok(None) => state.set_status("nothing to restore", now),
                 Err(error) => state.set_status(error.message, now),
@@ -2829,8 +2938,7 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             match result {
                 Ok(Some(bookmark)) => {
                     state.set_status(format!("restored post by @{}", bookmark.author_handle), now);
-                    state.refresh_feed();
-                    state.invalidate_graph_and_calendar();
+                    state.archive_added();
                     if state.overlay == Overlay::Trash {
                         if let Some(store) = state.store.as_ref() {
                             store.trash_list(0, 100);
@@ -2908,12 +3016,10 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                         now,
                     );
                     // Everything the shell cached belongs to the old archive.
-                    state.invalidate_graph_and_calendar();
-                    state.latest_month = None;
                     state.history = Vec::new();
                     state.history_total = 0;
                     state.selected = 0;
-                    state.request_feed(None);
+                    state.archive_added();
                 }
                 Err(error) => state.set_status(error.message, now),
             }
@@ -2938,8 +3044,7 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             match result {
                 Ok(summary) => {
                     state.import = ImportState::Done { summary };
-                    state.refresh_feed();
-                    state.invalidate_graph_and_calendar();
+                    state.archive_added();
                 }
                 Err(error) => {
                     state.import = ImportState::Error {
@@ -3005,10 +3110,7 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                     state.history_detail = None;
                     state.history_selected = None;
                     state.request_history();
-                    state.refresh_feed();
-                    state.authors.clear();
-                    state.topics.clear();
-                    state.invalidate_graph_and_calendar();
+                    state.archive_added();
                 }
                 Err(error) => {
                     let now = clock;
@@ -3042,8 +3144,8 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                 let now = clock;
                 state.set_status(format!("{} posts tagged", bulk.affected), now);
                 clear_selection(state);
+                state.archive_edited();
                 state.refresh_feed();
-                state.invalidate_graph_and_calendar();
             }
             Err(error) => {
                 let now = clock;
@@ -3061,9 +3163,11 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                     now,
                 );
                 clear_selection(state);
-                state.route = Route::Feed;
-                state.refresh_feed();
-                state.invalidate_graph_and_calendar();
+                leave_detail(state);
+                state.archive_removed();
+                if state.route == Route::Feed {
+                    state.refresh_feed();
+                }
             }
             Err(error) => {
                 let now = clock;
@@ -3091,11 +3195,10 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                         state.total = state.total.saturating_sub(1);
                         state.selected = state.selected.min(state.posts.len().saturating_sub(1));
                     }
-                    state.route = Route::Feed;
+                    leave_detail(state);
                     let now = clock;
                     state.set_status("post deleted, restore last deleted to recover", now);
-                    state.refresh_feed();
-                    state.invalidate_graph_and_calendar();
+                    state.archive_removed();
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -3143,8 +3246,8 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                         ),
                         now,
                     );
+                    state.archive_edited();
                     state.refresh_feed();
-                    state.invalidate_graph_and_calendar();
                 }
                 Err(error) => state.set_status(error.message, now),
             }
@@ -3159,7 +3262,7 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                         format!("removed {} unused tag{}", count, plural(count)),
                         now,
                     );
-                    state.invalidate_graph_and_calendar();
+                    state.archive_edited();
                 }
                 Err(error) => state.set_status(error.message, now),
             }
@@ -3180,7 +3283,7 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             }
         }
         Response::SetTags { result, .. } => match result {
-            Ok(_) => state.invalidate_graph_and_calendar(),
+            Ok(_) => state.archive_edited(),
             Err(error) => {
                 let now = clock;
                 state.set_status(error.message, now);
@@ -3189,7 +3292,7 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
         Response::ImportPreview { .. } => {}
         Response::Import { result, .. } => {
             if result.is_ok() {
-                state.invalidate_graph_and_calendar();
+                state.archive_added();
             }
         }
         Response::Detail { result, .. } => {
@@ -3229,6 +3332,18 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             }
         }
     }
+}
+
+/// Leave the detail route after its post was deleted. Returns to the previous
+/// route (feed or wall) instead of forcing the feed, so the reader keeps their
+/// place in whatever they were browsing.
+fn leave_detail(state: &mut State) {
+    if state.route != Route::Detail {
+        return;
+    }
+    let previous = state.back_stack.pop().unwrap_or(Route::Feed);
+    state.forward_stack.push(state.route);
+    state.apply_route(previous);
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -3546,7 +3661,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) if t.as_str() == "d" => {
             if state.selection.mode {
                 begin_bulk_delete(state);
-            } else if state.route == Route::Detail {
+            } else if matches!(state.route, Route::Detail | Route::Feed | Route::Gallery) {
                 begin_delete(state);
             }
             true
@@ -3919,6 +4034,10 @@ fn gallery_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let clock = tx.clock();
     match &event.key {
+        Key::Text(t) if t.as_str() == "s" => {
+            state.set_gallery_order(next_gallery_order(state.gallery_order));
+            true
+        }
         Key::Text(t) if t.as_str() == "[" => {
             state.set_gallery_columns(state.gallery_columns.saturating_sub(1));
             true
@@ -4262,6 +4381,11 @@ fn poll_media_repair(state: &mut State, clock: f64) -> bool {
             state.repair_progress = None;
             let checking = state.availability_check;
             state.availability_check = false;
+            // Repaired rows and availability flags changed the archive.
+            state.archive_media_changed();
+            if checking && state.route == Route::Feed {
+                state.refresh_feed();
+            }
             let message = if event.cancelled {
                 if checking {
                     "availability check cancelled".to_string()
@@ -5023,7 +5147,15 @@ fn remove_tag(state: &mut State, index: usize) {
 }
 
 fn begin_delete(state: &mut State) {
-    let Some(id) = state.posts.get(state.selected).map(|post| post.id.clone()) else {
+    let target = if state.route == Route::Gallery {
+        state
+            .gallery
+            .get(state.gallery_selected)
+            .map(|tile| tile.bookmark_id.clone())
+    } else {
+        state.posts.get(state.selected).map(|post| post.id.clone())
+    };
+    let Some(id) = target else {
         return;
     };
     stop_video(state);
@@ -5329,18 +5461,33 @@ fn header(state: &State, p: Palette, dark: bool) -> El {
 /// The bottom line: a transient status on the left, the shortcut hint on the
 /// right so the key sheet can be found without knowing the `?` key.
 fn footer(state: &State, p: Palette) -> El {
-    let keys = text("keys")
+    // The footer's right side is the app's only permanent, mouse-reachable
+    // entry to every command: the palette is a shortcut over the same list,
+    // not a hidden mode.
+    let actions = text("actions")
         .font(theme::mono(10.5))
         .color(p.muted)
         .role("button")
-        .label("keyboard shortcuts")
+        .label("all commands")
         .on_press(|state: &mut State| {
-            state.overlay = if state.overlay == Overlay::Keys {
-                Overlay::None
-            } else {
-                Overlay::Keys
-            };
+            state.overlay = Overlay::Palette;
+            state.palette.clear();
+            state.palette_index = 0;
         });
+    let keys = row().gap(18.0).center_y().child(actions).child(
+        text("keys")
+            .font(theme::mono(10.5))
+            .color(p.muted)
+            .role("button")
+            .label("keyboard shortcuts")
+            .on_press(|state: &mut State| {
+                state.overlay = if state.overlay == Overlay::Keys {
+                    Overlay::None
+                } else {
+                    Overlay::Keys
+                };
+            }),
+    );
     if let (true, Some((done, total))) = (state.repair_active, state.repair_progress) {
         // A slim rounded track with an accent fill: quiet enough for the
         // Daylight surface, legible at a glance.
@@ -5442,6 +5589,26 @@ fn footer(state: &State, p: Palette) -> El {
         .fill(p.bg)
         .child(text(message).font(theme::ui(11.5, 400.0)).color(p.muted))
         .child(keys)
+}
+
+/// What the delete confirmation is about: the post's author, date and opening
+/// words, so deleting from the wall or the feed is not blind.
+fn delete_context(state: &State) -> Option<String> {
+    let id = state.delete_target.as_deref()?;
+    if let Some(post) = state.posts.iter().find(|post| post.id == id) {
+        let text = post.text.trim().replace('\n', " ");
+        let snippet: String = text.chars().take(64).collect();
+        let ellipsis = if text.chars().count() > 64 { "…" } else { "" };
+        return Some(format!(
+            "{} · {} — {}{}",
+            post.handle, post.date, snippet, ellipsis
+        ));
+    }
+    let tile = state.gallery.iter().find(|tile| tile.bookmark_id == id)?;
+    let date = chrono::DateTime::from_timestamp(tile.tweeted_at, 0)
+        .map(model::display_date)
+        .unwrap_or_default();
+    Some(format!("@{} · {}", tile.handle, date))
 }
 
 /// The wall's footer reads out the focused tile's post, `@handle · 28 Nov 2026`.
@@ -5693,6 +5860,24 @@ fn feed_row(state: &State, index: usize, p: Palette, highlight: Option<&str>) ->
     )
 }
 
+/// The order the `order` control moves to when pressed.
+fn next_gallery_order(order: GalleryOrder) -> GalleryOrder {
+    match order {
+        GalleryOrder::HueAscending => GalleryOrder::HueDescending,
+        GalleryOrder::HueDescending => GalleryOrder::Lightness,
+        GalleryOrder::Lightness => GalleryOrder::HueAscending,
+    }
+}
+
+/// Stable settings name for an order.
+fn gallery_order_name(order: GalleryOrder) -> &'static str {
+    match order {
+        GalleryOrder::HueAscending => "hue",
+        GalleryOrder::HueDescending => "hue-desc",
+        GalleryOrder::Lightness => "lightness",
+    }
+}
+
 /// Wall geometry: the chromatic section, then the neutral marker and section.
 ///
 /// Rune has no masonry primitive, so the wall places every tile absolutely from
@@ -5790,7 +5975,14 @@ fn gallery_view(state: &State, p: Palette) -> El {
         .center_y()
         .justify_between()
         .child(text(count).font(theme::mono(10.5)).color(p.muted))
-        .child(gallery_column_control(p, columns));
+        .child(
+            row()
+                .h(24.0)
+                .gap(18.0)
+                .center_y()
+                .child(gallery_order_control(p, state.gallery_order))
+                .child(gallery_column_control(p, columns)),
+        );
     let body = col().w_full().grow(1.0).min_h(0.0).child(band);
     if state.gallery.is_empty() {
         return body.child(gallery_placeholder(state, p));
@@ -5885,6 +6077,30 @@ fn gallery_placeholder(state: &State, p: Palette) -> El {
                 .font(theme::ui(13.0, 400.0))
                 .color(p.muted)
                 .on_press(|state: &mut State| state.open_route(Route::Feed)),
+        )
+}
+
+/// `order` label and the current order; pressing cycles hue ↑ → hue ↓ → light.
+fn gallery_order_control(p: Palette, order: GalleryOrder) -> El {
+    let label = match order {
+        GalleryOrder::HueAscending => "hue ↑",
+        GalleryOrder::HueDescending => "hue ↓",
+        GalleryOrder::Lightness => "light",
+    };
+    row()
+        .h(24.0)
+        .gap(12.0)
+        .center_y()
+        .child(text("order").font(theme::mono(10.5)).color(p.muted))
+        .child(
+            text(label)
+                .font(theme::mono(10.5))
+                .color(p.ink)
+                .role("button")
+                .label("order")
+                .on_press(move |state: &mut State| {
+                    state.set_gallery_order(next_gallery_order(state.gallery_order));
+                }),
         )
 }
 
@@ -7144,6 +7360,7 @@ fn overlay_view(state: &State, p: Palette) -> El {
                 ": commands",
                 "[ ] gallery columns",
                 "h l across columns",
+                "s order",
             ];
             let mut panel = col()
                 .w(320.0)
@@ -8392,13 +8609,22 @@ fn overlay_view(state: &State, p: Palette) -> El {
                 .border(1.0, p.line)
                 .radius(2.0)
                 .child(
-                    text(if state.bulk_delete {
-                        format!("delete {} posts?", selection_count(state))
-                    } else {
-                        "delete this post?".to_string()
-                    })
-                    .font(theme::serif(20.0))
-                    .color(p.ink),
+                    col()
+                        .gap(6.0)
+                        .child(
+                            text(if state.bulk_delete {
+                                format!("delete {} posts?", selection_count(state))
+                            } else {
+                                "delete this post?".to_string()
+                            })
+                            .font(theme::serif(20.0))
+                            .color(p.ink),
+                        )
+                        .child(
+                            text(delete_context(state).unwrap_or_default())
+                                .font(theme::ui(12.5, 400.0))
+                                .color(p.muted),
+                        ),
                 )
                 .child(
                     row()

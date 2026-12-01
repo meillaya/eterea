@@ -66,18 +66,21 @@ pub fn column_width(width: f32, columns: usize, gap: f32, inset: f32) -> f32 {
     ((width - inset * 2.0 - gap * (columns - 1.0)) / columns).max(1.0)
 }
 
-/// Height of each tile plus one gap, the unit the cut works in.
-pub fn run_heights(aspects: &[f32], column_width: f32, gap: f32) -> Vec<f32> {
+/// Height of each tile plus one gap, in whole points: the unit the cut works
+/// in. A cut in integer points is exact (no float comparison or tolerance), so
+/// the partition is model-checkable; painting still uses [`tile_height`].
+pub fn run_heights(aspects: &[f32], column_width: f32, gap: f32) -> Vec<u32> {
+    let gap = gap.round().max(0.0) as u32;
     aspects
         .iter()
-        .map(|aspect| tile_height(*aspect, column_width) + gap)
+        .map(|aspect| tile_height(*aspect, column_width).max(1.0) as u32 + gap)
         .collect()
 }
 
 /// How many runs a height cap would produce.
-fn runs_at_cap(heights: &[f32], cap: f32) -> usize {
+fn runs_at_cap(heights: &[u32], cap: u32) -> usize {
     let mut runs = 1;
-    let mut used = 0.0;
+    let mut used = 0u32;
     for height in heights {
         if used + height > cap {
             runs += 1;
@@ -89,45 +92,39 @@ fn runs_at_cap(heights: &[f32], cap: f32) -> usize {
     runs
 }
 
-/// Smallest cap that splits `heights` into at most `columns` runs.
-pub fn cut_cap(heights: &[f32], columns: usize) -> f32 {
+/// Smallest cap that splits `heights` into at most `columns` runs. `heights`
+/// are whole points, so this is an exact integer binary search.
+pub fn cut_cap(heights: &[u32], columns: usize) -> u32 {
     let columns = columns.max(1);
     if heights.is_empty() {
-        return 0.0;
+        return 0;
     }
-    let highest = heights.iter().copied().fold(0.0f32, f32::max);
-    let total: f32 = heights.iter().sum();
-    let mut low = highest;
-    let mut high = total.max(highest);
+    let mut low = heights.iter().copied().max().unwrap_or(0);
+    let mut high = heights.iter().sum::<u32>().max(low);
     while low < high {
-        let mid = (low + high) * 0.5;
+        let mid = low + (high - low) / 2;
         if runs_at_cap(heights, mid) <= columns {
             high = mid;
         } else {
-            low = mid;
-        }
-        // Guard against float stalls: stop when the bracket is a sub-point
-        // apart. `high` is the feasible side and the one returned.
-        if high - low < 0.5 {
-            break;
+            low = mid + 1;
         }
     }
-    high.max(highest)
+    low
 }
 
 /// Split `indices` into at most `columns` contiguous runs, greedy at `cap`.
-pub fn split_runs(heights: &[f32], cap: f32, columns: usize) -> Vec<Vec<usize>> {
+pub fn split_runs(heights: &[u32], cap: u32, columns: usize) -> Vec<Vec<usize>> {
     let mut runs: Vec<Vec<usize>> = vec![Vec::new()];
-    let mut used = 0.0;
+    let mut used = 0u32;
     for (index, height) in heights.iter().enumerate() {
-        if used + height > cap && runs.last().is_some_and(|run| !run.is_empty()) {
+        if used.saturating_add(*height) > cap && runs.last().is_some_and(|run| !run.is_empty()) {
             runs.push(Vec::new());
-            used = 0.0;
+            used = 0;
         }
         if let Some(run) = runs.last_mut() {
             run.push(index);
         }
-        used += height;
+        used = used.saturating_add(*height);
     }
     while runs.len() < columns.max(1) {
         runs.push(Vec::new());
@@ -244,16 +241,18 @@ mod tests {
         let runs = column_runs(&aspects, widths, 5, 8.0);
         let tallest = runs
             .iter()
-            .map(|run| run.iter().map(|i| heights[*i]).sum::<f32>())
-            .fold(0.0f32, f32::max);
-        assert!(tallest <= cap + 0.5, "no column may exceed the cap");
+            .map(|run| run.iter().map(|i| heights[*i]).sum::<u32>())
+            .max()
+            .unwrap_or(0);
+        assert!(tallest <= cap, "no column may exceed the cap");
         let shortest = runs
             .iter()
             .filter(|run| !run.is_empty())
-            .map(|run| run.iter().map(|i| heights[*i]).sum::<f32>())
-            .fold(f32::MAX, f32::min);
+            .map(|run| run.iter().map(|i| heights[*i]).sum::<u32>())
+            .min()
+            .unwrap_or(0);
         assert!(
-            tallest - shortest <= tallest / 3.0,
+            tallest.saturating_sub(shortest) <= tallest / 3,
             "columns within a third of each other: {tallest} vs {shortest}"
         );
     }
@@ -292,6 +291,65 @@ mod tests {
         let (tiles, _) = layout(&[0.1, 9.0], 200.0, 1, 0.0, 0.0, 0.0);
         assert!(close(tiles[0].h, 200.0 / MIN_ASPECT));
         assert!(close(tiles[1].h, 200.0 / MAX_ASPECT));
+    }
+
+    /// Exhaustive bounded proof of the cut's contract: for every height
+    /// vector with 1-4 tiles of 1-6 points and 1-3 columns, the runs are a
+    /// contiguous complete ordered partition, no run exceeds the cap, the cap
+    /// is minimal, and every tile is placed exactly once. Enumerating the whole
+    /// bounded domain is cheap in `cargo test` and needs no model checker.
+    #[test]
+    fn the_cut_holds_over_every_bounded_input() {
+        use crate::gallery::{cut_cap, split_runs};
+        for tiles in 1..=4usize {
+            let mut code = vec![1u32; tiles];
+            loop {
+                for columns in 1..=3usize {
+                    let cap = cut_cap(&code, columns);
+                    let runs = split_runs(&code, cap, columns);
+                    assert_eq!(runs.len(), columns, "{code:?} x {columns}: columns");
+                    let mut next = 0;
+                    let mut non_empty = 0;
+                    for run in &runs {
+                        if !run.is_empty() {
+                            non_empty += 1;
+                        }
+                        for index in run {
+                            assert_eq!(*index, next, "{code:?}: contiguous in order");
+                            next += 1;
+                        }
+                        let total: u32 = run.iter().map(|index| code[*index]).sum();
+                        assert!(total <= cap, "{code:?}: run over the cap");
+                    }
+                    assert_eq!(next, tiles, "{code:?}: every tile placed once");
+                    assert!(non_empty <= columns, "{code:?}: one run per column");
+                    // Minimality only means something above the tallest tile:
+                    // below it no split is valid for any column count.
+                    if cap > code.iter().copied().max().unwrap_or(0) {
+                        let tighter = split_runs(&code, cap - 1, columns);
+                        assert!(
+                            tighter.len() > columns,
+                            "{code:?} x {columns}: cap {cap} is not minimal"
+                        );
+                    }
+                }
+                // Odometer over 1..=6 per tile; wraps completely when done.
+                let mut position = tiles;
+                let mut wrapped = true;
+                while position > 0 {
+                    position -= 1;
+                    if code[position] < 6 {
+                        code[position] += 1;
+                        wrapped = false;
+                        break;
+                    }
+                    code[position] = 1;
+                }
+                if wrapped {
+                    break;
+                }
+            }
+        }
     }
 
     #[test]

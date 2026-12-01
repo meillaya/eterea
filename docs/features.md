@@ -78,7 +78,8 @@ same actions.
   the whole spectrum is on screen at any scroll, with mono images after a
   `neutral` rule. Tiles keep their real aspect ratio (recorded from the decode
   when the import carried none); five columns by default, 3-8 from the band's
-  ruler or `[`/`]`, persisted. `j k h l` move, Enter opens the post with its
+  ruler or `[`/`]`, and three orders (hue up, hue down, lightness) from the
+  band or `s`, both persisted. `j k h l` move, Enter opens the post with its
   media in the lightbox, and back returns to the same scroll and selection.
   `eterea-cli media-index` fills the palettes from already-cached images;
   `--fetch` opts into downloading the rest.

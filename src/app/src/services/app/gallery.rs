@@ -1,15 +1,15 @@
 use super::AppServices;
-use crate::types::{GallerySnapshot, GalleryTile};
+use crate::types::{GalleryOrder, GallerySnapshot, GalleryTile};
 use anyhow::{Context, Result};
 
 impl AppServices {
     /// The whole colour wall in one read: chromatic tiles by hue, then neutral
     /// tiles by lightness. Each tile carries the post it belongs to, because a
     /// tile click opens that post and its media, not a feed row.
-    pub fn gallery(&self) -> Result<GallerySnapshot> {
+    pub fn gallery(&self, order: GalleryOrder) -> Result<GallerySnapshot> {
         let (items, chromatic) = self
             .db
-            .gallery_snapshot()
+            .gallery_snapshot(order)
             .context("failed to read the colour gallery")?;
         let tiles = items
             .into_iter()

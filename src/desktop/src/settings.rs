@@ -42,6 +42,9 @@ pub struct Stored {
     /// Gallery column count (3..8); absent means the default.
     #[serde(default)]
     pub gallery_columns: Option<usize>,
+    /// Gallery order: `hue`, `hue-desc` or `lightness`.
+    #[serde(default)]
+    pub gallery_order: Option<String>,
 }
 
 pub fn load() -> Stored {
@@ -74,6 +77,13 @@ pub fn save(theme: Option<bool>, avatars: bool, media: bool, text_size: u8, moti
 pub fn save_gallery_columns(columns: usize) {
     let mut stored = load();
     stored.gallery_columns = Some(columns.clamp(3, 8));
+    write(&stored);
+}
+
+/// Persist the wall's order without touching any other preference.
+pub fn save_gallery_order(order: &str) {
+    let mut stored = load();
+    stored.gallery_order = Some(order.to_string());
     write(&stored);
 }
 

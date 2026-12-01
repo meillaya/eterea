@@ -36,7 +36,7 @@ pub use export::{
     EXPORT_JSON_VERSION,
 };
 pub use history::HISTORY_LIMIT;
-pub use media_index::{GalleryItem, PendingMedia};
+pub use media_index::{GalleryItem, GalleryOrder, PendingMedia};
 pub use mutations::BulkResult;
 pub use queries::{AuthorStats, BookmarkStats};
 pub use query::{

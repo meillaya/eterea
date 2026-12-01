@@ -202,10 +202,15 @@ pub struct DirectoryPageRequest {
     pub filter: Option<String>,
 }
 
+/// How the wall orders its tiles; the storage layer owns the query clause.
+pub use eterea_core::GalleryOrder;
+
 /// The colour gallery is read whole: the wall cuts one ordered list into
 /// columns, so there is no page offset to ask for.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GalleryRequest {}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GalleryRequest {
+    pub order: GalleryOrder,
+}
 
 /// One tile of the colour gallery: the media the tile shows, the hue its
 /// palette analysis produced, and the post it belongs to. `hue` is `None` for a

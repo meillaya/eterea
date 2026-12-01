@@ -130,7 +130,7 @@ No visual/multi-select mode. One selected post at a time.
 ### Status
 
 - 24px footer, 11.5px status text at the left, 52px inset. The status exists only while it has a message: `link copied`, an import result, or an error. It clears after 2s or on the next action.
-- The footer's right side carries one permanent hint, `keys`, the minimizable key sheet. It is the only permanent hint; no mode badges, counts, line/column numbers, theme names, or version strings.
+- The footer's right side carries two permanent hints: `actions`, which opens the full command list with the mouse, and `keys`, the minimizable key sheet. They are the only permanent hints; no mode badges, counts, line/column numbers, theme names, or version strings.
 - While the opt-in media repair runs, the footer's left side becomes a progress line: `repairing media`, a 180x4px rounded track with a light purple (lavender) fill, `visited/total` in 10.5px mono, and a `cancel` action on the right next to `keys`. `esc` is not overloaded: it never cancels the repair.
 
 ## 4. Screens and components
@@ -188,9 +188,11 @@ Label level of detail keeps a thousand tags legible: up to 140 tags show every l
 ### Gallery
 
 Full-bleed like the graph. A fixed 40px route band sits at y 56–96: the media
-count at the left (mono 10.5, muted, tabular), and at the right `columns`
-(mono 10.5 muted) with a 96×24 ruler of six stops and the current value (mono
-10.5 ink). The ruler's stops are 1×8 at 60% muted; the active stop is 2×14
+count at the left (mono 10.5, muted, tabular), and at the right `order`
+(mono 10.5 muted) with its value (mono 10.5 ink: `hue ↑`, `hue ↓`, `light`),
+then `columns` with a 96×24 ruler of six stops and the current value (mono
+10.5 ink). Pressing the order value cycles hue ↑ → hue ↓ → lightness and
+persists it in `settings.json` (`gallery_order`); `s` does the same. The ruler's stops are 1×8 at 60% muted; the active stop is 2×14
 accent; the whole track is the hit area, and `[`/`]` step it. The count persists
 in `settings.json` (`gallery_columns`, 3–8, default 5).
 
@@ -207,8 +209,8 @@ accent ring two points outside the tile, with no slide.
 
 Keys: `j`/`k` down and up a column, `h`/`l` the nearest tile by centre in the
 adjacent column, `g g` first, `G` last, `Enter` opens the post with its media in
-the lightbox, `Esc` leaves, `[`/`]` columns, `/` returns to the feed and opens
-search. Reveal keeps a 24px margin; a tile taller than the viewport aligns its
+the lightbox, `Esc` leaves, `s` cycles the order, `[`/`]` columns, `/` returns
+to the feed and opens search. Reveal keeps a 24px margin; a tile taller than the viewport aligns its
 top. The footer's status slot reads the focused tile's post, `@handle · 28 Apr
 2025`; its right side stays `keys`. Only tiles within one screen above and below
 are built; images are requested at twice the column width. States: `no saved

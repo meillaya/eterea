@@ -337,7 +337,7 @@ fn gallery_lists_analysed_media_in_hue_order() {
     assert_eq!(pending.len(), 3, "each imported image queues one palette");
 
     // Nothing analysed yet: the wall is empty rather than showing unsorted tiles.
-    let empty = services.gallery().expect("empty gallery");
+    let empty = services.gallery(Default::default()).expect("empty gallery");
     assert!(empty.tiles.is_empty());
     assert_eq!(empty.chromatic, 0);
 
@@ -363,7 +363,7 @@ fn gallery_lists_analysed_media_in_hue_order() {
         .store_media_palette(pending[2].media_id, &palette(None, 50.0))
         .expect("store palette");
 
-    let wall = services.gallery().expect("gallery wall");
+    let wall = services.gallery(Default::default()).expect("gallery wall");
     assert_eq!(wall.tiles.len(), 3);
     assert_eq!(
         wall.chromatic, 2,
@@ -379,4 +379,106 @@ fn gallery_lists_analysed_media_in_hue_order() {
     assert!(wall.tiles[0].tweeted_at > 0);
     assert_eq!(wall.tiles[1].hue, Some(300.0));
     assert_eq!(wall.tiles[2].hue, None, "mono images sort last");
+
+    // The lightness order reads the whole archive lightest first and has no
+    // neutral section; the hue orders keep one.
+    let light = services
+        .gallery(crate::types::GalleryOrder::Lightness)
+        .expect("lightness wall");
+    assert_eq!(light.chromatic, 3);
+    let lightness: Vec<f32> = light.tiles.iter().map(|tile| tile.lightness).collect();
+    let mut sorted = lightness.clone();
+    sorted.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    assert_eq!(lightness, sorted);
+    let hue = services
+        .gallery(crate::types::GalleryOrder::HueAscending)
+        .expect("hue wall");
+    assert_eq!(hue.chromatic, 2);
+}
+
+/// A delete must leave no derived view behind: the wall, the feed, the graph
+/// and the calendar all read the archive they claim to, without a restart.
+#[test]
+fn deleting_a_post_removes_it_from_every_derived_view() {
+    use eterea_logic::palette::{MediaPalette, PaletteColor};
+
+    let services = AppServices::open_memory().expect("in-memory services should open");
+    services
+        .import_content("gallery.json", gallery_json())
+        .expect("json import should succeed");
+    let pending = services
+        .db
+        .pending_media_palettes(10)
+        .expect("palette queue should load");
+    let palette = MediaPalette {
+        hue: Some(120.0),
+        chroma: 30.0,
+        lightness: 50.0,
+        colors: vec![PaletteColor {
+            lab: [50.0, 20.0, 10.0],
+            weight: 1.0,
+        }],
+    };
+    for row in &pending {
+        services
+            .db
+            .store_media_palette(row.media_id, &palette)
+            .expect("store palette");
+    }
+    // Two posts share a tag, so the graph has a weighted node to shrink.
+    let first = pending[0].bookmark_id.clone();
+    let second = pending[1].bookmark_id.clone();
+    services
+        .set_bookmark_tags(&first, &["rust".to_string()])
+        .expect("tag first");
+    services
+        .set_bookmark_tags(&second, &["rust".to_string()])
+        .expect("tag second");
+
+    let graph_rust = |services: &AppServices| {
+        let graph = services
+            .graph_data(&crate::types::GraphRequest::new(800, 4_000))
+            .expect("graph");
+        graph
+            .nodes
+            .iter()
+            .find(|node| node.tag == "rust")
+            .map(|node| node.bookmark_count)
+            .unwrap_or_default()
+    };
+    let calendar_count = |services: &AppServices| {
+        let month = services
+            .calendar_data(&crate::types::CalendarRequest::new("2026-05"))
+            .expect("calendar");
+        month.days.iter().map(|day| day.bookmark_count).sum::<i64>()
+    };
+
+    assert_eq!(
+        services
+            .gallery(Default::default())
+            .expect("wall")
+            .tiles
+            .len(),
+        3
+    );
+    assert_eq!(services.list_bookmarks(0, 10).expect("feed").total, 3);
+    assert_eq!(graph_rust(&services), 2);
+    assert_eq!(calendar_count(&services), 3);
+
+    assert!(
+        services.delete_bookmark(&first).expect("delete"),
+        "the post was there to delete"
+    );
+
+    let wall = services
+        .gallery(Default::default())
+        .expect("wall after delete");
+    assert_eq!(wall.tiles.len(), 2, "the wall drops the deleted image");
+    assert!(
+        wall.tiles.iter().all(|tile| tile.bookmark_id != first),
+        "no tile points at the deleted post"
+    );
+    assert_eq!(services.list_bookmarks(0, 10).expect("feed").total, 2);
+    assert_eq!(graph_rust(&services), 1, "the tag count drops");
+    assert_eq!(calendar_count(&services), 2, "the calendar day count drops");
 }

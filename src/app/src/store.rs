@@ -15,10 +15,10 @@
 use crate::types::{
     AuthorSummary, BookmarkPage, BookmarkQuery, BookmarkSelection, BookmarkStats, BulkResult,
     CalendarData, CalendarRequest, CalendarYearData, CalendarYearRequest, DirectoryPageRequest,
-    ExportRequest, ExportSummary, FilterSpec, GallerySnapshot, GraphData, GraphRequest,
-    HistoryDetail, HistoryListRequest, HistoryPage, ImportBatchPreview, ImportBatchSummary,
-    ImportPreview, ImportProgress, PaginatedResponse, SavedSearch, TagColor, TagMutation,
-    TopicSummary, UndoResult,
+    ExportRequest, ExportSummary, FilterSpec, GalleryOrder, GallerySnapshot, GraphData,
+    GraphRequest, HistoryDetail, HistoryListRequest, HistoryPage, ImportBatchPreview,
+    ImportBatchSummary, ImportPreview, ImportProgress, PaginatedResponse, SavedSearch, TagColor,
+    TagMutation, TopicSummary, UndoResult,
 };
 use crate::AppServices;
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -161,7 +161,7 @@ pub enum Command {
     },
     AuthorPage(DirectoryPageRequest),
     TopicPage(DirectoryPageRequest),
-    Gallery,
+    Gallery(GalleryOrder),
     HistoryList(HistoryListRequest),
     HistoryDetail(i64),
     UndoLatest,
@@ -747,8 +747,8 @@ impl StoreHandle {
         self.issue(Command::TopicPage(request))
     }
 
-    pub fn gallery(&self) -> RequestId {
-        self.issue(Command::Gallery)
+    pub fn gallery(&self, order: GalleryOrder) -> RequestId {
+        self.issue(Command::Gallery(order))
     }
 
     pub fn history_list(&self, request: HistoryListRequest) -> RequestId {
@@ -1050,9 +1050,9 @@ fn dispatch(services: &mut AppServices, request: Request) -> Response {
             id,
             result: services.topic_page(&request).map_err(StoreError::from),
         },
-        Command::Gallery => Response::Gallery {
+        Command::Gallery(order) => Response::Gallery {
             id,
-            result: services.gallery().map_err(StoreError::from),
+            result: services.gallery(order).map_err(StoreError::from),
         },
         Command::HistoryList(request) => Response::HistoryList {
             id,

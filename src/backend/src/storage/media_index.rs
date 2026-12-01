@@ -22,6 +22,38 @@ pub struct PendingMedia {
     pub poster_url: Option<String>,
 }
 
+/// How the wall orders its tiles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GalleryOrder {
+    /// Chromatic hue 0→359, then neutral by lightness: the default spectrum.
+    #[default]
+    HueAscending,
+    /// The same wheel the other way round.
+    HueDescending,
+    /// Lightest first across the whole archive; hue breaks ties.
+    Lightness,
+}
+
+impl GalleryOrder {
+    /// SQL ordering for this mode. A constant, never caller input.
+    fn clause(self) -> &'static str {
+        match self {
+            Self::HueAscending => {
+                "ORDER BY (ma.hue IS NULL) ASC, ma.hue ASC, ma.lightness ASC, ma.media_id ASC"
+            }
+            Self::HueDescending => {
+                "ORDER BY (ma.hue IS NULL) ASC, ma.hue DESC, ma.lightness DESC, ma.media_id ASC"
+            }
+            Self::Lightness => "ORDER BY ma.lightness ASC, ma.hue ASC, ma.media_id ASC",
+        }
+    }
+
+    /// Neutral tiles form a section only in the hue orders.
+    fn has_neutral_section(self) -> bool {
+        !matches!(self, Self::Lightness)
+    }
+}
+
 /// One tile of the colour gallery.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GalleryItem {
@@ -197,8 +229,8 @@ impl Database {
     /// lightness. The wall cuts this one list into columns, so it is read whole
     /// rather than paged; a page boundary would show as a seam at every page.
     /// Returns the tiles and how many of them are chromatic (the rest are mono).
-    pub fn gallery_snapshot(&self) -> Result<(Vec<GalleryItem>, usize)> {
-        let mut statement = self.conn.prepare(
+    pub fn gallery_snapshot(&self, order: GalleryOrder) -> Result<(Vec<GalleryItem>, usize)> {
+        let sql = format!(
             r#"SELECT ma.media_id, m.bookmark_id,
                       CASE WHEN m.media_type = 'image' THEN m.url
                            ELSE COALESCE(NULLIF(m.poster_url, ''), NULLIF(m.preview_url, ''), m.url)
@@ -210,8 +242,10 @@ impl Database {
                FROM media_analysis ma
                JOIN media m ON m.id = ma.media_id
                JOIN bookmarks b ON b.id = m.bookmark_id
-               ORDER BY (ma.hue IS NULL) ASC, ma.hue ASC, ma.lightness ASC, ma.media_id ASC"#,
-        )?;
+               {}"#,
+            order.clause()
+        );
+        let mut statement = self.conn.prepare(&sql)?;
         let items = statement
             .query_map([], |row| {
                 Ok(GalleryItem {
@@ -230,7 +264,11 @@ impl Database {
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let chromatic = items.iter().filter(|item| item.hue.is_some()).count();
+        let chromatic = if order.has_neutral_section() {
+            items.iter().filter(|item| item.hue.is_some()).count()
+        } else {
+            items.len()
+        };
         Ok((items, chromatic))
     }
 
@@ -321,7 +359,7 @@ mod tests {
         db.store_media_palette(pending[2].media_id, &palette(None, 50.0))
             .unwrap();
 
-        let (items, chromatic) = db.gallery_snapshot().unwrap();
+        let (items, chromatic) = db.gallery_snapshot(GalleryOrder::HueAscending).unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(chromatic, 2, "the mono tile is neutral, not chromatic");
         assert_eq!(items[0].hue, Some(30.0));
@@ -330,6 +368,27 @@ mod tests {
         assert_eq!(items[2].bookmark_id, pending[2].bookmark_id);
         assert_eq!(items[0].handle, "gallery");
         assert!(items[0].tweeted_at > 0, "the wall carries the post time");
+    }
+
+    #[test]
+    fn the_wall_can_order_by_lightness_without_a_neutral_section() {
+        let db = fixture();
+        let pending = db.pending_media_palettes(10).unwrap();
+        db.store_media_palette(pending[0].media_id, &palette(Some(300.0), 20.0))
+            .unwrap();
+        db.store_media_palette(pending[1].media_id, &palette(Some(30.0), 80.0))
+            .unwrap();
+        db.store_media_palette(pending[2].media_id, &palette(None, 50.0))
+            .unwrap();
+
+        let (items, chromatic) = db.gallery_snapshot(GalleryOrder::Lightness).unwrap();
+        assert_eq!(chromatic, 3, "one section, so every tile is in it");
+        assert_eq!(items[0].lightness, 20.0);
+        assert_eq!(items[1].lightness, 50.0);
+        assert_eq!(items[2].lightness, 80.0);
+
+        let (_, chromatic) = db.gallery_snapshot(GalleryOrder::HueAscending).unwrap();
+        assert_eq!(chromatic, 2, "the hue order still has a neutral section");
     }
 
     #[test]
@@ -390,7 +449,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(db.media_palette_status().unwrap(), (0, 2));
-        assert!(db.gallery_snapshot().unwrap().0.is_empty());
+        assert!(db
+            .gallery_snapshot(GalleryOrder::HueAscending)
+            .unwrap()
+            .0
+            .is_empty());
     }
 
     #[test]

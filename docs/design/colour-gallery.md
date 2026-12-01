@@ -91,6 +91,12 @@ the whole wheel on screen at any scroll. Because a tile's height scales with the
 column width, the cut is invariant to window resizing; only the column count or
 the data changes it.
 
+**Order.** Hue ↑ (default), hue ↓ or lightness, cycled by pressing the band's
+`order` value or `s`, persisted in `settings.json` as `gallery_order`. The hue
+orders keep the neutral section; the lightness order reads the whole archive
+lightest first with no neutral rule. The cut is recomputed for the new order and
+the wall returns to the top.
+
 **Columns.** Five by default, 3–8 from the route band's 96 pt ruler (six stops,
 click a stop; `[`/`]` step). The count persists in `settings.json` as
 `gallery_columns`. A change re-cuts the wall and keeps the selected tile at the
