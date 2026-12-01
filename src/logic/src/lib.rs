@@ -4,8 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod gallery;
 pub mod image_budget;
-pub mod masonry;
 pub mod palette;
 pub mod semantic;
 

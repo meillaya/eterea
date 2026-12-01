@@ -336,10 +336,10 @@ fn gallery_lists_analysed_media_in_hue_order() {
         .expect("palette queue should load");
     assert_eq!(pending.len(), 3, "each imported image queues one palette");
 
-    // Nothing analysed yet: the gallery is empty rather than showing unsorted tiles.
-    let empty = services.gallery_page(0, 10).expect("empty gallery");
-    assert_eq!(empty.total, 0);
-    assert!(empty.items.is_empty());
+    // Nothing analysed yet: the wall is empty rather than showing unsorted tiles.
+    let empty = services.gallery().expect("empty gallery");
+    assert!(empty.tiles.is_empty());
+    assert_eq!(empty.chromatic, 0);
 
     let palette = |hue: Option<f32>, lightness: f32| MediaPalette {
         hue,
@@ -363,22 +363,20 @@ fn gallery_lists_analysed_media_in_hue_order() {
         .store_media_palette(pending[2].media_id, &palette(None, 50.0))
         .expect("store palette");
 
-    let page = services.gallery_page(0, 10).expect("gallery page");
-    assert_eq!(page.total, 3);
-    assert_eq!(page.items.len(), 3);
-    assert_eq!(page.items[0].hue, Some(30.0));
-    assert_eq!(page.items[0].bookmark_id, pending[1].bookmark_id);
+    let wall = services.gallery().expect("gallery wall");
+    assert_eq!(wall.tiles.len(), 3);
+    assert_eq!(
+        wall.chromatic, 2,
+        "the mono tile starts the neutral section"
+    );
+    assert_eq!(wall.tiles[0].hue, Some(30.0));
+    assert_eq!(wall.tiles[0].bookmark_id, pending[1].bookmark_id);
     assert!(
-        page.items[0].display_url.starts_with("https://"),
+        wall.tiles[0].display_url.starts_with("https://"),
         "a tile carries the image URL the view will request"
     );
-    assert_eq!(page.items[1].hue, Some(300.0));
-    assert_eq!(page.items[2].hue, None, "mono images sort last");
-    assert!(!page.has_more);
-
-    // Paging keeps the same order and stops at the end.
-    let second = services.gallery_page(2, 10).expect("second page");
-    assert_eq!(second.items.len(), 1);
-    assert_eq!(second.items[0].hue, None);
-    assert!(!second.has_more);
+    assert!(!wall.tiles[0].handle.is_empty());
+    assert!(wall.tiles[0].tweeted_at > 0);
+    assert_eq!(wall.tiles[1].hue, Some(300.0));
+    assert_eq!(wall.tiles[2].hue, None, "mono images sort last");
 }

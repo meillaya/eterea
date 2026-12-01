@@ -42,13 +42,15 @@ already provided is never overwritten.
 | `media_analysis` | `media_id`, `hue`, `chroma`, `lightness`, `palette_json`, `analyzed_at`; cascade-deleted with the media row |
 | `media_embeddings` | model-keyed image vectors, same contract as post vectors |
 | `media_palette_queue` / `media_embedding_queue` | fed by triggers on media insert and on URL updates |
-| `idx_media_analysis_hue` | `(hue, lightness)` for the gallery page query |
+| `idx_media_analysis_hue` | `(hue, lightness)` for the wall's ordered read |
 
-`gallery_page(offset, limit)` orders `(hue IS NULL) ASC, hue ASC, lightness ASC,
-media_id ASC` and joins `media` for the display URL. Only analysed media
-appears: a tile with no palette cannot be placed in an ordered spectrum, and
-including it would make the page order depend on how much of the pass has
-finished.
+`gallery_snapshot()` reads the whole wall once and returns it plus the count of
+chromatic tiles: `(hue IS NULL) ASC, hue ASC, lightness ASC, media_id ASC`,
+joining `media` for the display URL and the post it belongs to (handle and
+time) for the footer. It is not paged, because the wall cuts one ordered list
+into columns and a page boundary would show as a seam; the read is about 1 MB
+at 12k media. Only analysed media appears: a tile with no palette cannot be
+placed in an ordered spectrum.
 
 ## Indexing pass
 
@@ -72,22 +74,54 @@ this way on the reference archive, mostly from imported example data.
 
 ## Gallery
 
-- Masonry: Rune has no masonry or grid primitive, so `eterea_logic::masonry`
-  computes each tile's `[x, y, w, h]` and the view places it with
-  `El::absolute`. A tile joins whichever column currently ends highest, so the
-  hue sequence reads left to right down the page.
-- Aspect ratios come from `media.width`/`media.height`, clamped to
-  `0.6..1.8`; unknown sizes fall back to a square.
-- Columns come from the window width (one per ~280 pt, 2–6); `[`/`]` set an
-  explicit count from 1 to 8 for the session. The layout is recomputed when the
-  width or count changes, and the image-demand pass reuses the same geometry so
-  only tiles within a screen above and two below the viewport are requested.
-- Pagination: `GALLERY_PAGE = 60` tiles; `on_at_bottom` loads the next page.
-- Click a tile to open its post. The bookmark is loaded by id and replaces the
-  in-memory feed page; Back returns to the gallery at its previous scroll
-  offset.
-- Mono images sort after the spectrum; the header shows the analysed count and
-  the `hue → mono` order.
+The wall is full-bleed: a fixed 40 pt route band (count left, column ruler
+right), then the scrolling map from 96 to 796 in a 1280x820 frame. 24 pt inset
+each side, 8 pt between tiles, 16 pt above the first tile, 24 pt below the last.
+Tiles keep their intrinsic aspect ratio clamped between 0.62 and 2.2; only
+panoramas and towers are cropped. No captions, badges or hover-only controls.
+
+**Hue order and the cut.** The ordered list is chromatic by hue (0→359), then
+neutral by lightness. `eterea_logic::gallery` cuts it into one **contiguous**
+run per column and run `c` fills column `c` downwards, at the smallest height
+cap that fits the list into the column count (binary search, then a greedy
+split at that cap). That is the decisive choice: at 12k media a screen holds
+about 15 tiles, so a single top-to-bottom stream would make every screen one
+hue and the spectrum would arrive after hundreds of screens. Contiguous runs put
+the whole wheel on screen at any scroll. Because a tile's height scales with the
+column width, the cut is invariant to window resizing; only the column count or
+the data changes it.
+
+**Columns.** Five by default, 3–8 from the route band's 96 pt ruler (six stops,
+click a stop; `[`/`]` step). The count persists in `settings.json` as
+`gallery_columns`. A change re-cuts the wall and keeps the selected tile at the
+same screen height.
+
+**Selection.** One tile is always selected. `j`/`k` move down and up a column;
+`h`/`l` pick the nearest tile by centre in the adjacent column; `g g` first,
+`G` last; the tile is revealed with a 24 pt margin, or its top when it is taller
+than the viewport. The ring is a 2 pt accent wrapper two points outside the
+tile, drawn under it (Rune has no outline on images). The footer's status slot
+reads the focused tile's post, `@handle · 28 Nov 2026`.
+
+**Open.** Click or Enter opens the post and its media at size: the bookmark is
+loaded by id, the wall tile's URL is matched to the post's media list, and the
+lightbox opens on that image. Back returns to the wall at the same scroll
+offset and selection.
+
+**States.** Under 400 ms of a wall read the band shows nothing extra and then
+`loading`; a read failure shows `could not read the media index` and `retry`;
+an archive with no analysed media shows `no saved media` and `back to feed`.
+
+**Mounting.** Only tiles within one screen above and below the viewport are
+built, keyed by media id, at their absolute rectangle; the map keeps the full
+height so the scrollbar is stable. Images are requested at twice the column
+width and go through the ordinary media queue, so the wall never starts a
+second one.
+
+The unmeasured section from the design (a `not measured` marker with a
+`measure` action that runs the pass in-app) is not implemented yet: the CLI's
+`media-index` fills the queue today, and a fresh archive shows the empty state
+above.
 
 ## Measured (reference host, 2026-11-30)
 

@@ -15,10 +15,10 @@
 use crate::types::{
     AuthorSummary, BookmarkPage, BookmarkQuery, BookmarkSelection, BookmarkStats, BulkResult,
     CalendarData, CalendarRequest, CalendarYearData, CalendarYearRequest, DirectoryPageRequest,
-    ExportRequest, ExportSummary, FilterSpec, GalleryPage, GalleryPageRequest, GraphData,
-    GraphRequest, HistoryDetail, HistoryListRequest, HistoryPage, ImportBatchPreview,
-    ImportBatchSummary, ImportPreview, ImportProgress, PaginatedResponse, SavedSearch, TagColor,
-    TagMutation, TopicSummary, UndoResult,
+    ExportRequest, ExportSummary, FilterSpec, GallerySnapshot, GraphData, GraphRequest,
+    HistoryDetail, HistoryListRequest, HistoryPage, ImportBatchPreview, ImportBatchSummary,
+    ImportPreview, ImportProgress, PaginatedResponse, SavedSearch, TagColor, TagMutation,
+    TopicSummary, UndoResult,
 };
 use crate::AppServices;
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -161,7 +161,7 @@ pub enum Command {
     },
     AuthorPage(DirectoryPageRequest),
     TopicPage(DirectoryPageRequest),
-    GalleryPage(GalleryPageRequest),
+    Gallery,
     HistoryList(HistoryListRequest),
     HistoryDetail(i64),
     UndoLatest,
@@ -338,9 +338,9 @@ pub enum Response {
         id: RequestId,
         result: Result<PaginatedResponse<TopicSummary>, StoreError>,
     },
-    GalleryPage {
+    Gallery {
         id: RequestId,
-        result: Result<GalleryPage, StoreError>,
+        result: Result<GallerySnapshot, StoreError>,
     },
     HistoryList {
         id: RequestId,
@@ -410,7 +410,7 @@ impl Response {
             | Self::ImportFiles { id, .. }
             | Self::AuthorPage { id, .. }
             | Self::TopicPage { id, .. }
-            | Self::GalleryPage { id, .. }
+            | Self::Gallery { id, .. }
             | Self::HistoryList { id, .. }
             | Self::HistoryDetail { id, .. }
             | Self::UndoLatest { id, .. }
@@ -747,8 +747,8 @@ impl StoreHandle {
         self.issue(Command::TopicPage(request))
     }
 
-    pub fn gallery_page(&self, request: GalleryPageRequest) -> RequestId {
-        self.issue(Command::GalleryPage(request))
+    pub fn gallery(&self) -> RequestId {
+        self.issue(Command::Gallery)
     }
 
     pub fn history_list(&self, request: HistoryListRequest) -> RequestId {
@@ -1050,11 +1050,9 @@ fn dispatch(services: &mut AppServices, request: Request) -> Response {
             id,
             result: services.topic_page(&request).map_err(StoreError::from),
         },
-        Command::GalleryPage(request) => Response::GalleryPage {
+        Command::Gallery => Response::Gallery {
             id,
-            result: services
-                .gallery_page(request.offset, request.limit)
-                .map_err(StoreError::from),
+            result: services.gallery().map_err(StoreError::from),
         },
         Command::HistoryList(request) => Response::HistoryList {
             id,

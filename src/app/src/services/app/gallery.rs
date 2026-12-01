@@ -1,15 +1,15 @@
 use super::AppServices;
-use crate::types::{GalleryPage, GalleryTile, PaginatedResponse};
+use crate::types::{GallerySnapshot, GalleryTile};
 use anyhow::{Context, Result};
 
 impl AppServices {
-    /// One page of the colour gallery, ordered by hue. Only media whose palette
-    /// has been analysed appears: a tile with no stored hue cannot be sorted and
-    /// would sit at the end of an otherwise ordered spectrum.
-    pub fn gallery_page(&self, offset: usize, limit: usize) -> Result<GalleryPage> {
-        let (items, total) = self
+    /// The whole colour wall in one read: chromatic tiles by hue, then neutral
+    /// tiles by lightness. Each tile carries the post it belongs to, because a
+    /// tile click opens that post and its media, not a feed row.
+    pub fn gallery(&self) -> Result<GallerySnapshot> {
+        let (items, chromatic) = self
             .db
-            .gallery_page(offset, limit)
+            .gallery_snapshot()
             .context("failed to read the colour gallery")?;
         let tiles = items
             .into_iter()
@@ -24,8 +24,10 @@ impl AppServices {
                 hue: item.hue,
                 chroma: item.chroma,
                 lightness: item.lightness,
+                handle: item.handle,
+                tweeted_at: item.tweeted_at,
             })
             .collect();
-        Ok(PaginatedResponse::new(tiles, total, offset, limit))
+        Ok(GallerySnapshot { tiles, chromatic })
     }
 }

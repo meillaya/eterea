@@ -16,10 +16,10 @@ use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use eterea_app::{
     AuthorSummary, BookmarkQuery, BookmarkSelection, BookmarkStats, CalendarData, CalendarRequest,
     CalendarYearData, CalendarYearRequest, DirectoryPageRequest, ExportFormat, ExportRequest,
-    ExportScope, FilterSpec, GalleryPageRequest, GalleryTile, GraphData, GraphRequest,
-    HistoryDetail, HistoryEvent, HistoryKind, HistoryListRequest, HistoryState, ImportBatchPreview,
-    ImportBatchSummary, ImportProgress, RepairEvent, RepairOptions, RequestId, Response,
-    SavedSearch, StoreHandle, TagMutation, TagSuggestion, TopicSummary, TrashEntry,
+    ExportScope, FilterSpec, GalleryTile, GraphData, GraphRequest, HistoryDetail, HistoryEvent,
+    HistoryKind, HistoryListRequest, HistoryState, ImportBatchPreview, ImportBatchSummary,
+    ImportProgress, RepairEvent, RepairOptions, RequestId, Response, SavedSearch, StoreHandle,
+    TagMutation, TagSuggestion, TopicSummary, TrashEntry,
 };
 use eterea_media::{ImageKind, VideoCache, VideoCacheConfig, VideoPlayer, VideoPlayerOptions};
 use eterea_ui_model::{Mode, Route};
@@ -47,12 +47,19 @@ const DETAIL_CONTENT: f32 = 740.0;
 const RAIL: f32 = 86.0;
 const GAP: f32 = 12.0;
 const PAGE: usize = 48;
-/// Colour-gallery page size. A page fills about two screens at four columns.
-const GALLERY_PAGE: usize = 60;
-/// Target tile width; the column count follows the window width.
-const GALLERY_TILE_TARGET: f32 = 280.0;
-/// Space between gallery tiles, in points.
-const GALLERY_GAP: f32 = 10.0;
+/// Gallery wall geometry. The wall is full-bleed: 24 pt inset each side, 8 pt
+/// between tiles, 16 pt above the first tile and 24 pt below the last.
+const GALLERY_INSET: f32 = 24.0;
+const GALLERY_GAP: f32 = 8.0;
+const GALLERY_TOP: f32 = 16.0;
+const GALLERY_BOTTOM: f32 = 24.0;
+/// The neutral section starts 32 pt after the last chromatic tile, then a 1 pt
+/// rule, an 11 pt gap, the 15 pt label line and 16 pt more.
+const GALLERY_MARK_GAP: f32 = 32.0;
+const GALLERY_MARK_HEIGHT: f32 = 43.0;
+const GALLERY_DEFAULT_COLUMNS: usize = 5;
+const GALLERY_MIN_COLUMNS: usize = 3;
+const GALLERY_MAX_COLUMNS: usize = 8;
 /// Estimated feed-row height before the virtual list measures it, in points.
 const FEED_ROW_ESTIMATE: f32 = 420.0;
 /// Directory row heights (including the 4px rhythm) for the virtual lists.
@@ -387,25 +394,31 @@ pub(crate) struct State {
     topics_dirty: bool,
     authors_request: Option<RequestId>,
     topics_request: Option<RequestId>,
-    /// Colour-gallery tiles in hue order, loaded a page at a time.
+    /// The whole colour wall in wall order: chromatic by hue, then neutral.
     gallery: Vec<GalleryTile>,
-    gallery_total: i64,
+    /// How many leading tiles are chromatic; the rest are the neutral section.
+    gallery_chromatic: usize,
+    /// Selected tile index into `gallery`.
+    gallery_selected: usize,
     gallery_pending: bool,
-    gallery_has_more: bool,
-    /// A reload was requested while a page was still in flight.
-    gallery_dirty: bool,
+    gallery_error: Option<String>,
     gallery_request: Option<RequestId>,
-    /// Bookmark whose detail is loading so a gallery tile can open it.
-    gallery_open: Option<String>,
-    /// Laid-out gallery width in points, for the next commit's masonry.
+    /// When the wall read started, for the 400 ms `loading` state.
+    gallery_since: Option<std::time::Instant>,
+    /// Column count, persisted in settings (3..8).
+    gallery_columns: usize,
+    /// Laid-out wall width in points, for the next commit's geometry.
     gallery_width: Live<f32>,
-    /// Laid-out gallery viewport and its scroll offset, for image demand.
+    /// Laid-out wall viewport and its scroll offset, for image demand.
     gallery_viewport: Live<[f32; 2]>,
     gallery_scroll: Live<f32>,
-    /// Scroll offset to restore when the gallery is drawn again after a post.
+    /// Scroll offset to restore when the wall is drawn again after a post.
     gallery_restore: Option<f32>,
-    /// Explicit gallery column count; `None` follows the window width.
-    gallery_columns: Option<usize>,
+    /// Selected media id to restore when the wall is drawn again.
+    gallery_restore_selection: Option<i64>,
+    /// Bookmark and media URL whose detail is loading, so a tile can open the
+    /// post and its image at once.
+    gallery_open: Option<(String, String)>,
     graph: Option<GraphData>,
     /// In-flight graph fetch, so a superseded response cannot overwrite the
     /// snapshot rebuilt after a delete or tag edit.
@@ -571,17 +584,19 @@ impl State {
             authors_request: None,
             topics_request: None,
             gallery: Vec::new(),
-            gallery_total: 0,
+            gallery_chromatic: 0,
+            gallery_selected: 0,
             gallery_pending: false,
-            gallery_has_more: false,
-            gallery_dirty: false,
+            gallery_error: None,
             gallery_request: None,
-            gallery_open: None,
+            gallery_since: None,
+            gallery_columns: GALLERY_DEFAULT_COLUMNS,
             gallery_width: Live::new(0.0),
             gallery_viewport: Live::new([0.0, 0.0]),
             gallery_scroll: Live::new(0.0),
             gallery_restore: None,
-            gallery_columns: None,
+            gallery_restore_selection: None,
+            gallery_open: None,
             graph: None,
             graph_request: None,
             calendar: None,
@@ -866,41 +881,56 @@ impl State {
         }
     }
 
-    /// Load one page of the colour gallery. A request for offset 0 replaces the
-    /// tiles so a re-entry after more palettes were analysed shows the new order.
-    fn request_gallery(&mut self, offset: usize) {
+    /// Read the whole wall once. It is not paged: the wall cuts one ordered
+    /// list into columns, so a page boundary would show as a seam.
+    fn request_gallery(&mut self) {
         if self.gallery_pending {
-            if offset == 0 {
-                self.gallery_dirty = true;
-            }
             return;
         }
         let Some(store) = self.store.clone() else {
             return;
         };
         self.gallery_pending = true;
-        self.gallery_dirty = false;
+        self.gallery_error = None;
+        self.gallery_since = Some(std::time::Instant::now());
         self.pending_views += 1;
-        self.gallery_request = Some(store.gallery_page(GalleryPageRequest {
-            offset,
-            limit: GALLERY_PAGE,
-        }));
+        self.gallery_request = Some(store.gallery());
     }
 
-    fn load_more_gallery(&mut self) {
-        if self.gallery.len() < self.gallery_total as usize {
-            self.request_gallery(self.gallery.len());
+    /// Change the column count and keep the selected tile at the same screen
+    /// height: the cut is recomputed, the tiles move, the reader does not.
+    fn set_gallery_columns(&mut self, columns: usize) {
+        let columns = columns.clamp(GALLERY_MIN_COLUMNS, GALLERY_MAX_COLUMNS);
+        if columns == self.gallery_columns {
+            return;
+        }
+        let scroll = self.gallery_scroll.get();
+        let screen_y = gallery_geometry(self)
+            .rects
+            .get(self.gallery_selected)
+            .map(|rect| rect.y - scroll);
+        self.gallery_columns = columns;
+        settings::save_gallery_columns(columns);
+        if let (Some(screen_y), Some(rect)) = (
+            screen_y,
+            gallery_geometry(self).rects.get(self.gallery_selected),
+        ) {
+            self.gallery_restore = Some((rect.y - screen_y).max(0.0));
         }
     }
 
-    /// Open the post a gallery tile belongs to. The bookmark is loaded by id
-    /// because the gallery is not a page of the feed, so the post is not in
-    /// `state.posts` yet.
-    fn open_gallery_post(&mut self, bookmark_id: String) {
+    /// Open the post a gallery tile belongs to and its media at size. The
+    /// bookmark is loaded by id because the wall is not a page of the feed.
+    fn open_gallery_tile(&mut self, bookmark_id: String, display_url: String) {
         let Some(store) = self.store.clone() else {
             return;
         };
-        self.gallery_open = Some(bookmark_id.clone());
+        self.gallery_restore = Some(self.gallery_scroll.get());
+        self.gallery_restore_selection = self
+            .gallery
+            .get(self.gallery_selected)
+            .map(|tile| tile.media_id);
+        self.gallery_open = Some((bookmark_id.clone(), display_url));
         self.pending_views += 1;
         store.detail(bookmark_id);
     }
@@ -1000,7 +1030,20 @@ impl State {
                 self.topics_dirty = false;
                 self.request_topics(0);
             }
-            Route::Gallery => self.request_gallery(0),
+            Route::Gallery => {
+                if let Some(media_id) = self.gallery_restore_selection.take() {
+                    if let Some(index) = self
+                        .gallery
+                        .iter()
+                        .position(|tile| tile.media_id == media_id)
+                    {
+                        self.gallery_selected = index;
+                    }
+                }
+                if self.gallery.is_empty() && !self.gallery_pending {
+                    self.request_gallery();
+                }
+            }
             Route::Graph => {
                 if self.graph.is_none() && self.graph_request.is_none() {
                     self.request_graph();
@@ -1565,6 +1608,10 @@ fn setup(state: &mut State, waker: Waker) {
         _ => None,
     };
     state.text_size = stored.text_size.unwrap_or(0).min(2);
+    state.gallery_columns = stored
+        .gallery_columns
+        .unwrap_or(GALLERY_DEFAULT_COLUMNS)
+        .clamp(GALLERY_MIN_COLUMNS, GALLERY_MAX_COLUMNS);
     theme::set_text_scale(match state.text_size {
         1 => 1.12,
         2 => 1.24,
@@ -2001,34 +2048,19 @@ fn refresh_media_demand(state: &mut State) {
     let mut freshly_loaded: Vec<usize> = Vec::new();
     match state.route {
         Route::Gallery => {
-            // Only the tiles within a screen above and two below the viewport
-            // are asked for; the masonry geometry is the same one the view uses.
-            let width = state.gallery_width.get();
-            if width > 0.0 && !state.gallery.is_empty() {
-                let available = width.max(1.0);
-                let columns = gallery_columns_now(state);
-                let aspects: Vec<f32> = state
-                    .gallery
-                    .iter()
-                    .map(|tile| {
-                        if tile.width > 0 && tile.height > 0 {
-                            tile.width as f32 / tile.height as f32
-                        } else {
-                            1.0
-                        }
-                    })
-                    .collect();
-                let (rects, _) =
-                    eterea_logic::masonry::layout(&aspects, available, columns, GALLERY_GAP);
-                let viewport_height = state.gallery_viewport.get()[1];
+            // Only the tiles within one screen above and below the viewport are
+            // asked for, and at twice the column width so the wall stays sharp.
+            if !state.gallery.is_empty() && state.gallery_width.get() > 0.0 {
+                let geometry = gallery_geometry(state);
+                let viewport_height = state.gallery_viewport.get()[1].max(1.0);
                 let scroll = state.gallery_scroll.get();
                 let top = (scroll - viewport_height).max(0.0);
                 let bottom = scroll + viewport_height * 2.0;
-                for (index, rect) in rects.iter().enumerate() {
+                for rect in &geometry.rects {
                     if !rect.intersects(top, bottom) {
                         continue;
                     }
-                    let Some(tile) = state.gallery.get(index) else {
+                    let Some(tile) = state.gallery.get(rect.index) else {
                         continue;
                     };
                     let kind = if tile.media_type == "image" {
@@ -2040,7 +2072,7 @@ fn refresh_media_demand(state: &mut State) {
                         &mut desired,
                         &tile.display_url,
                         kind,
-                        Some(round_px(rect.w, scale)),
+                        Some(round_px(rect.w * 2.0, scale)),
                     );
                 }
             }
@@ -2623,32 +2655,33 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                 }
             }
         }
-        Response::GalleryPage { id, result } => {
+        Response::Gallery { id, result } => {
             if state.gallery_request != Some(id) {
                 return;
             }
             state.gallery_request = None;
             state.pending_views = state.pending_views.saturating_sub(1);
             state.gallery_pending = false;
+            state.gallery_since = None;
             match result {
-                Ok(page) => {
-                    let replace = page.offset == 0 || state.gallery.is_empty();
-                    state.gallery_total = page.total;
-                    state.gallery_has_more = page.has_more;
-                    if replace {
-                        state.gallery = page.items;
-                        state.gallery_scroll.set(0.0);
-                    } else {
-                        state.gallery.extend(page.items);
+                Ok(snapshot) => {
+                    state.gallery = snapshot.tiles;
+                    state.gallery_chromatic = snapshot.chromatic.min(state.gallery.len());
+                    if let Some(media_id) = state.gallery_restore_selection.take() {
+                        if let Some(index) = state
+                            .gallery
+                            .iter()
+                            .position(|tile| tile.media_id == media_id)
+                        {
+                            state.gallery_selected = index;
+                        }
                     }
-                    if state.gallery_dirty && state.route == Route::Gallery {
-                        state.request_gallery(0);
-                    }
+                    state.gallery_selected = state
+                        .gallery_selected
+                        .min(state.gallery.len().saturating_sub(1));
                 }
                 Err(error) => {
-                    state.gallery_has_more = false;
-                    let now = clock;
-                    state.set_status(error.message, now);
+                    state.gallery_error = Some(error.message);
                 }
             }
         }
@@ -3160,22 +3193,30 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             }
         }
         Response::Detail { result, .. } => {
-            let Some(bookmark_id) = state.gallery_open.take() else {
+            let Some((bookmark_id, display_url)) = state.gallery_open.take() else {
                 return;
             };
             state.pending_views = state.pending_views.saturating_sub(1);
             match *result {
                 Ok(Some(bookmark)) if bookmark.id == bookmark_id => {
-                    // A gallery tile opens the post on its own: the feed page in
-                    // memory is not this post's context, so replace it and let
-                    // Back return to the gallery.
-                    state.posts = vec![Post::from_bookmark(&bookmark)];
+                    // A tile is a media item, so the post opens with that image
+                    // in the lightbox. The feed page in memory is not this
+                    // post's context, so replace it and let Back return to the
+                    // wall.
+                    let post = Post::from_bookmark(&bookmark);
+                    let media_index = post
+                        .media
+                        .iter()
+                        .position(|item| item.key == model::best_media_url(&display_url))
+                        .unwrap_or(0);
+                    state.posts = vec![post];
                     state.selected = 0;
                     state.thread.clear();
                     state.thread_anchor = None;
                     state.thread_request = None;
                     clear_selection(state);
                     open_detail(state);
+                    open_lightbox(state, (0, media_index));
                 }
                 Ok(_) => {
                     let now = clock;
@@ -3266,7 +3307,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    if gallery_key(state, event) {
+    if gallery_key(state, event, tx) {
         return true;
     }
     if let Some(handled) = graph_key(state, event) {
@@ -3863,21 +3904,159 @@ fn restore_feed_filter(state: &mut State, filter: Option<Filter>) {
     }
 }
 
-/// Gallery keys: `[` / `]` choose the column density.
-fn gallery_key(state: &mut State, event: &KeyEvent) -> bool {
+/// Which way a gallery key moves the selection.
+enum GalleryStep {
+    Down,
+    Up,
+    Left,
+    Right,
+}
+
+/// Gallery keys: move across the wall, change columns, open the selected tile.
+fn gallery_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.route != Route::Gallery {
         return false;
     }
+    let clock = tx.clock();
     match &event.key {
         Key::Text(t) if t.as_str() == "[" => {
-            state.gallery_columns = Some(gallery_columns_now(state).saturating_sub(1).max(1));
+            state.set_gallery_columns(state.gallery_columns.saturating_sub(1));
             true
         }
         Key::Text(t) if t.as_str() == "]" => {
-            state.gallery_columns = Some((gallery_columns_now(state) + 1).min(8));
+            state.set_gallery_columns(state.gallery_columns + 1);
+            true
+        }
+        Key::Text(t) if t.as_str() == "j" || matches!(event.key, Key::Down) => {
+            gallery_step(state, tx, GalleryStep::Down);
+            true
+        }
+        Key::Text(t) if t.as_str() == "k" || matches!(event.key, Key::Up) => {
+            gallery_step(state, tx, GalleryStep::Up);
+            true
+        }
+        Key::Text(t) if t.as_str() == "h" || matches!(event.key, Key::Left) => {
+            gallery_step(state, tx, GalleryStep::Left);
+            true
+        }
+        Key::Text(t) if t.as_str() == "l" || matches!(event.key, Key::Right) => {
+            gallery_step(state, tx, GalleryStep::Right);
+            true
+        }
+        Key::Text(t) if t.as_str() == "g" => {
+            let second = state
+                .pending_g
+                .take()
+                .is_some_and(|first| clock - first <= 0.8);
+            if second {
+                gallery_select(state, tx, 0);
+            } else {
+                state.pending_g = Some(clock);
+            }
+            true
+        }
+        Key::Text(t) if t.as_str() == "G" => {
+            gallery_select(state, tx, usize::MAX);
+            true
+        }
+        Key::Enter => {
+            if let Some(tile) = state.gallery.get(state.gallery_selected) {
+                let (id, url) = (tile.bookmark_id.clone(), tile.display_url.clone());
+                state.open_gallery_tile(id, url);
+            }
+            true
+        }
+        Key::Text(t) if t.as_str() == "/" => {
+            state.open_route(Route::Feed);
+            enter_search(state);
             true
         }
         _ => false,
+    }
+}
+
+fn gallery_step(state: &mut State, tx: &mut Tx, step: GalleryStep) {
+    if state.gallery.is_empty() {
+        return;
+    }
+    let geometry = gallery_geometry(state);
+    let Some(current) = geometry.rects.get(state.gallery_selected).copied() else {
+        return;
+    };
+    let next = match step {
+        GalleryStep::Down | GalleryStep::Up => {
+            let mut column: Vec<eterea_logic::gallery::TileRect> = geometry
+                .rects
+                .iter()
+                .filter(|rect| rect.column == current.column)
+                .copied()
+                .collect();
+            column.sort_by(|left, right| {
+                left.y
+                    .partial_cmp(&right.y)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let position = column.iter().position(|rect| rect.index == current.index);
+            match (position, step) {
+                (Some(position), GalleryStep::Down) => {
+                    column.get(position + 1).map(|rect| rect.index)
+                }
+                (Some(position), _) => position
+                    .checked_sub(1)
+                    .and_then(|previous| column.get(previous))
+                    .map(|rect| rect.index),
+                (None, _) => None,
+            }
+        }
+        GalleryStep::Left | GalleryStep::Right => {
+            let target = match step {
+                GalleryStep::Right => current.column + 1,
+                _ => match current.column.checked_sub(1) {
+                    Some(column) => column,
+                    None => return,
+                },
+            };
+            geometry
+                .rects
+                .iter()
+                .filter(|rect| rect.column == target)
+                .min_by(|left, right| {
+                    (left.centre_y() - current.centre_y())
+                        .abs()
+                        .partial_cmp(&(right.centre_y() - current.centre_y()).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|rect| rect.index)
+        }
+    };
+    if let Some(index) = next {
+        gallery_select(state, tx, index);
+    }
+}
+
+/// Select a tile and bring it into view with a 24 pt margin. A tile taller than
+/// the viewport aligns its top.
+fn gallery_select(state: &mut State, tx: &mut Tx, index: usize) {
+    if state.gallery.is_empty() {
+        return;
+    }
+    state.gallery_selected = index.min(state.gallery.len() - 1);
+    let geometry = gallery_geometry(state);
+    let Some(rect) = geometry.rects.get(state.gallery_selected) else {
+        return;
+    };
+    let viewport = state.gallery_viewport.get()[1].max(1.0);
+    let scroll = state.gallery_scroll.get();
+    let margin = 24.0;
+    let target = if rect.h >= viewport - margin * 2.0 || rect.y < scroll + margin {
+        rect.y - margin
+    } else if rect.y + rect.h > scroll + viewport - margin {
+        rect.y + rect.h - viewport + margin
+    } else {
+        scroll
+    };
+    if (target - scroll).abs() > 0.5 {
+        tx.scroll_to_y("gallery", target.max(0.0));
     }
 }
 
@@ -5056,6 +5235,7 @@ fn header(state: &State, p: Palette, dark: bool) -> El {
         ("feed", Route::Feed),
         ("authors", Route::Authors),
         ("topics", Route::Topics),
+        ("gallery", Route::Gallery),
         ("graph", Route::Graph),
         ("calendar", Route::Calendar),
         ("import", Route::Import),
@@ -5251,6 +5431,7 @@ fn footer(state: &State, p: Palette) -> El {
         .status
         .as_ref()
         .map(|status| status.text.clone())
+        .or_else(|| gallery_focus_label(state))
         .unwrap_or_default();
     row()
         .w_full()
@@ -5261,6 +5442,18 @@ fn footer(state: &State, p: Palette) -> El {
         .fill(p.bg)
         .child(text(message).font(theme::ui(11.5, 400.0)).color(p.muted))
         .child(keys)
+}
+
+/// The wall's footer reads out the focused tile's post, `@handle · 28 Nov 2026`.
+fn gallery_focus_label(state: &State) -> Option<String> {
+    if state.route != Route::Gallery {
+        return None;
+    }
+    let tile = state.gallery.get(state.gallery_selected)?;
+    let date = chrono::DateTime::from_timestamp(tile.tweeted_at, 0)
+        .map(model::display_date)
+        .unwrap_or_default();
+    Some(format!("@{} · {}", tile.handle, date))
 }
 
 fn onboarding(state: &State, p: Palette) -> El {
@@ -5500,129 +5693,272 @@ fn feed_row(state: &State, index: usize, p: Palette, highlight: Option<&str>) ->
     )
 }
 
-/// Columns the gallery is drawn in: the explicit count from `[`/`]`, or one per
-/// [`GALLERY_TILE_TARGET`] points of the laid-out width.
-fn gallery_columns_now(state: &State) -> usize {
-    if let Some(count) = state.gallery_columns {
-        return count.clamp(1, 8);
-    }
-    let available = state.gallery_width.get().max(1.0);
-    eterea_logic::masonry::columns_for(available, GALLERY_TILE_TARGET, 6)
+/// Wall geometry: the chromatic section, then the neutral marker and section.
+///
+/// Rune has no masonry primitive, so the wall places every tile absolutely from
+/// `eterea_logic::gallery`, which the keyboard and the image-demand pass use
+/// too, so all three agree on exactly where a tile is.
+struct GalleryGeometry {
+    /// One rectangle per tile, in wall order.
+    rects: Vec<eterea_logic::gallery::TileRect>,
+    /// Full scroll-content height.
+    height: f32,
+    /// Where the neutral rule sits, when there is a neutral section.
+    neutral_top: Option<f32>,
 }
 
-/// Colour gallery: every analysed image as a tile, sorted by hue, mono last.
-///
-/// Rune has no masonry primitive, so the tiles are placed absolutely from
-/// `eterea_logic::masonry`, which the image-demand pass also uses. The page is
-/// paginated rather than virtualised: a page is small and appending is cheap.
-fn gallery_view(state: &State, p: Palette) -> El {
-    const PAD: f32 = 40.0;
-    // The scrolling area is already inside the page padding, so its width is
-    // the room the grid has.
-    let available = state.gallery_width.get().max(1.0);
-    let columns = gallery_columns_now(state);
-
-    let column = col().w_full().grow(1.0).min_h(0.0).px(PAD).pt(28.0);
-    if state.gallery.is_empty() {
-        let message = if state.gallery_pending {
-            "loading"
-        } else {
-            "no images analysed yet"
-        };
-        return column
-            .items_center()
-            .justify_center()
-            .child(text(message).font(theme::serif(24.0)).color(p.muted));
+fn gallery_aspect(tile: &GalleryTile) -> f32 {
+    if tile.width > 0 && tile.height > 0 {
+        tile.width as f32 / tile.height as f32
+    } else {
+        1.0
     }
+}
 
-    let aspects: Vec<f32> = state
-        .gallery
-        .iter()
-        .map(|tile| {
-            if tile.width > 0 && tile.height > 0 {
-                tile.width as f32 / tile.height as f32
-            } else {
-                1.0
-            }
-        })
-        .collect();
-    let (rects, height) = eterea_logic::masonry::layout(&aspects, available, columns, GALLERY_GAP);
-
-    let mut grid = col().w_full().h(height).key("gallery-grid");
-    for (index, rect) in rects.iter().enumerate() {
-        let Some(tile) = state.gallery.get(index) else {
-            continue;
-        };
-        grid = grid.child(gallery_tile(state, tile, p, rect));
-    }
-
-    let scroll = state.gallery_scroll.clone();
-    let viewport = state.gallery_viewport.clone();
-    let width_cell = state.gallery_width.clone();
-    let mut content = col().w_full().pb(160.0).child(
-        row()
-            .w_full()
-            .h(34.0)
-            .center_y()
-            .justify_between()
-            .child(
-                text(format!("{} images", state.gallery_total))
-                    .font(theme::mono(10.5))
-                    .color(p.muted),
-            )
-            .child(text("hue → mono").font(theme::mono(10.5)).color(p.muted)),
+fn gallery_geometry(state: &State) -> GalleryGeometry {
+    let width = state.gallery_width.get().max(1.0);
+    let columns = state
+        .gallery_columns
+        .clamp(GALLERY_MIN_COLUMNS, GALLERY_MAX_COLUMNS);
+    let aspects: Vec<f32> = state.gallery.iter().map(gallery_aspect).collect();
+    let chromatic = state.gallery_chromatic.min(aspects.len());
+    let (chromatic_tiles, mut end) = eterea_logic::gallery::layout(
+        &aspects[..chromatic],
+        width,
+        columns,
+        GALLERY_GAP,
+        GALLERY_INSET,
+        GALLERY_TOP,
     );
-    content = content.child(grid);
-    if state.gallery_pending && state.gallery_has_more {
-        content = content.child(
-            row()
-                .w_full()
-                .py(24.0)
-                .justify_center()
-                .child(text("loading").font(theme::mono(10.5)).color(p.muted)),
+    let mut rects = chromatic_tiles;
+    let mut neutral_top = None;
+    if chromatic < aspects.len() {
+        let mark = end + GALLERY_MARK_GAP;
+        neutral_top = Some(mark);
+        let (neutral_tiles, bottom) = eterea_logic::gallery::layout(
+            &aspects[chromatic..],
+            width,
+            columns,
+            GALLERY_GAP,
+            GALLERY_INSET,
+            mark + GALLERY_MARK_HEIGHT,
         );
+        rects.extend(neutral_tiles.into_iter().map(|mut rect| {
+            rect.index += chromatic;
+            rect
+        }));
+        end = bottom;
     }
-    column.child(
-        content
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .key("gallery")
-            .grow(1.0)
-            .min_h(0.0)
-            .on_scroll_offset(move |pos| {
-                scroll.set(pos.offset[1]);
-            })
-            .on_layout_tx(move |state: &mut State, rect: [f32; 4], tx: &mut Tx| {
-                width_cell.set(rect[2]);
-                viewport.set([rect[1], rect[3]]);
-                if let Some(offset) = state.gallery_restore.take() {
-                    tx.scroll_to_y("gallery", offset);
-                }
+    GalleryGeometry {
+        rects,
+        height: end + GALLERY_BOTTOM,
+        neutral_top,
+    }
+}
+
+/// Thousands-separated count for the route band, e.g. `12,270`.
+fn thousands(value: usize) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The colour wall: a fixed 40 pt route band, then the scrolling map.
+fn gallery_view(state: &State, p: Palette) -> El {
+    let columns = state
+        .gallery_columns
+        .clamp(GALLERY_MIN_COLUMNS, GALLERY_MAX_COLUMNS);
+    let loading = state.gallery_pending
+        && state
+            .gallery_since
+            .is_some_and(|since| since.elapsed() >= Duration::from_millis(400));
+    let count = if loading {
+        "loading".to_string()
+    } else {
+        thousands(state.gallery.len())
+    };
+    let band = row()
+        .w_full()
+        .h(40.0)
+        .px(GALLERY_INSET)
+        .center_y()
+        .justify_between()
+        .child(text(count).font(theme::mono(10.5)).color(p.muted))
+        .child(gallery_column_control(p, columns));
+    let body = col().w_full().grow(1.0).min_h(0.0).child(band);
+    if state.gallery.is_empty() {
+        return body.child(gallery_placeholder(state, p));
+    }
+
+    let geometry = gallery_geometry(state);
+    let scroll = state.gallery_scroll.get();
+    let viewport_height = state.gallery_viewport.get()[1].max(1.0);
+    let window_top = (scroll - viewport_height).max(0.0);
+    let window_bottom = scroll + viewport_height * 2.0;
+    let content_width = (state.gallery_width.get() - GALLERY_INSET * 2.0).max(1.0);
+    let mut map = col().w_full().h(geometry.height).key("gallery-map");
+    if let Some(mark) = geometry.neutral_top {
+        if mark < window_bottom && mark + GALLERY_MARK_HEIGHT > window_top {
+            map = map.child(neutral_mark(mark, content_width, p));
+        }
+    }
+    for rect in &geometry.rects {
+        if !rect.intersects(window_top, window_bottom) {
+            continue;
+        }
+        if rect.index == state.gallery_selected {
+            // Rune has no outline on images: the ring is a wrapper two points
+            // outside the tile, drawn under it.
+            map = map.child(
+                el().absolute(rect.x - 2.0, rect.y - 2.0)
+                    .w(rect.w + 4.0)
+                    .h(rect.h + 4.0)
+                    .radius(4.0)
+                    .fill(p.accent),
+            );
+        }
+        map = map.child(gallery_tile(state, rect, p));
+    }
+
+    let scroll_cell = state.gallery_scroll.clone();
+    let viewport_cell = state.gallery_viewport.clone();
+    let width_cell = state.gallery_width.clone();
+    body.child(
+        map.scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .key("gallery")
+        .grow(1.0)
+        .min_h(0.0)
+        .on_scroll_offset(move |pos| {
+            scroll_cell.set(pos.offset[1]);
+        })
+        .on_layout_tx(move |state: &mut State, rect: [f32; 4], tx: &mut Tx| {
+            width_cell.set(rect[2]);
+            viewport_cell.set([rect[1], rect[3]]);
+            if let Some(offset) = state.gallery_restore.take() {
+                tx.scroll_to_y("gallery", offset);
+            } else {
                 tx.live_only();
-            })
-            .on_at_bottom(|state: &mut State, at| {
-                if at {
-                    state.load_more_gallery();
-                }
-            }),
+            }
+        }),
     )
 }
 
-/// One gallery tile: the image, or its band while the bytes are in flight.
-fn gallery_tile(
-    state: &State,
-    tile: &GalleryTile,
-    p: Palette,
-    rect: &eterea_logic::masonry::MasonryRect,
-) -> El {
-    let key = &tile.display_url;
-    let id = tile.bookmark_id.clone();
+/// Empty, loading and error states for the wall.
+fn gallery_placeholder(state: &State, p: Palette) -> El {
+    if let Some(message) = state.gallery_error.clone() {
+        return col()
+            .w_full()
+            .grow(1.0)
+            .justify_center()
+            .items_center()
+            .gap(10.0)
+            .child(text(message).font(theme::serif(24.0)).color(p.ink))
+            .child(
+                text("retry")
+                    .font(theme::ui(13.0, 400.0))
+                    .color(p.accent)
+                    .role("button")
+                    .label("retry")
+                    .on_press(|state: &mut State| state.request_gallery()),
+            );
+    }
+    if state.gallery_pending {
+        return col().w_full().grow(1.0);
+    }
+    col()
+        .w_full()
+        .grow(1.0)
+        .justify_center()
+        .items_center()
+        .gap(10.0)
+        .child(text("no saved media").font(theme::serif(24.0)).color(p.ink))
+        .child(
+            text("back to feed")
+                .font(theme::ui(13.0, 400.0))
+                .color(p.muted)
+                .on_press(|state: &mut State| state.open_route(Route::Feed)),
+        )
+}
+
+/// `columns` label, a 96 pt ruler of six stops and the current count.
+fn gallery_column_control(p: Palette, columns: usize) -> El {
+    let mut track = el()
+        .w(96.0)
+        .h(24.0)
+        .role("slider")
+        .label("columns")
+        .child(el().absolute(0.0, 11.5).w(96.0).h(1.0).fill(p.line));
+    for step in 0..6 {
+        let value = GALLERY_MIN_COLUMNS + step;
+        let x = step as f32 * 96.0 / 5.0;
+        let active = value == columns;
+        track = track
+            .child(
+                el().absolute(
+                    x - if active { 1.0 } else { 0.5 },
+                    if active { 5.0 } else { 8.0 },
+                )
+                .w(if active { 2.0 } else { 1.0 })
+                .h(if active { 14.0 } else { 8.0 })
+                .fill(if active { p.accent } else { p.muted }),
+            )
+            .child(
+                el().absolute((x - 8.0).max(0.0), 0.0)
+                    .w(16.0)
+                    .h(24.0)
+                    .role("button")
+                    .label(format!("{value} columns"))
+                    .on_press(move |state: &mut State| state.set_gallery_columns(value)),
+            );
+    }
+    row()
+        .h(24.0)
+        .gap(12.0)
+        .center_y()
+        .child(text("columns").font(theme::mono(10.5)).color(p.muted))
+        .child(track)
+        .child(
+            text(columns.to_string())
+                .font(theme::mono(10.5))
+                .color(p.ink),
+        )
+}
+
+/// The rule and label between the chromatic and neutral sections.
+fn neutral_mark(top: f32, width: f32, p: Palette) -> El {
+    el().absolute(GALLERY_INSET, top)
+        .w(width)
+        .child(el().w_full().h(1.0).fill(p.line))
+        .child(
+            row()
+                .w_full()
+                .pt(11.0)
+                .child(text("neutral").font(theme::mono(10.5)).color(p.muted)),
+        )
+}
+
+/// One tile: the image at cover, or its band while the bytes are in flight.
+fn gallery_tile(state: &State, rect: &eterea_logic::gallery::TileRect, p: Palette) -> El {
+    let Some(tile) = state.gallery.get(rect.index) else {
+        return col();
+    };
+    let video = tile.media_type != "image";
     let label = tile
         .alt
         .clone()
         .filter(|alt| !alt.trim().is_empty())
-        .unwrap_or_else(|| hue_label(tile.hue));
+        .unwrap_or_else(|| format!("@{}", tile.handle));
+    let id = tile.bookmark_id.clone();
+    let url = tile.display_url.clone();
+    let index = rect.index;
     let mut view = el()
         .key(format!("gallery-tile-{}", tile.media_id))
         .absolute(rect.x, rect.y)
@@ -5635,20 +5971,23 @@ fn gallery_tile(
         .role("button")
         .label(label)
         .on_press_tx(move |state: &mut State, _tx: &mut Tx| {
-            state.gallery_restore = Some(state.gallery_scroll.get());
-            state.open_gallery_post(id.clone());
+            state.gallery_selected = index;
+            state.open_gallery_tile(id.clone(), url.clone());
         });
-    if let Some(image) = state.images.resolve(key) {
+    if let Some(image) = state.images.resolve(&tile.display_url) {
         view = view.pixels_fit(image.pixels(), SurfaceFit::Fill);
     }
-    view
-}
-
-fn hue_label(hue: Option<f32>) -> String {
-    match hue {
-        Some(hue) => format!("hue {hue:.0}°"),
-        None => "mono".to_string(),
+    if video {
+        view = view.child(
+            el().absolute(rect.w / 2.0 - 22.0, rect.h / 2.0 - 22.0)
+                .size(44.0, 44.0)
+                .radius(22.0)
+                .fill(p.bg.alpha(0.86))
+                .center()
+                .child(text("▶").font(theme::ui(14.0, 500.0)).color(p.ink)),
+        );
     }
+    view
 }
 
 fn detail_view(state: &State, p: Palette) -> El {
@@ -6804,6 +7143,7 @@ fn overlay_view(state: &State, p: Palette) -> El {
                 "e export",
                 ": commands",
                 "[ ] gallery columns",
+                "h l across columns",
             ];
             let mut panel = col()
                 .w(320.0)

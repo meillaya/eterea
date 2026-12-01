@@ -34,6 +34,10 @@ pub struct GalleryItem {
     pub height: i64,
     /// `None` for a low-chroma (mono) image; mono items sort after the spectrum.
     pub hue: Option<f32>,
+    /// Author handle without the `@`.
+    pub handle: String,
+    /// Post time, epoch seconds.
+    pub tweeted_at: i64,
     pub chroma: f32,
     pub lightness: f32,
 }
@@ -189,14 +193,11 @@ impl Database {
         Ok((indexed, pending))
     }
 
-    /// One page of the colour gallery, ordered by hue then lightness. Mono
-    /// images sort after the spectrum.
-    pub fn gallery_page(&self, offset: usize, limit: usize) -> Result<(Vec<GalleryItem>, i64)> {
-        let total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM media_analysis ma JOIN media m ON m.id = ma.media_id",
-            [],
-            |row| row.get(0),
-        )?;
+    /// Every analysed tile in wall order: chromatic by hue, then neutral by
+    /// lightness. The wall cuts this one list into columns, so it is read whole
+    /// rather than paged; a page boundary would show as a seam at every page.
+    /// Returns the tiles and how many of them are chromatic (the rest are mono).
+    pub fn gallery_snapshot(&self) -> Result<(Vec<GalleryItem>, usize)> {
         let mut statement = self.conn.prepare(
             r#"SELECT ma.media_id, m.bookmark_id,
                       CASE WHEN m.media_type = 'image' THEN m.url
@@ -204,13 +205,15 @@ impl Database {
                       END AS display_url,
                       m.media_type, m.alt_text,
                       COALESCE(m.width, 0), COALESCE(m.height, 0),
-                      ma.hue, ma.chroma, ma.lightness
-               FROM media_analysis ma JOIN media m ON m.id = ma.media_id
-               ORDER BY (ma.hue IS NULL) ASC, ma.hue ASC, ma.lightness ASC, ma.media_id ASC
-               LIMIT ?1 OFFSET ?2"#,
+                      ma.hue, ma.chroma, ma.lightness,
+                      b.author_handle, b.tweeted_at
+               FROM media_analysis ma
+               JOIN media m ON m.id = ma.media_id
+               JOIN bookmarks b ON b.id = m.bookmark_id
+               ORDER BY (ma.hue IS NULL) ASC, ma.hue ASC, ma.lightness ASC, ma.media_id ASC"#,
         )?;
         let items = statement
-            .query_map(params![limit as i64, offset as i64], |row| {
+            .query_map([], |row| {
                 Ok(GalleryItem {
                     media_id: row.get(0)?,
                     bookmark_id: row.get(1)?,
@@ -222,10 +225,13 @@ impl Database {
                     hue: row.get(7)?,
                     chroma: row.get(8)?,
                     lightness: row.get(9)?,
+                    handle: row.get(10)?,
+                    tweeted_at: row.get(11)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok((items, total))
+        let chromatic = items.iter().filter(|item| item.hue.is_some()).count();
+        Ok((items, chromatic))
     }
 
     /// Re-queue analysed media whose row still has no pixel size, so one more
@@ -315,13 +321,15 @@ mod tests {
         db.store_media_palette(pending[2].media_id, &palette(None, 50.0))
             .unwrap();
 
-        let (items, total) = db.gallery_page(0, 10).unwrap();
-        assert_eq!(total, 3);
+        let (items, chromatic) = db.gallery_snapshot().unwrap();
         assert_eq!(items.len(), 3);
+        assert_eq!(chromatic, 2, "the mono tile is neutral, not chromatic");
         assert_eq!(items[0].hue, Some(30.0));
         assert_eq!(items[1].hue, Some(300.0));
         assert_eq!(items[2].hue, None);
         assert_eq!(items[2].bookmark_id, pending[2].bookmark_id);
+        assert_eq!(items[0].handle, "gallery");
+        assert!(items[0].tweeted_at > 0, "the wall carries the post time");
     }
 
     #[test]
@@ -382,7 +390,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(db.media_palette_status().unwrap(), (0, 2));
-        assert!(db.gallery_page(0, 10).unwrap().0.is_empty());
+        assert!(db.gallery_snapshot().unwrap().0.is_empty());
     }
 
     #[test]

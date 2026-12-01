@@ -202,16 +202,14 @@ pub struct DirectoryPageRequest {
     pub filter: Option<String>,
 }
 
-/// Paged colour-gallery request.
+/// The colour gallery is read whole: the wall cuts one ordered list into
+/// columns, so there is no page offset to ask for.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GalleryPageRequest {
-    pub offset: usize,
-    pub limit: usize,
-}
+pub struct GalleryRequest {}
 
-/// One tile of the colour gallery: the media the tile shows and the hue its
-/// palette analysis produced. `hue` is `None` for a low-chroma (mono) image and
-/// those tiles sort after the spectrum.
+/// One tile of the colour gallery: the media the tile shows, the hue its
+/// palette analysis produced, and the post it belongs to. `hue` is `None` for a
+/// low-chroma (mono) image; those tiles sort after the spectrum.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GalleryTile {
     pub media_id: i64,
@@ -225,10 +223,19 @@ pub struct GalleryTile {
     pub hue: Option<f32>,
     pub chroma: f32,
     pub lightness: f32,
+    /// Author handle without the `@`, for the footer's focused tile.
+    pub handle: String,
+    /// Post time, epoch seconds.
+    pub tweeted_at: i64,
 }
 
-/// One page of gallery tiles; `total` is the number of analysed media rows.
-pub type GalleryPage = PaginatedResponse<GalleryTile>;
+/// Every analysed tile in wall order, plus how many are chromatic: the rest
+/// form the neutral section that follows it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct GallerySnapshot {
+    pub tiles: Vec<GalleryTile>,
+    pub chromatic: usize,
+}
 
 /// Paged history request.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

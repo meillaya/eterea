@@ -39,6 +39,9 @@ pub struct Stored {
     pub motion: Option<String>,
     #[serde(default)]
     pub window: Option<WindowGeometry>,
+    /// Gallery column count (3..8); absent means the default.
+    #[serde(default)]
+    pub gallery_columns: Option<usize>,
 }
 
 pub fn load() -> Stored {
@@ -64,6 +67,13 @@ pub fn save(theme: Option<bool>, avatars: bool, media: bool, text_size: u8, moti
             "system".to_string()
         }
     });
+    write(&stored);
+}
+
+/// Persist the gallery column count without touching any other preference.
+pub fn save_gallery_columns(columns: usize) {
+    let mut stored = load();
+    stored.gallery_columns = Some(columns.clamp(3, 8));
     write(&stored);
 }
 

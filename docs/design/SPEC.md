@@ -105,6 +105,8 @@ No visual/multi-select mode. One selected post at a time.
 | `e` | export CSV/JSON | export | no |
 | `,` | settings | settings | no |
 | `[` / `]` | no | no | no (gallery: columns) |
+| `g g` / `G` | top / end | top / end | gallery: first / last |
+| `h` / `l` | no | no | gallery: previous / next column |
 | `g` then `g` | top of feed | top | no |
 | `G` | end of loaded feed | end | no |
 | mouse back | close overlay or text mode, then previous route | back to feed | close |
@@ -185,21 +187,33 @@ Label level of detail keeps a thousand tags legible: up to 140 tags show every l
 
 ### Gallery
 
-Full-bleed like the graph: after the 56px header and 24px footer, a hue-ordered
-masonry of every analysed image, inset 40px, 10px gaps, 2px radius. Tiles keep
-their intrinsic aspect ratio (recorded during the media pass when the import
-carried none), clamped between 0.6 and 1.8; unknown sizes fall back to a square.
-A tile joins whichever column currently ends highest, so the hue sequence reads
-left to right down the page. Mono images (chroma below 12) sort after the
-spectrum. No captions, no badges, no hover-only controls.
+Full-bleed like the graph. A fixed 40px route band sits at y 56–96: the media
+count at the left (mono 10.5, muted, tabular), and at the right `columns`
+(mono 10.5 muted) with a 96×24 ruler of six stops and the current value (mono
+10.5 ink). The ruler's stops are 1×8 at 60% muted; the active stop is 2×14
+accent; the whole track is the hit area, and `[`/`]` step it. The count persists
+in `settings.json` (`gallery_columns`, 3–8, default 5).
 
-Columns follow the window: one per ~280px, between 2 and 6. `[` and `]` set an
-explicit count from 1 to 8 until the shell restarts. The header is one 34px
-line inside the scroll: the analysed count at the left in 10.5px mono, `hue →
-mono` at the right. Pages of 60 load at the bottom with a muted `loading` row
-while they arrive. Clicking a tile opens its post; Back returns to the gallery
-at the previous scroll offset, then to the feed. Empty state: `no images
-analysed yet` until the first pass stores a palette.
+The wall runs from 96 to 796: 24px inset each side, 8px between tiles, 16px
+above the first tile, 24px below the last. A tile is the column width and
+`round(col / clamp(aspect, 0.62, 2.2))` tall, radius 2, image cover, `band`
+fill while decoding, no border or shadow. The hue-ordered list (chromatic 0→359
+by hue, then neutral by lightness) is cut into **contiguous runs**, one per
+column, at the smallest height cap that fits the column count; run c fills
+column c downwards, so the whole wheel is on screen at any scroll. The neutral
+section starts 32px after the last chromatic tile with a 1px `line` across the
+content and a mono 10.5 `neutral` label 16px under it. Selection is a 2px
+accent ring two points outside the tile, with no slide.
+
+Keys: `j`/`k` down and up a column, `h`/`l` the nearest tile by centre in the
+adjacent column, `g g` first, `G` last, `Enter` opens the post with its media in
+the lightbox, `Esc` leaves, `[`/`]` columns, `/` returns to the feed and opens
+search. Reveal keeps a 24px margin; a tile taller than the viewport aligns its
+top. The footer's status slot reads the focused tile's post, `@handle · 28 Apr
+2025`; its right side stays `keys`. Only tiles within one screen above and below
+are built; images are requested at twice the column width. States: `no saved
+media` + `back to feed`, `could not read the media index` + `retry`, and
+`loading` in the count past 400 ms.
 
 ### Calendar
 
