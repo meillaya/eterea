@@ -22,12 +22,14 @@ default = []
 # Optional local embedding model (ONNX) used by the semantic index. The
 # default build does not compile it: it downloads a matching ONNX Runtime at
 # build time and needs the model files at runtime.
-semantic = ["dep:ort", "dep:tokenizers"]
+semantic = ["dep:ort", "dep:tokenizers", "dep:eterea-media"]
 
 [dependencies]
 # Optional semantic-index inference; not built unless `--features semantic`.
 ort = { version = "2.0.0-rc.15", features = ["download-binaries"], optional = true }
 tokenizers = { version = "0.23.2", optional = true }
+# Media bytes (cache, safe fetch, decode) for the palette/image index.
+eterea-media = { path = "../media", optional = true }
 
 # Pure domain logic (URL classification, video variant selection, color validation)
 eterea-logic = { path = "../logic" }

@@ -123,3 +123,24 @@ queries; a filtered
 feed (tag, author, date, favorites, unread, media) keeps the keyword path. The
 design, measured costs and the remaining gaps are in
 [`docs/design/semantic-search.md`](design/semantic-search.md).
+
+### Colour gallery (no model needed)
+
+The gallery sorts saved images by hue. The palette pass is free and offline by
+default: it only analyses images already in the media cache. `--fetch` opts in
+to downloading the rest (about 1.2 GB for the reference archive):
+
+```bash
+eterea-cli media-status                      # analysed and pending palettes
+eterea-cli media-index                       # cached images only
+eterea-cli media-index --fetch               # opt in to downloading
+eterea-cli media-index --fetch --requeue-missing-dims
+```
+
+`--requeue-missing-dims` re-queues analysed rows whose `media.width`/`height`
+are still unknown, so one more pass records the aspect ratio the masonry needs.
+The pass is resumable and drops bytes it can never fetch or decode. In the
+desktop shell the command palette gains `gallery`: a hue-ordered masonry of
+every analysed image, one page at a time, where a click opens the post. Design
+and measurements are in
+[`docs/design/colour-gallery.md`](design/colour-gallery.md).

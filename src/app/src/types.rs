@@ -202,6 +202,34 @@ pub struct DirectoryPageRequest {
     pub filter: Option<String>,
 }
 
+/// Paged colour-gallery request.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GalleryPageRequest {
+    pub offset: usize,
+    pub limit: usize,
+}
+
+/// One tile of the colour gallery: the media the tile shows and the hue its
+/// palette analysis produced. `hue` is `None` for a low-chroma (mono) image and
+/// those tiles sort after the spectrum.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GalleryTile {
+    pub media_id: i64,
+    pub bookmark_id: String,
+    pub display_url: String,
+    pub media_type: String,
+    /// Alt text the post carried, for the tile's accessible name.
+    pub alt: Option<String>,
+    pub width: i64,
+    pub height: i64,
+    pub hue: Option<f32>,
+    pub chroma: f32,
+    pub lightness: f32,
+}
+
+/// One page of gallery tiles; `total` is the number of analysed media rows.
+pub type GalleryPage = PaginatedResponse<GalleryTile>;
+
 /// Paged history request.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryListRequest {

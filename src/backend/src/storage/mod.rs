@@ -11,6 +11,7 @@ mod export;
 mod filtered_queries;
 mod history;
 mod hydration;
+mod media_index;
 mod metadata;
 mod migrations;
 mod mutations;
@@ -35,6 +36,7 @@ pub use export::{
     EXPORT_JSON_VERSION,
 };
 pub use history::HISTORY_LIMIT;
+pub use media_index::{GalleryItem, PendingMedia};
 pub use mutations::BulkResult;
 pub use queries::{AuthorStats, BookmarkStats};
 pub use query::{

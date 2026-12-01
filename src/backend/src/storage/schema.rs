@@ -343,6 +343,61 @@ AFTER UPDATE OF content ON quoted_tweets BEGIN
     VALUES (NEW.bookmark_id, CAST(strftime('%s', 'now') AS INTEGER));
 END;
 
+-- Media index: palette/hue analysis for the colour gallery and optional image
+-- embeddings. Both are derived, disposable data keyed to the media row (never
+-- the cache path, which evicts) and cascade with the bookmark.
+CREATE TABLE IF NOT EXISTS media_analysis (
+    media_id INTEGER PRIMARY KEY,
+    hue REAL,                      -- NULL for low-chroma (mono) images
+    chroma REAL NOT NULL,
+    lightness REAL NOT NULL,
+    palette_json TEXT NOT NULL,
+    analyzed_at INTEGER NOT NULL,
+    FOREIGN KEY (media_id) REFERENCES media(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_analysis_hue
+    ON media_analysis(hue, lightness);
+
+CREATE TABLE IF NOT EXISTS media_embeddings (
+    media_id INTEGER PRIMARY KEY,
+    model TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL,          -- f32 little-endian, L2-normalised
+    indexed_at INTEGER NOT NULL,
+    FOREIGN KEY (media_id) REFERENCES media(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_embeddings_model ON media_embeddings(model);
+
+CREATE TABLE IF NOT EXISTS media_palette_queue (
+    media_id INTEGER PRIMARY KEY,
+    queued_at INTEGER NOT NULL,
+    FOREIGN KEY (media_id) REFERENCES media(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS media_embedding_queue (
+    media_id INTEGER PRIMARY KEY,
+    queued_at INTEGER NOT NULL,
+    FOREIGN KEY (media_id) REFERENCES media(id) ON DELETE CASCADE
+);
+
+CREATE TRIGGER IF NOT EXISTS media_index_queue_insert
+AFTER INSERT ON media BEGIN
+    INSERT OR REPLACE INTO media_palette_queue (media_id, queued_at)
+    VALUES (NEW.id, CAST(strftime('%s', 'now') AS INTEGER));
+    INSERT OR REPLACE INTO media_embedding_queue (media_id, queued_at)
+    VALUES (NEW.id, CAST(strftime('%s', 'now') AS INTEGER));
+END;
+
+CREATE TRIGGER IF NOT EXISTS media_index_queue_url_update
+AFTER UPDATE OF url, preview_url, poster_url ON media BEGIN
+    INSERT OR REPLACE INTO media_palette_queue (media_id, queued_at)
+    VALUES (NEW.id, CAST(strftime('%s', 'now') AS INTEGER));
+    INSERT OR REPLACE INTO media_embedding_queue (media_id, queued_at)
+    VALUES (NEW.id, CAST(strftime('%s', 'now') AS INTEGER));
+END;
+
 "#;
 
 pub const PRAGMAS: &str = r#"

@@ -7,7 +7,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::OptionalExtension;
 use tracing::debug;
 
-pub const CURRENT_SCHEMA_USER_VERSION: i64 = 9;
+pub const CURRENT_SCHEMA_USER_VERSION: i64 = 10;
 
 /// Pre-v3 FTS external-content document table. The name ended with `_content`,
 /// which is an FTS5 shadow-table suffix for the `bookmarks_fts` virtual table;
@@ -94,6 +94,7 @@ impl Database {
             self.ensure_author_stats_snapshot()?;
             self.backfill_playback_urls()?;
             self.backfill_embedding_queue_once()?;
+            self.backfill_media_index_queues_once()?;
             self.stamp_schema_version()?;
             Ok(())
         })();
@@ -206,6 +207,40 @@ impl Database {
         ))?;
         self.rebuild_search_index()?;
         Ok(true)
+    }
+
+    /// Schema v10: queue every existing media row for palette analysis and
+    /// image embedding once. Marked so later opens do not re-queue an archive
+    /// whose media has been analysed; imports still queue new rows through the
+    /// triggers.
+    fn backfill_media_index_queues_once(&self) -> Result<()> {
+        let done: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_metadata WHERE key = 'media_index_queue_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO media_palette_queue (media_id, queued_at)
+             SELECT id, CAST(strftime('%s', 'now') AS INTEGER) FROM media",
+            [],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO media_embedding_queue (media_id, queued_at)
+             SELECT id, CAST(strftime('%s', 'now') AS INTEGER) FROM media",
+            [],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO app_metadata (key, value)
+             VALUES ('media_index_queue_v1', '1')",
+            [],
+        )?;
+        Ok(())
     }
 
     /// Schema v9: queue the archive for embedding once, when the semantic

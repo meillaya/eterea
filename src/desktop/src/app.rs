@@ -16,10 +16,10 @@ use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use eterea_app::{
     AuthorSummary, BookmarkQuery, BookmarkSelection, BookmarkStats, CalendarData, CalendarRequest,
     CalendarYearData, CalendarYearRequest, DirectoryPageRequest, ExportFormat, ExportRequest,
-    ExportScope, FilterSpec, GraphData, GraphRequest, HistoryDetail, HistoryEvent, HistoryKind,
-    HistoryListRequest, HistoryState, ImportBatchPreview, ImportBatchSummary, ImportProgress,
-    RepairEvent, RepairOptions, RequestId, Response, SavedSearch, StoreHandle, TagMutation,
-    TagSuggestion, TopicSummary, TrashEntry,
+    ExportScope, FilterSpec, GalleryPageRequest, GalleryTile, GraphData, GraphRequest,
+    HistoryDetail, HistoryEvent, HistoryKind, HistoryListRequest, HistoryState, ImportBatchPreview,
+    ImportBatchSummary, ImportProgress, RepairEvent, RepairOptions, RequestId, Response,
+    SavedSearch, StoreHandle, TagMutation, TagSuggestion, TopicSummary, TrashEntry,
 };
 use eterea_media::{ImageKind, VideoCache, VideoCacheConfig, VideoPlayer, VideoPlayerOptions};
 use eterea_ui_model::{Mode, Route};
@@ -47,6 +47,12 @@ const DETAIL_CONTENT: f32 = 740.0;
 const RAIL: f32 = 86.0;
 const GAP: f32 = 12.0;
 const PAGE: usize = 48;
+/// Colour-gallery page size. A page fills about two screens at four columns.
+const GALLERY_PAGE: usize = 60;
+/// Target tile width; the column count follows the window width.
+const GALLERY_TILE_TARGET: f32 = 280.0;
+/// Space between gallery tiles, in points.
+const GALLERY_GAP: f32 = 10.0;
 /// Estimated feed-row height before the virtual list measures it, in points.
 const FEED_ROW_ESTIMATE: f32 = 420.0;
 /// Directory row heights (including the 4px rhythm) for the virtual lists.
@@ -96,6 +102,7 @@ enum CommandItem {
     Unread,
     Authors,
     Topics,
+    Gallery,
     Graph,
     Calendar,
     Import,
@@ -138,6 +145,7 @@ static COMMANDS: std::sync::LazyLock<Vec<(&'static str, CommandItem)>> =
             ("unread", CommandItem::Unread),
             ("authors", CommandItem::Authors),
             ("topics", CommandItem::Topics),
+            ("gallery", CommandItem::Gallery),
             ("graph", CommandItem::Graph),
             ("calendar", CommandItem::Calendar),
             ("import", CommandItem::Import),
@@ -379,6 +387,23 @@ pub(crate) struct State {
     topics_dirty: bool,
     authors_request: Option<RequestId>,
     topics_request: Option<RequestId>,
+    /// Colour-gallery tiles in hue order, loaded a page at a time.
+    gallery: Vec<GalleryTile>,
+    gallery_total: i64,
+    gallery_pending: bool,
+    gallery_has_more: bool,
+    /// A reload was requested while a page was still in flight.
+    gallery_dirty: bool,
+    gallery_request: Option<RequestId>,
+    /// Bookmark whose detail is loading so a gallery tile can open it.
+    gallery_open: Option<String>,
+    /// Laid-out gallery width in points, for the next commit's masonry.
+    gallery_width: Live<f32>,
+    /// Laid-out gallery viewport and its scroll offset, for image demand.
+    gallery_viewport: Live<[f32; 2]>,
+    gallery_scroll: Live<f32>,
+    /// Scroll offset to restore when the gallery is drawn again after a post.
+    gallery_restore: Option<f32>,
     graph: Option<GraphData>,
     /// In-flight graph fetch, so a superseded response cannot overwrite the
     /// snapshot rebuilt after a delete or tag edit.
@@ -543,6 +568,17 @@ impl State {
             topics_dirty: false,
             authors_request: None,
             topics_request: None,
+            gallery: Vec::new(),
+            gallery_total: 0,
+            gallery_pending: false,
+            gallery_has_more: false,
+            gallery_dirty: false,
+            gallery_request: None,
+            gallery_open: None,
+            gallery_width: Live::new(0.0),
+            gallery_viewport: Live::new([0.0, 0.0]),
+            gallery_scroll: Live::new(0.0),
+            gallery_restore: None,
             graph: None,
             graph_request: None,
             calendar: None,
@@ -827,6 +863,45 @@ impl State {
         }
     }
 
+    /// Load one page of the colour gallery. A request for offset 0 replaces the
+    /// tiles so a re-entry after more palettes were analysed shows the new order.
+    fn request_gallery(&mut self, offset: usize) {
+        if self.gallery_pending {
+            if offset == 0 {
+                self.gallery_dirty = true;
+            }
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        self.gallery_pending = true;
+        self.gallery_dirty = false;
+        self.pending_views += 1;
+        self.gallery_request = Some(store.gallery_page(GalleryPageRequest {
+            offset,
+            limit: GALLERY_PAGE,
+        }));
+    }
+
+    fn load_more_gallery(&mut self) {
+        if self.gallery.len() < self.gallery_total as usize {
+            self.request_gallery(self.gallery.len());
+        }
+    }
+
+    /// Open the post a gallery tile belongs to. The bookmark is loaded by id
+    /// because the gallery is not a page of the feed, so the post is not in
+    /// `state.posts` yet.
+    fn open_gallery_post(&mut self, bookmark_id: String) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        self.gallery_open = Some(bookmark_id.clone());
+        self.pending_views += 1;
+        store.detail(bookmark_id);
+    }
+
     fn request_feed(&mut self, filter: Option<Filter>) {
         self.feed_return = None;
         self.feed_restore = None;
@@ -890,6 +965,9 @@ impl State {
     /// navigation stacks.
     fn apply_route(&mut self, route: Route) {
         let previous = self.route;
+        if route != Route::Gallery {
+            self.gallery_restore = None;
+        }
         stop_video(self);
         self.route = route;
         self.directory_editing = false;
@@ -919,6 +997,7 @@ impl State {
                 self.topics_dirty = false;
                 self.request_topics(0);
             }
+            Route::Gallery => self.request_gallery(0),
             Route::Graph => {
                 if self.graph.is_none() && self.graph_request.is_none() {
                     self.request_graph();
@@ -1258,6 +1337,7 @@ impl State {
                 self.request_feed(Some(Filter::Unread));
             }
             CommandItem::Authors => self.open_route(Route::Authors),
+            CommandItem::Gallery => self.open_route(Route::Gallery),
             CommandItem::Topics => self.open_route(Route::Topics),
             CommandItem::Graph => self.open_route(Route::Graph),
             CommandItem::Calendar => self.open_route(Route::Calendar),
@@ -1568,6 +1648,7 @@ fn route_from_env() -> Option<Route> {
         "feed" => Some(Route::Feed),
         "authors" => Some(Route::Authors),
         "topics" => Some(Route::Topics),
+        "gallery" => Some(Route::Gallery),
         "graph" => Some(Route::Graph),
         "calendar" => Some(Route::Calendar),
         "detail" => Some(Route::Detail),
@@ -1916,6 +1997,51 @@ fn refresh_media_demand(state: &mut State) {
     let mut desired: HashMap<String, (ImageKind, Option<u32>)> = HashMap::new();
     let mut freshly_loaded: Vec<usize> = Vec::new();
     match state.route {
+        Route::Gallery => {
+            // Only the tiles within a screen above and two below the viewport
+            // are asked for; the masonry geometry is the same one the view uses.
+            let width = state.gallery_width.get();
+            if width > 0.0 && !state.gallery.is_empty() {
+                let available = (width - 80.0).max(1.0);
+                let columns = eterea_logic::masonry::columns_for(available, GALLERY_TILE_TARGET, 6);
+                let aspects: Vec<f32> = state
+                    .gallery
+                    .iter()
+                    .map(|tile| {
+                        if tile.width > 0 && tile.height > 0 {
+                            tile.width as f32 / tile.height as f32
+                        } else {
+                            1.0
+                        }
+                    })
+                    .collect();
+                let (rects, _) =
+                    eterea_logic::masonry::layout(&aspects, available, columns, GALLERY_GAP);
+                let viewport_height = state.gallery_viewport.get()[1];
+                let scroll = state.gallery_scroll.get();
+                let top = (scroll - viewport_height).max(0.0);
+                let bottom = scroll + viewport_height * 2.0;
+                for (index, rect) in rects.iter().enumerate() {
+                    if !rect.intersects(top, bottom) {
+                        continue;
+                    }
+                    let Some(tile) = state.gallery.get(index) else {
+                        continue;
+                    };
+                    let kind = if tile.media_type == "image" {
+                        ImageKind::Image
+                    } else {
+                        ImageKind::Poster
+                    };
+                    push_desired(
+                        &mut desired,
+                        &tile.display_url,
+                        kind,
+                        Some(round_px(rect.w, scale)),
+                    );
+                }
+            }
+        }
         Route::Feed => {
             if let Some((range_start, range_end)) = state.visible_feed.get() {
                 let end = range_end.min(state.posts.len());
@@ -2494,6 +2620,35 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                 }
             }
         }
+        Response::GalleryPage { id, result } => {
+            if state.gallery_request != Some(id) {
+                return;
+            }
+            state.gallery_request = None;
+            state.pending_views = state.pending_views.saturating_sub(1);
+            state.gallery_pending = false;
+            match result {
+                Ok(page) => {
+                    let replace = page.offset == 0 || state.gallery.is_empty();
+                    state.gallery_total = page.total;
+                    state.gallery_has_more = page.has_more;
+                    if replace {
+                        state.gallery = page.items;
+                        state.gallery_scroll.set(0.0);
+                    } else {
+                        state.gallery.extend(page.items);
+                    }
+                    if state.gallery_dirty && state.route == Route::Gallery {
+                        state.request_gallery(0);
+                    }
+                }
+                Err(error) => {
+                    state.gallery_has_more = false;
+                    let now = clock;
+                    state.set_status(error.message, now);
+                }
+            }
+        }
         Response::AuthorIndex { result, .. } => {
             state.pending_views = state.pending_views.saturating_sub(1);
             if let Ok(authors) = result {
@@ -3001,7 +3156,34 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                 state.invalidate_graph_and_calendar();
             }
         }
-        Response::Detail { .. } => {}
+        Response::Detail { result, .. } => {
+            let Some(bookmark_id) = state.gallery_open.take() else {
+                return;
+            };
+            state.pending_views = state.pending_views.saturating_sub(1);
+            match *result {
+                Ok(Some(bookmark)) if bookmark.id == bookmark_id => {
+                    // A gallery tile opens the post on its own: the feed page in
+                    // memory is not this post's context, so replace it and let
+                    // Back return to the gallery.
+                    state.posts = vec![Post::from_bookmark(&bookmark)];
+                    state.selected = 0;
+                    state.thread.clear();
+                    state.thread_anchor = None;
+                    state.thread_request = None;
+                    clear_selection(state);
+                    open_detail(state);
+                }
+                Ok(_) => {
+                    let now = clock;
+                    state.set_status("post no longer in the archive", now);
+                }
+                Err(error) => {
+                    let now = clock;
+                    state.set_status(error.message, now);
+                }
+            }
+        }
     }
 }
 
@@ -4774,6 +4956,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             Route::Detail => detail_view(state, p),
             Route::Authors => authors_view(state, p),
             Route::Topics => topics_view(state, p),
+            Route::Gallery => gallery_view(state, p),
             Route::Graph => graph_view(state, p, cx),
             Route::Calendar => calendar_view(state, p),
             Route::Import => import_view(state, p),
@@ -5291,6 +5474,149 @@ fn feed_row(state: &State, index: usize, p: Palette, highlight: Option<&str>) ->
             .pt(32.0)
             .pb(32.0),
     )
+}
+
+/// Colour gallery: every analysed image as a tile, sorted by hue, mono last.
+///
+/// Rune has no masonry primitive, so the tiles are placed absolutely from
+/// `eterea_logic::masonry`, which the image-demand pass also uses. The page is
+/// paginated rather than virtualised: a page is small and appending is cheap.
+fn gallery_view(state: &State, p: Palette) -> El {
+    const PAD: f32 = 40.0;
+    let width = state.gallery_width.get();
+    let available = if width > 0.0 {
+        (width - PAD * 2.0).max(1.0)
+    } else {
+        1.0
+    };
+    let columns = eterea_logic::masonry::columns_for(available, GALLERY_TILE_TARGET, 6);
+
+    let column = col().w_full().grow(1.0).min_h(0.0).px(PAD).pt(28.0);
+    if state.gallery.is_empty() {
+        let message = if state.gallery_pending {
+            "loading"
+        } else {
+            "no images analysed yet"
+        };
+        return column
+            .items_center()
+            .justify_center()
+            .child(text(message).font(theme::serif(24.0)).color(p.muted));
+    }
+
+    let aspects: Vec<f32> = state
+        .gallery
+        .iter()
+        .map(|tile| {
+            if tile.width > 0 && tile.height > 0 {
+                tile.width as f32 / tile.height as f32
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let (rects, height) = eterea_logic::masonry::layout(&aspects, available, columns, GALLERY_GAP);
+
+    let mut grid = col().w_full().h(height).key("gallery-grid");
+    for (index, rect) in rects.iter().enumerate() {
+        let Some(tile) = state.gallery.get(index) else {
+            continue;
+        };
+        grid = grid.child(gallery_tile(state, tile, p, rect));
+    }
+
+    let scroll = state.gallery_scroll.clone();
+    let viewport = state.gallery_viewport.clone();
+    let width_cell = state.gallery_width.clone();
+    let mut content = col().w_full().pb(160.0).child(
+        row()
+            .w_full()
+            .h(34.0)
+            .center_y()
+            .justify_between()
+            .child(
+                text(format!("{} images", state.gallery_total))
+                    .font(theme::mono(10.5))
+                    .color(p.muted),
+            )
+            .child(text("hue → mono").font(theme::mono(10.5)).color(p.muted)),
+    );
+    content = content.child(grid);
+    if state.gallery_pending && state.gallery_has_more {
+        content = content.child(
+            row()
+                .w_full()
+                .py(24.0)
+                .justify_center()
+                .child(text("loading").font(theme::mono(10.5)).color(p.muted)),
+        );
+    }
+    column.child(
+        content
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .key("gallery")
+            .grow(1.0)
+            .min_h(0.0)
+            .on_scroll_offset(move |pos| {
+                scroll.set(pos.offset[1]);
+            })
+            .on_layout_tx(move |state: &mut State, rect: [f32; 4], tx: &mut Tx| {
+                width_cell.set(rect[2]);
+                viewport.set([rect[1], rect[3]]);
+                if let Some(offset) = state.gallery_restore.take() {
+                    tx.scroll_to_y("gallery", offset);
+                }
+                tx.live_only();
+            })
+            .on_at_bottom(|state: &mut State, at| {
+                if at {
+                    state.load_more_gallery();
+                }
+            }),
+    )
+}
+
+/// One gallery tile: the image, or its band while the bytes are in flight.
+fn gallery_tile(
+    state: &State,
+    tile: &GalleryTile,
+    p: Palette,
+    rect: &eterea_logic::masonry::MasonryRect,
+) -> El {
+    let key = &tile.display_url;
+    let id = tile.bookmark_id.clone();
+    let label = tile
+        .alt
+        .clone()
+        .filter(|alt| !alt.trim().is_empty())
+        .unwrap_or_else(|| hue_label(tile.hue));
+    let mut view = el()
+        .key(format!("gallery-tile-{}", tile.media_id))
+        .absolute(rect.x, rect.y)
+        .w(rect.w)
+        .h(rect.h)
+        .radius(2.0)
+        .clip_rounded(2.0)
+        .fill(p.band)
+        .role("button")
+        .label(label)
+        .on_press_tx(move |state: &mut State, _tx: &mut Tx| {
+            state.gallery_restore = Some(state.gallery_scroll.get());
+            state.open_gallery_post(id.clone());
+        });
+    if let Some(image) = state.images.resolve(key) {
+        view = view.pixels_fit(image.pixels(), SurfaceFit::Fill);
+    }
+    view
+}
+
+fn hue_label(hue: Option<f32>) -> String {
+    match hue {
+        Some(hue) => format!("hue {hue:.0}°"),
+        None => "mono".to_string(),
+    }
 }
 
 fn detail_view(state: &State, p: Palette) -> El {

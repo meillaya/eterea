@@ -303,3 +303,82 @@ fn composed_filters_query_the_archive() {
     assert!(page.total > 0, "fixture should match a rust query");
     assert!(FilterSpec::default().is_empty());
 }
+
+/// Three posts, one image each, so the gallery has three distinct tiles.
+fn gallery_json() -> &'static str {
+    r#"[
+      {"bookmark_date":"2026-05-01T12:00:00.000Z","profile_image_url_https":"https://example.com/a.png",
+       "screen_name":"ada","name":"Ada","full_text":"first","tweeted_at":"2026-05-01T10:00:00.000Z",
+       "extended_media":[{"media_url_https":"https://example.com/one.png","type":"photo"}],
+       "tweet_url":"https://x.com/ada/status/1"},
+      {"bookmark_date":"2026-05-02T12:00:00.000Z","profile_image_url_https":"https://example.com/b.png",
+       "screen_name":"grace","name":"Grace","full_text":"second","tweeted_at":"2026-05-02T10:00:00.000Z",
+       "extended_media":[{"media_url_https":"https://example.com/two.png","type":"photo"}],
+       "tweet_url":"https://x.com/grace/status/2"},
+      {"bookmark_date":"2026-05-03T12:00:00.000Z","profile_image_url_https":"https://example.com/c.png",
+       "screen_name":"linus","name":"Linus","full_text":"third","tweeted_at":"2026-05-03T10:00:00.000Z",
+       "extended_media":[{"media_url_https":"https://example.com/three.png","type":"photo"}],
+       "tweet_url":"https://x.com/linus/status/3"}
+    ]"#
+}
+
+#[test]
+fn gallery_lists_analysed_media_in_hue_order() {
+    use eterea_logic::palette::{MediaPalette, PaletteColor};
+
+    let services = AppServices::open_memory().expect("in-memory services should open");
+    services
+        .import_content("gallery.json", gallery_json())
+        .expect("json import should succeed");
+    let pending = services
+        .db
+        .pending_media_palettes(10)
+        .expect("palette queue should load");
+    assert_eq!(pending.len(), 3, "each imported image queues one palette");
+
+    // Nothing analysed yet: the gallery is empty rather than showing unsorted tiles.
+    let empty = services.gallery_page(0, 10).expect("empty gallery");
+    assert_eq!(empty.total, 0);
+    assert!(empty.items.is_empty());
+
+    let palette = |hue: Option<f32>, lightness: f32| MediaPalette {
+        hue,
+        chroma: 30.0,
+        lightness,
+        colors: vec![PaletteColor {
+            lab: [lightness, 20.0, 10.0],
+            weight: 1.0,
+        }],
+    };
+    services
+        .db
+        .store_media_palette(pending[0].media_id, &palette(Some(300.0), 40.0))
+        .expect("store palette");
+    services
+        .db
+        .store_media_palette(pending[1].media_id, &palette(Some(30.0), 60.0))
+        .expect("store palette");
+    services
+        .db
+        .store_media_palette(pending[2].media_id, &palette(None, 50.0))
+        .expect("store palette");
+
+    let page = services.gallery_page(0, 10).expect("gallery page");
+    assert_eq!(page.total, 3);
+    assert_eq!(page.items.len(), 3);
+    assert_eq!(page.items[0].hue, Some(30.0));
+    assert_eq!(page.items[0].bookmark_id, pending[1].bookmark_id);
+    assert!(
+        page.items[0].display_url.starts_with("https://"),
+        "a tile carries the image URL the view will request"
+    );
+    assert_eq!(page.items[1].hue, Some(300.0));
+    assert_eq!(page.items[2].hue, None, "mono images sort last");
+    assert!(!page.has_more);
+
+    // Paging keeps the same order and stops at the end.
+    let second = services.gallery_page(2, 10).expect("second page");
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].hue, None);
+    assert!(!second.has_more);
+}

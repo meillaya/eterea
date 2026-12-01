@@ -6,6 +6,7 @@
 pub enum Route {
     Feed,
     Detail,
+    Gallery,
     Authors,
     Topics,
     Graph,

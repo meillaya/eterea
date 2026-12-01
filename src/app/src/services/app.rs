@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 mod directory_detail;
 mod discovery;
 mod export;
+mod gallery;
 mod history;
 mod import;
 mod import_preview;

@@ -76,6 +76,7 @@ mod digest;
 mod error;
 mod http;
 mod image_decode;
+mod index;
 mod manager;
 mod player;
 mod request;
@@ -90,6 +91,10 @@ mod test_support;
 
 pub use cache::{CacheKey, CacheStats, DiskCache, DiskCacheConfig, DEFAULT_CACHE_BYTES};
 pub use error::MediaError;
+pub use index::{
+    analyse_image, analyse_image_bytes, decode_rgb_square, fetch_image_bytes, MediaAnalysis,
+    MAX_INDEX_IMAGE_BYTES, PALETTE_SAMPLE_SIDE,
+};
 pub use manager::{MediaManager, MediaManagerConfig};
 pub use player::{
     PlaybackState, VideoFrame, VideoPlayer, VideoPlayerOptions, PLAYBACK_FPS, PLAYBACK_HEIGHT,

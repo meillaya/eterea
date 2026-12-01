@@ -86,6 +86,22 @@ includes model and matrix load. The CLI reloads per process, so a single
 ranking trade-offs are in
 [`docs/design/semantic-search.md`](design/semantic-search.md).
 
+## Media palette index
+
+Palette analysis is decoder-bound and needs no model. Measured on the
+reference host on 2026-11-30 with `media-index --fetch`:
+
+| Measurement | Result |
+|:---|--:|
+| Analysis with `--fetch` | 4.2–4.4 images/s including download |
+| Cached-bytes analysis | not network-bound; the pass ends when the queue has no cached rows left |
+| Full archive | 13,170 media rows; about 1.2 GB fetched |
+| Per-image storage | palette JSON of at most 12 Lab buckets |
+| Gallery page | indexed by `(hue, lightness)`, sub-millisecond |
+
+Each stored palette clears its queue row, so an interrupted pass resumes where
+it stopped. See [`docs/design/colour-gallery.md`](design/colour-gallery.md).
+
 ## Cargo build space
 
 The workspace runs Cargo through [cargo-gc](https://github.com/leostera/cargo-gc):

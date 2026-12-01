@@ -76,6 +76,14 @@ fn main() -> Result<()> {
         "semantic-search" => {
             semantic_search(args[2..].iter().cloned())?;
         }
+        #[cfg(feature = "semantic")]
+        "media-index" => {
+            media_index(args[2..].iter().cloned())?;
+        }
+        #[cfg(feature = "semantic")]
+        "media-status" => {
+            media_status()?;
+        }
         _ => {
             print_usage();
         }
@@ -107,6 +115,9 @@ fn print_usage() {
         println!("  eterea-cli semantic-search [--model PATH] [--tokenizer PATH]");
         println!("      [--model-name NAME] [--limit N] <text...>");
         println!("                                 - Embed the query and print the hybrid ranking");
+        println!("  eterea-cli media-index [--fetch] [--limit N] [--requeue-missing-dims]");
+        println!("      - Build media palettes (and record pixel sizes) from cached images");
+        println!("  eterea-cli media-status        - Palette and embedding queue counts");
     }
 }
 
@@ -498,4 +509,149 @@ fn semantic_search(mut args: impl Iterator<Item = String>) -> Result<()> {
         started.elapsed().as_secs_f64() * 1000.0
     );
     print_scored(&db, &scored)
+}
+
+#[cfg(feature = "semantic")]
+fn media_cache_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("ETEREA_CACHE_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
+        return std::path::PathBuf::from(dir).join("eterea");
+    }
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".cache/eterea")
+}
+
+#[cfg(feature = "semantic")]
+fn media_display_url(row: &eterea_core::PendingMedia) -> Option<(&str, eterea_media::ImageKind)> {
+    if row.media_type == "image" {
+        Some((&row.url, eterea_media::ImageKind::Image))
+    } else {
+        row.poster_url
+            .as_deref()
+            .or(row.preview_url.as_deref())
+            .map(|url| (url, eterea_media::ImageKind::Poster))
+    }
+}
+
+/// Build media palettes (hue for the gallery) from cached images. `--fetch`
+/// opts into downloading images that are not cached; without it the pass only
+/// uses bytes the reader has already seen.
+#[cfg(feature = "semantic")]
+fn media_index(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let mut fetch = false;
+    let mut limit: Option<usize> = None;
+    let mut requeue = false;
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--fetch" => fetch = true,
+            "--requeue-missing-dims" => requeue = true,
+            "--limit" => {
+                limit = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--limit needs a number"))?
+                        .parse()?,
+                )
+            }
+            other => anyhow::bail!("unknown media-index argument {other}"),
+        }
+    }
+
+    let db = open_database()?;
+    let cache =
+        eterea_media::DiskCache::open(eterea_media::DiskCacheConfig::new(media_cache_dir()))
+            .map_err(|error| anyhow!("failed to open the media cache: {error}"))?;
+    if requeue {
+        let count = db.requeue_media_missing_dimensions()?;
+        println!("requeued {count} analysed media rows with no stored size");
+    }
+    let started = std::time::Instant::now();
+    let mut analyzed = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+
+    'outer: loop {
+        let pending = db.pending_media_palettes(64)?;
+        if pending.is_empty() {
+            break;
+        }
+        let mut progressed = false;
+        for row in &pending {
+            let Some((url, kind)) = media_display_url(row) else {
+                db.drop_pending_media("media_palette_queue", row.media_id)?;
+                failed += 1;
+                continue;
+            };
+            let key = eterea_media::CacheKey::for_request(kind, url);
+            let bytes = match cache.get(&key) {
+                Some(bytes) => bytes,
+                None if fetch => {
+                    match eterea_media::fetch_image_bytes(url, eterea_media::MAX_INDEX_IMAGE_BYTES)
+                    {
+                        Ok(bytes) => bytes,
+                        Err(_) => {
+                            db.drop_pending_media("media_palette_queue", row.media_id)?;
+                            failed += 1;
+                            continue;
+                        }
+                    }
+                }
+                None => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            match eterea_media::analyse_image(&bytes) {
+                Ok(analysis) => {
+                    db.store_media_analysis(
+                        row.media_id,
+                        &analysis.palette,
+                        analysis.width,
+                        analysis.height,
+                    )?;
+                    analyzed += 1;
+                    progressed = true;
+                }
+                Err(_) => {
+                    db.drop_pending_media("media_palette_queue", row.media_id)?;
+                    failed += 1;
+                }
+            }
+            if analyzed % 128 == 0 && analyzed > 0 {
+                println!(
+                    "analysed {analyzed} ({:.1}/s), skipped {skipped}, failed {failed}",
+                    analyzed as f64 / started.elapsed().as_secs_f64().max(0.001)
+                );
+                use std::io::Write;
+                std::io::stdout().flush().ok();
+            }
+            if limit.is_some_and(|limit| analyzed >= limit) {
+                break 'outer;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let (stored, pending) = db.media_palette_status()?;
+    println!(
+        "media palettes: analysed {analyzed}, skipped {skipped}, failed {failed}; stored {stored}, pending {pending} in {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "semantic")]
+fn media_status() -> Result<()> {
+    let db = open_database()?;
+    let (analysed, pending_palettes) = db.media_palette_status()?;
+    println!("palettes:   {analysed} analysed, {pending_palettes} pending");
+    let (indexed, pending_embeddings) =
+        db.media_embedding_status("siglip2-base-patch16-224-int8")?;
+    println!("embeddings: {indexed} indexed, {pending_embeddings} pending");
+    Ok(())
 }

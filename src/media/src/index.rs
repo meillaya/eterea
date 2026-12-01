@@ -1,0 +1,135 @@
+//! Media bytes to gallery analysis and embedding pixels.
+//!
+//! This is the decoding half of the media index: it reuses the crate's network
+//! trust boundary for fetching and only ever hands decoded pixels to pure
+//! palette/embedding code. Nothing here writes to SQLite or a cache.
+
+use crate::http::HttpClient;
+use crate::url::is_allowed_media_url;
+use crate::MediaError;
+use eterea_logic::palette::{analyse, MediaPalette, MAX_PALETTE_COLORS};
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageReader};
+use std::io::Cursor;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+/// Side of the downscaled image used for palette analysis. Small enough that
+/// even a 12k-image pass is cheap, large enough that narrow colour accents
+/// survive.
+pub const PALETTE_SAMPLE_SIDE: u32 = 128;
+
+/// Default cap for one image fetched for indexing; the display path uses 32 MiB.
+pub const MAX_INDEX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Fetch one image over the crate's safe HTTPS path, without cookies/referrer.
+pub fn fetch_image_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, MediaError> {
+    if !is_allowed_media_url(url) {
+        return Err(MediaError::UnsafeUrl);
+    }
+    let client = HttpClient::new(Duration::from_secs(20));
+    client.fetch_bytes(url, &AtomicBool::new(false), max_bytes)
+}
+
+/// One indexed image: the palette the gallery sorts by and the intrinsic size
+/// the masonry needs, so tiles keep their real aspect instead of a square crop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaAnalysis {
+    /// Hue/chroma/lightness and palette for the colour gallery.
+    pub palette: MediaPalette,
+    /// Intrinsic width in pixels, for the masonry aspect ratio.
+    pub width: u32,
+    /// Intrinsic height in pixels.
+    pub height: u32,
+}
+
+/// Decode an image, reduce it to a palette, and report its pixel size.
+pub fn analyse_image(bytes: &[u8]) -> Result<MediaAnalysis, MediaError> {
+    let image = decode(bytes)?;
+    let (width, height) = (image.width(), image.height());
+    let sample = image.thumbnail(PALETTE_SAMPLE_SIDE, PALETTE_SAMPLE_SIDE);
+    let rgba = sample.to_rgba8();
+    let (pixels, _) = rgba.as_raw().as_chunks::<4>();
+    Ok(MediaAnalysis {
+        palette: analyse(pixels, MAX_PALETTE_COLORS),
+        width,
+        height,
+    })
+}
+
+/// [`analyse_image`] without the size, for callers that only need the palette.
+pub fn analyse_image_bytes(bytes: &[u8]) -> Result<MediaPalette, MediaError> {
+    Ok(analyse_image(bytes)?.palette)
+}
+
+/// Decode and resize an image to the square, rescaled RGB input a retrieval
+/// model expects. Returns row-major RGB floats in 0..1.
+pub fn decode_rgb_square(bytes: &[u8], side: u32) -> Result<Vec<f32>, MediaError> {
+    if side == 0 {
+        return Err(MediaError::InvalidConfig);
+    }
+    let image = decode(bytes)?;
+    let resized = image.resize_exact(side, side, FilterType::CatmullRom);
+    let rgb = resized.to_rgb8();
+    Ok(rgb
+        .as_raw()
+        .iter()
+        .map(|value| f32::from(*value) / 255.0)
+        .collect())
+}
+
+fn decode(bytes: &[u8]) -> Result<DynamicImage, MediaError> {
+    if bytes.is_empty() {
+        return Err(MediaError::EmptyResponse);
+    }
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| MediaError::DecodeFailed)?;
+    reader.decode().map_err(|_| MediaError::DecodeFailed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{analyse_image_bytes, decode_rgb_square};
+    use image::{ImageFormat, RgbImage};
+    use std::io::Cursor;
+
+    fn red_png() -> Vec<u8> {
+        let image = RgbImage::from_pixel(16, 16, image::Rgb([200, 40, 40]));
+        let mut bytes = Cursor::new(Vec::new());
+        image
+            .write_to(&mut bytes, ImageFormat::Png)
+            .expect("encode png");
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn analyses_a_red_image() {
+        let palette = analyse_image_bytes(&red_png()).expect("analysis");
+        let hue = palette.hue.expect("red has a hue");
+        assert!((hue - 40.0).abs() < 12.0, "hue {hue}");
+        assert!(!palette.colors.is_empty());
+    }
+
+    #[test]
+    fn reports_the_intrinsic_size() {
+        let analysis = super::analyse_image(&red_png()).expect("analysis");
+        assert_eq!((analysis.width, analysis.height), (16, 16));
+        assert!(analysis.palette.hue.is_some());
+    }
+
+    #[test]
+    fn decodes_square_rgb_in_unit_range() {
+        let pixels = decode_rgb_square(&red_png(), 8).expect("decode");
+        assert_eq!(pixels.len(), 8 * 8 * 3);
+        assert!(pixels.iter().all(|value| (0.0..=1.0).contains(value)));
+        assert!(pixels[0] > pixels[1], "red channel dominates");
+    }
+
+    #[test]
+    fn rejects_empty_and_garbage() {
+        assert!(analyse_image_bytes(&[]).is_err());
+        assert!(analyse_image_bytes(b"not an image").is_err());
+        assert!(decode_rgb_square(b"nope", 4).is_err());
+    }
+}
