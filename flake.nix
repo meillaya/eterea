@@ -50,9 +50,29 @@
           libxext
           libxcb
         ];
-      in
-      {
-        packages.default = rustPlatform.buildRustPackage {
+        # ONNX Runtime 1.31 static library, the only artifact `ort-sys` links
+        # when the semantic feature is built. The upstream archive is a raw
+        # LZMA2-compressed tar with a single `libonnxruntime.a`; fetch it as a
+        # fixed-output derivation so the build never reaches the network.
+        onnxruntime = pkgs.stdenvNoCC.mkDerivation {
+          pname = "onnxruntime-static";
+          version = "1.31.0";
+          src = pkgs.fetchurl {
+            url = "https://cdn.pyke.io/0/pyke:ort-rs/ms@1.31.0/x86_64-unknown-linux-gnu.tar.lzma2";
+            hash = "sha256-AqrA07SScCYpIIiYbXo3fGV8iHYbHAaL4hemezVEdng=";
+          };
+          nativeBuildInputs = [ pkgs.xz ];
+          dontConfigure = true;
+          dontUnpack = true;
+          dontBuild = true;
+          installPhase = ''
+            mkdir -p $out/lib
+            xz --format=raw --lzma2=dict=64MiB -dc $src | tar -xf - -C $out/lib
+          '';
+        };
+
+        mkEterea = { withSemantic ? true }:
+          rustPlatform.buildRustPackage ({
           pname = "eterea";
           version = "0.1.0";
           src = ./.;
@@ -64,7 +84,7 @@
           # vendored-deps derivation fails with a symlink permission error.
           cargoHash = "sha256-x1lISbzBkIYT4+RYT19jl/hqU2OoGpFVrhYQgsjZpNg=";
           nativeBuildInputs = with pkgs; [ pkg-config makeWrapper autoAddDriverRunpath ];
-          buildInputs = with pkgs; [ sqlite ffmpeg ]
+          buildInputs = with pkgs; [ sqlite ffmpeg openssl oniguruma ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxBuildInputs;
           postInstall = ''
             # Rune/winit/fontconfig dlopen their runtime libraries by soname
@@ -96,7 +116,18 @@
             platforms = platforms.linux;
             mainProgram = "eterea";
           };
-        };
+          } // pkgs.lib.optionalAttrs withSemantic {
+            buildFeatures = [ "eterea-desktop/semantic" ];
+            ORT_LIB_LOCATION = "${onnxruntime}/lib";
+            ORT_SKIP_DOWNLOAD = "1";
+          });
+      in
+      {
+        # The installed app includes the optional semantic search feature; the
+        # release tarball and plain cargo builds stay feature-off.
+        packages.default = mkEterea { };
+        packages.semantic = mkEterea { };
+        packages.minimal = mkEterea { withSemantic = false; };
       }
     );
 }

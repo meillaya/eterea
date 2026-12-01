@@ -6,6 +6,12 @@ has actually been captured.
 
 ## Unreleased
 
+- The Nix package now builds the optional semantic search feature by default:
+  `nix build .#default` (or the profile entry) includes the ONNX embedder, the
+  CLI embedding commands and the desktop palette toggle, with ONNX Runtime 1.31
+  pinned as a fixed-output derivation. `nix build .#minimal` keeps the previous
+  feature-off package. Model files remain external; plain `cargo` builds are
+  still feature-off unless `--features semantic` is passed.
 - Semantic queries in the desktop service now reuse a cached vector matrix.
   The decoded 36 MB matrix is loaded on the first query and reloaded only when
   the stored index fingerprint (row count and newest write) changes, so the

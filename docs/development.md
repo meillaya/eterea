@@ -15,16 +15,22 @@ The host in this workspace also has a workspace-local Rust cache at
 `.work/cargo-home` and a target directory at `.work/rune-spike/target`; they are
 not part of the repository.
 
-A Nix flake also runs and builds the packaged binary:
+A Nix flake also runs and builds the packaged binary. The default package
+includes the optional semantic search feature (the CLI gains the embedding
+commands and the app the palette toggle); `.#minimal` builds the same app
+without ONNX Runtime:
 
 ```bash
-nix run .#             # launch the app without installing it
-nix build .#default    # ./result/bin/eterea, eterea-cli, desktop entry and icons
+nix run .#             # launch the app without installing it (semantic build)
+nix build .#default    # semantic package: ./result/bin/eterea, eterea-cli, icons
+nix build .#minimal    # same app without ONNX Runtime
 ```
 
-The flake vendors the locked Cargo dependencies in a fixed-output derivation, so
-the first build needs network access; it targets Linux and does not provide a
-development shell (use devenv for that).
+The flake vendors the locked Cargo dependencies and the pinned ONNX Runtime
+static library in fixed-output derivations, so the first build needs network
+access; it targets Linux and does not provide a development shell (use devenv
+for that). The model files are still not bundled, see the semantic section
+below.
 
 ## Commands
 
@@ -111,8 +117,9 @@ eterea-cli embedding-status
 eterea-cli semantic-search how to learn japanese
 ```
 
-In the desktop shell built with `--features semantic`, the command palette gains
-`semantic search`, which toggles hybrid ranking for text queries; a filtered
+In the desktop shell built with `--features semantic` (the Nix default), the
+command palette gains `semantic search`, which toggles hybrid ranking for text
+queries; a filtered
 feed (tag, author, date, favorites, unread, media) keeps the keyword path. The
 design, measured costs and the remaining gaps are in
 [`docs/design/semantic-search.md`](design/semantic-search.md).
