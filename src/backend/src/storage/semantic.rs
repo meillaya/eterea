@@ -32,6 +32,18 @@ pub const HYBRID_CANDIDATES: usize = 200;
 /// below the text vector but above a mere keyword coincidence.
 pub const IMAGE_WEIGHT: f32 = 1.0;
 
+/// Similarity below which an image hit is not offered to the fusion.
+///
+/// Calibrated on the live archive (eight related and four unrelated queries,
+/// top-9 scores): related tops land at 0.117-0.159, unrelated tops at
+/// 0.097-0.118, and the tail of every list reaches 0.09. SigLIP's absolute
+/// cosine baseline on this corpus is high enough that a floor cannot separate
+/// "related" from "unrelated" by itself; 0.10 trims the tail (3 of 72 plausible
+/// top-9 hits and 9 of 36 unrelated ones) without cutting a good top result.
+/// The ranking weight, not the floor, is what keeps image-only hits below text
+/// matches. See docs/design/offline-media.md for the measurement.
+pub const IMAGE_MIN_SIMILARITY: f32 = 0.10;
+
 impl Database {
     /// Queue one bookmark for embedding, for callers that change text without
     /// going through a trigger (for example a repair pass).

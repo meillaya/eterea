@@ -12,8 +12,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use eterea_core::semantic_model::{default_model_paths, Embedder};
 use eterea_core::siglip_model::{self, SiglipText, SIGLIP_MODEL_NAME};
 use eterea_core::{
-    BookmarkQuery, DEFAULT_MODEL, HYBRID_CANDIDATES, IMAGE_WEIGHT, RRF_RANK_CONSTANT,
-    SEMANTIC_WEIGHT,
+    BookmarkQuery, DEFAULT_MODEL, HYBRID_CANDIDATES, IMAGE_MIN_SIMILARITY, IMAGE_WEIGHT,
+    RRF_RANK_CONSTANT, SEMANTIC_WEIGHT,
 };
 use eterea_logic::semantic::{rank_rows, reciprocal_rank_fusion_many};
 use std::path::PathBuf;
@@ -22,8 +22,16 @@ use std::path::PathBuf;
 pub(super) const NEIGHBOURS_SCANNED: usize = 64;
 /// Neighbour posts whose tags are collected for one suggestion set.
 pub(super) const NEIGHBOURS_TAKEN: usize = 32;
-/// Similarity below which a neighbour is too far away to suggest its tags.
-pub(super) const NEIGHBOUR_MIN_SIMILARITY: f32 = 0.25;
+/// Absolute floor for a neighbour: below this the text index has nothing
+/// meaningfully related to say (measured baseline, not a similarity judgment).
+pub(super) const NEIGHBOUR_MIN_SIMILARITY: f32 = 0.70;
+/// How far below the closest neighbour a post may sit and still contribute
+/// tags. On the live archive the median closest neighbour scores 0.814 and the
+/// median 32nd scores 0.762, so a 0.05 window keeps the tight half of the
+/// neighbour set and always keeps the closest one. A fixed absolute threshold
+/// cannot do that: the corpus baseline is high and compressed (see the ignored
+/// `neighbour_similarity_profile` harness).
+pub(super) const NEIGHBOUR_SCORE_MARGIN: f32 = 0.05;
 
 /// Decoded vectors held in memory between queries.
 ///
@@ -175,12 +183,17 @@ impl AppServices {
         // Collapse media hits to their post, keeping each post's best rank.
         let mut seen = std::collections::HashSet::new();
         let mut ids = Vec::new();
-        for (index, _score) in rank_rows(
+        for (index, score) in rank_rows(
             &cache.data,
             cache.dim,
             &vector,
             HYBRID_CANDIDATES.saturating_mul(2),
         ) {
+            // The measured noise tail: below this, an "image hit" is the
+            // model's baseline, not evidence about the picture.
+            if score < IMAGE_MIN_SIMILARITY {
+                continue;
+            }
             if !cache.bookmarks[index].is_empty() && seen.insert(cache.bookmarks[index].clone()) {
                 ids.push(cache.bookmarks[index].clone());
                 if ids.len() >= HYBRID_CANDIDATES {
@@ -221,6 +234,9 @@ impl AppServices {
         if ranked.is_empty() {
             return Ok(Vec::new());
         }
+        // Only neighbours nearly as close as the closest one contribute tags:
+        // the text index always has a "nearest" post, even when it is unrelated.
+        let cutoff = (ranked[0].1 - NEIGHBOUR_SCORE_MARGIN).max(NEIGHBOUR_MIN_SIMILARITY);
         let ids: Vec<String> = ranked
             .iter()
             .map(|(index, _)| cache.ids[*index].clone())
@@ -236,7 +252,7 @@ impl AppServices {
             let Some(post_tags) = tags.get(&cache.ids[*index]) else {
                 continue;
             };
-            if *score < NEIGHBOUR_MIN_SIMILARITY {
+            if *score < cutoff {
                 continue;
             }
             for tag in post_tags {
@@ -576,5 +592,71 @@ mod cache_tests {
             second_ms < first_ms / 2.0,
             "cache did not skip the vector load: first {first_ms:.1} ms, second {second_ms:.1} ms"
         );
+    }
+
+    /// Calibration harness for the tag-suggestion neighbour window. Prints the
+    /// similarity percentiles of the 1st, 8th and 32nd text-index neighbour on
+    /// a deterministic sample of posts, so `NEIGHBOUR_MIN_SIMILARITY` is a
+    /// measured setting rather than a guess.
+    ///
+    /// Ignored by default: needs a populated archive copy. Set
+    /// `ETEREA_SEMANTIC_DB` to the copy and run with `--nocapture`.
+    #[test]
+    #[ignore = "needs a populated archive copy (ETEREA_SEMANTIC_DB)"]
+    fn neighbour_similarity_profile() {
+        fn summarize(name: &str, values: &mut [f32]) {
+            if values.is_empty() {
+                return;
+            }
+            values.sort_by(|left, right| left.partial_cmp(right).unwrap());
+            let at = |fraction: f64| {
+                let index = ((values.len() - 1) as f64 * fraction).round() as usize;
+                values[index]
+            };
+            println!(
+                "{name}: n={} p10={:.3} p25={:.3} p50={:.3} p75={:.3} p90={:.3}",
+                values.len(),
+                at(0.10),
+                at(0.25),
+                at(0.50),
+                at(0.75),
+                at(0.90)
+            );
+        }
+
+        let Ok(path) = std::env::var("ETEREA_SEMANTIC_DB") else {
+            return;
+        };
+        let services = AppServices::open(std::path::Path::new(&path)).unwrap();
+        let guard = services.vector_cache().unwrap();
+        let Some(cache) = guard.as_ref() else {
+            return;
+        };
+        if cache.dim == 0 || cache.ids.len() < 64 {
+            return;
+        }
+        let step = (cache.ids.len() / 64).max(1);
+        let mut first = Vec::new();
+        let mut eighth = Vec::new();
+        let mut thirty_second = Vec::new();
+        for position in (0..cache.ids.len()).step_by(step) {
+            let row = &cache.data[position * cache.dim..(position + 1) * cache.dim];
+            let ranked: Vec<(usize, f32)> =
+                rank_rows(&cache.data, cache.dim, row, NEIGHBOURS_SCANNED)
+                    .into_iter()
+                    .filter(|(index, _)| *index != position)
+                    .take(NEIGHBOURS_TAKEN)
+                    .collect();
+            if ranked.len() < NEIGHBOURS_TAKEN {
+                continue;
+            }
+            first.push(ranked[0].1);
+            eighth.push(ranked[7].1);
+            thirty_second.push(ranked[NEIGHBOURS_TAKEN - 1].1);
+        }
+        println!("text neighbours over {} sampled posts", first.len());
+        summarize("rank 1", &mut first);
+        summarize("rank 8", &mut eighth);
+        summarize(&format!("rank {NEIGHBOURS_TAKEN}"), &mut thirty_second);
     }
 }

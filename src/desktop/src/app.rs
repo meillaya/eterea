@@ -500,6 +500,9 @@ pub(crate) struct State {
     unused_tags: usize,
     /// Rule and neighbour suggestions for the post the tag sheet edits.
     suggested_tags: Option<SuggestedTags>,
+    /// When the offline-vault clear was first pressed; a second press inside
+    /// the window deletes the vault, so a single click can never lose it.
+    vault_clear_armed: Option<f64>,
     /// Lightbox zoom (1.0 fits the window; keys/wheel adjust it).
     lightbox_zoom: f32,
     /// Previewed timeline offset while dragging the video scrub bar.
@@ -682,6 +685,7 @@ impl State {
             tag_suggestions: Vec::new(),
             unused_tags: 0,
             suggested_tags: None,
+            vault_clear_armed: None,
             lightbox_zoom: 1.0,
             video_scrub: None,
             thread: Vec::new(),
@@ -1637,16 +1641,7 @@ impl State {
                 self.saved_search_selected = 0;
             }
             #[cfg(feature = "semantic")]
-            CommandItem::SemanticSearch => {
-                self.semantic_search = !self.semantic_search;
-                let now = tx.clock();
-                if self.semantic_search {
-                    self.set_status("semantic search on (text queries)", now);
-                } else {
-                    self.set_status("semantic search off", now);
-                }
-                self.refresh_feed();
-            }
+            CommandItem::SemanticSearch => toggle_semantic_search(self, tx.clock()),
             CommandItem::Trash => open_trash(self),
             CommandItem::CheckAvailability => {
                 let now = tx.clock();
@@ -1760,7 +1755,11 @@ fn setup(state: &mut State, waker: Waker) {
         1.0,
     ));
     state.logo_light = state.logo.clone();
-    state.images = ImageStore::with_cache(cache, Some(&media_cache_dir()));
+    state.images = ImageStore::with_cache(
+        cache,
+        Some(&eterea_core::media_cache_dir()),
+        Some(&eterea_core::media_vault_dir()),
+    );
     state.demo = std::env::var_os("ETEREA_DEMO").is_some();
     state.auto_media = std::env::var_os("ETEREA_HIDE_MEDIA").is_none();
     state.auto_play = std::env::var_os("ETEREA_PLAY").is_some();
@@ -2797,7 +2796,13 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                 Err(error) => {
                     state.feed_has_more = false;
                     state.set_status(error.message, clock);
-                    if state.posts.is_empty() {
+                    // A failed search or filter is not an empty archive: the
+                    // onboarding screen would hide both the query and the
+                    // error, and invite an import over posts that still exist.
+                    if state.posts.is_empty()
+                        && state.filter.is_none()
+                        && state.mode != Mode::Search
+                    {
                         state.route = Route::Onboarding;
                     }
                 }
@@ -4122,6 +4127,21 @@ fn search_key(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
     true
 }
 
+/// Turn hybrid keyword + vector retrieval on or off.
+///
+/// One implementation behind both surfaces: the palette's `semantic search`
+/// row and the visible toggle in the search field.
+#[cfg(feature = "semantic")]
+fn toggle_semantic_search(state: &mut State, now: f64) {
+    state.semantic_search = !state.semantic_search;
+    if state.semantic_search {
+        state.set_status("semantic search on (text queries)", now);
+    } else {
+        state.set_status("semantic search off", now);
+    }
+    state.refresh_feed();
+}
+
 /// Open the header search field over the feed.
 fn enter_search(state: &mut State) {
     stop_video(state);
@@ -4623,22 +4643,9 @@ fn stop_video(state: &mut State) {
     state.video_pending = None;
 }
 
-fn media_cache_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("ETEREA_CACHE_DIR") {
-        return PathBuf::from(dir);
-    }
-    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-        return PathBuf::from(dir).join("eterea");
-    }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".cache/eterea")
-}
-
 fn video_cache(state: &mut State) -> Option<Arc<VideoCache>> {
     if state.video_cache.is_none() {
-        let config = VideoCacheConfig::new(media_cache_dir());
+        let config = VideoCacheConfig::new(eterea_core::media_cache_dir());
         state.video_cache = VideoCache::open(config).ok().map(Arc::new);
     }
     state.video_cache.clone()
@@ -5705,6 +5712,43 @@ fn header(state: &State, p: Palette, dark: bool) -> El {
         } else {
             format!("{}|", state.search)
         };
+        let mut field = row()
+            .w(360.0)
+            .h(32.0)
+            .gap(12.0)
+            .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+            .role("searchbox")
+            .label("search")
+            .child(
+                text(shown)
+                    .font(theme::ui(13.0, 400.0))
+                    .color(if placeholder { p.muted } else { p.ink })
+                    .grow(1.0),
+            );
+        // The palette's `semantic search` row is an accelerator; this is the
+        // visible home, in the field whose queries it changes.
+        #[cfg(feature = "semantic")]
+        {
+            field = field.child(
+                text(if state.semantic_search {
+                    "semantic on"
+                } else {
+                    "semantic"
+                })
+                .key("semantic-toggle")
+                .font(theme::mono(10.5))
+                .color(if state.semantic_search {
+                    p.accent
+                } else {
+                    p.muted
+                })
+                .role("button")
+                .label("semantic search")
+                .on_press_tx(|state: &mut State, tx| toggle_semantic_search(state, tx.clock())),
+            );
+        }
+        field = field.child(text("esc").font(theme::mono(10.5)).color(p.muted));
         return row()
             .h(56.0)
             .w_full()
@@ -5712,23 +5756,7 @@ fn header(state: &State, p: Palette, dark: bool) -> El {
             .center_y()
             .justify_between()
             .child(brand)
-            .child(
-                row()
-                    .w(360.0)
-                    .h(32.0)
-                    .gap(12.0)
-                    .center_y()
-                    .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-                    .role("searchbox")
-                    .label("search")
-                    .child(
-                        text(shown)
-                            .font(theme::ui(13.0, 400.0))
-                            .color(if placeholder { p.muted } else { p.ink })
-                            .grow(1.0),
-                    )
-                    .child(text("esc").font(theme::mono(10.5)).color(p.muted)),
-            );
+            .child(field);
     }
 
     row()
@@ -10032,6 +10060,45 @@ fn settings_view(state: &State, p: Palette) -> El {
                     .on_press_tx(|state: &mut State, tx| clear_caches(state, tx.clock())),
             ),
     );
+    // The offline vault is user data, not a cache: its clear is two-step and
+    // the bounded cache's clear never touches it.
+    let vault = state.images.vault_stats();
+    let mut offline = row()
+        .gap(22.0)
+        .center_y()
+        .child(settings_label("offline", p))
+        .child(
+            text(match vault {
+                Some(stats) => format!("{} images · {}", stats.entries, format_bytes(stats.bytes)),
+                None => "unavailable".to_string(),
+            })
+            .font(theme::mono(10.5))
+            .color(p.muted),
+        );
+    if vault.is_some() {
+        offline = offline.child(
+            text(if state.vault_clear_armed.is_some() {
+                "press again"
+            } else {
+                "clear"
+            })
+            .font(theme::ui(12.0, 400.0))
+            .color(p.accent)
+            .on_press_tx(|state: &mut State, tx| clear_offline_images(state, tx.clock())),
+        );
+    }
+    rows = rows.child(offline);
+    rows = rows.child(
+        row()
+            .gap(22.0)
+            .center_y()
+            .child(settings_label("search model", p))
+            .child(
+                text(image_model_status())
+                    .font(theme::mono(10.5))
+                    .color(p.muted),
+            ),
+    );
     rows = rows.child(
         row()
             .gap(22.0)
@@ -10231,6 +10298,32 @@ fn motion_reduced(state: &mut State) {
     );
 }
 
+/// Two-step clear for the durable offline vault: the first press arms and
+/// states the count, the second (within four seconds) deletes.
+fn clear_offline_images(state: &mut State, now: f64) {
+    let Some(stats) = state.images.vault_stats() else {
+        state.set_status("offline vault unavailable", now);
+        return;
+    };
+    if state
+        .vault_clear_armed
+        .is_some_and(|armed| now - armed <= 4.0)
+    {
+        state.vault_clear_armed = None;
+        if state.images.clear_vault() {
+            state.set_status(format!("cleared {} offline images", stats.entries), now);
+        } else {
+            state.set_status("could not clear offline images", now);
+        }
+    } else {
+        state.vault_clear_armed = Some(now);
+        state.set_status(
+            format!("press again to delete {} offline images", stats.entries),
+            now,
+        );
+    }
+}
+
 fn clear_caches(state: &mut State, now: f64) {
     state.images.clear_cache();
     if let Some(cache) = state.video_cache.as_ref() {
@@ -10257,6 +10350,33 @@ fn tool_status(program: &str) -> String {
     } else {
         format!("{program} missing")
     }
+}
+
+/// Install state of the local image-search model (SigLIP 2).
+///
+/// The app never downloads it on its own: this row states whether the export
+/// is where the search path looks, so a reader can tell why image search is
+/// quiet without reading a log.
+#[cfg(feature = "semantic")]
+fn image_model_status() -> String {
+    let dir = eterea_core::siglip_model::default_model_dir();
+    let mut bytes = 0_u64;
+    for name in [
+        "text_model_int8.onnx",
+        "vision_model_int8.onnx",
+        "tokenizer.json",
+    ] {
+        match std::fs::metadata(dir.join(name)) {
+            Ok(metadata) if metadata.is_file() => bytes += metadata.len(),
+            _ => return "not installed".to_string(),
+        }
+    }
+    format!("installed · {}", format_bytes(bytes))
+}
+
+#[cfg(not(feature = "semantic"))]
+fn image_model_status() -> String {
+    "not in this build".to_string()
 }
 
 fn format_bytes(bytes: u64) -> String {

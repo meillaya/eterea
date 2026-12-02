@@ -29,12 +29,20 @@
 //! 20 second timeout, a 32 MiB image response cap, and at most four validated
 //! redirect hops.
 //!
-//! Images use an opt-in, bounded, SHA-256-addressed disk cache. Video downloads
-//! use [`VideoCache`]: a caller-supplied, persistent, content-addressed cache
-//! (2 GiB by default) with atomic temp+rename downloads, least-recently-used
-//! eviction, partial-file cleanup and duplicate-download suppression. Video
-//! files are reused across plays and are kept when playback stops. Media bytes
-//! are never written to SQLite, and no UI or Rune dependency lives here.
+//! Images use an opt-in, bounded, SHA-256-addressed disk cache. A caller that
+//! wants the archive to keep working offline can also supply a
+//! [`MediaVault`]: a durable store beside the archive, using the same atomic
+//! tamper-evident entry format with no budget and no eviction. The manager reads
+//! the vault before the cache and writes network fetches there first, so a
+//! fetched image stays available permanently; `MediaVault::adopt` moves an
+//! existing bounded cache in without re-downloading it.
+//!
+//! Video downloads use [`VideoCache`]: a caller-supplied, persistent,
+//! content-addressed cache (2 GiB by default) with atomic temp+rename
+//! downloads, least-recently-used eviction, partial-file cleanup and
+//! duplicate-download suppression. Video files are reused across plays and are
+//! kept when playback stops. Media bytes are never written to SQLite, and no UI
+//! or Rune dependency lives here.
 //!
 //! Playback is local-only: [`VideoPlayer`] resolves a URL into a local file
 //! through [`VideoCache`] (or a caller-supplied fallback directory), then
@@ -83,6 +91,7 @@ mod request;
 mod syndication;
 mod tools;
 mod url;
+mod vault;
 mod video;
 mod video_cache;
 
@@ -108,6 +117,7 @@ pub use syndication::{
 };
 pub use tools::{MediaTools, ToolStatus};
 pub use url::is_allowed_media_url;
+pub use vault::{AdoptStats, MediaVault, VaultStats, VaultVerify};
 pub use video::{VideoDownload, VideoJob, DEFAULT_VIDEO_BYTES};
 pub use video_cache::{
     CachedVideo, VideoCache, VideoCacheConfig, VideoCacheStats, DEFAULT_VIDEO_CACHE_BYTES,

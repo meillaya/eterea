@@ -14,6 +14,42 @@ pub mod siglip_model;
 pub mod storage;
 
 pub use error::{Error, Result};
+
+/// Directory of the durable offline image vault.
+///
+/// Precedence: `ETEREA_VAULT_DIR`, then a `media-vault` directory beside the
+/// archive named by `ETEREA_DB`, then the platform data directory. Tooling
+/// that points the archive at a copy therefore gets an isolated vault too.
+pub fn media_vault_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("ETEREA_VAULT_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
+    if let Some(db) = std::env::var_os("ETEREA_DB") {
+        let db = std::path::PathBuf::from(db);
+        if let Some(parent) = db.parent() {
+            return parent.join("media-vault");
+        }
+    }
+    dirs::data_local_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("eterea")
+        .join("media-vault")
+}
+
+/// Directory of the bounded image cache.
+///
+/// Precedence: `ETEREA_CACHE_DIR`, then the platform cache directory. The
+/// offline vault lives elsewhere (see [`media_vault_dir`]); clearing this
+/// directory never removes vaulted images.
+pub fn media_cache_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("ETEREA_CACHE_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
+    dirs::cache_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("eterea")
+}
+
 pub use ingestion::Ingester;
 pub use models::{
     Bookmark, BookmarkBuilder, HistoryDetail, HistoryEvent, HistoryItem, HistoryKind, HistoryState,
@@ -24,6 +60,6 @@ pub use storage::{
     BackupInfo, BookmarkQuery, BookmarkSelection, Database, ExportFormat, ExportRequest,
     ExportScope, ExportSummary, GalleryItem, GalleryOrder, HashtagBridgeItem, HashtagBridgeReport,
     IntegrityReport, MediaEmbedding, MediaHit, PendingMedia, RestoreSummary, TagRenameReport,
-    TagSuggestion, DEFAULT_MODEL, HYBRID_CANDIDATES, IMAGE_WEIGHT, RRF_RANK_CONSTANT,
-    SEMANTIC_WEIGHT,
+    TagSuggestion, VaultTarget, VaultTargetKind, DEFAULT_MODEL, HYBRID_CANDIDATES,
+    IMAGE_MIN_SIMILARITY, IMAGE_WEIGHT, RRF_RANK_CONSTANT, SEMANTIC_WEIGHT,
 };

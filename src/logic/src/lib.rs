@@ -7,6 +7,7 @@
 pub mod gallery;
 pub mod hashtags;
 pub mod image_budget;
+pub mod media_url;
 pub mod palette;
 pub mod semantic;
 

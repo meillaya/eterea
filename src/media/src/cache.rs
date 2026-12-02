@@ -88,6 +88,22 @@ impl CacheKey {
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// Parse the lowercase hex form, e.g. a cache entry's file stem.
+    ///
+    /// Returns `None` for anything that is not 64 hex characters, so a stray
+    /// file in an owned directory is ignored rather than guessed at.
+    pub(crate) fn from_hex(text: &str) -> Option<Self> {
+        if text.len() != KEY_LEN * 2 {
+            return None;
+        }
+        let mut bytes = [0_u8; KEY_LEN];
+        for (index, chunk) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let pair = std::str::from_utf8(chunk).ok()?;
+            bytes[index] = u8::from_str_radix(pair, 16).ok()?;
+        }
+        Some(Self(bytes))
+    }
 }
 
 /// Current cache occupancy and budget.
@@ -139,13 +155,22 @@ impl DiskCache {
     /// Scans existing entries to account for them, then evicts the oldest
     /// entries if the directory already exceeds the configured budget.
     pub fn open(config: DiskCacheConfig) -> std::io::Result<Self> {
-        if config.max_bytes == 0 {
+        Self::open_at(config.dir.join("media"), config.max_bytes)
+    }
+
+    /// Open a store at `root` with a byte budget. The caller owns the exact
+    /// directory; [`Self::clear`] empties it and nothing else.
+    ///
+    /// This is the constructor [`crate::MediaVault`] uses with an unlimited
+    /// budget to get the same atomic, tamper-evident entry format without
+    /// eviction. Cache callers should use [`Self::open`].
+    pub(crate) fn open_at(root: PathBuf, max_bytes: u64) -> std::io::Result<Self> {
+        if max_bytes == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "disk cache max_bytes must be greater than zero",
             ));
         }
-        let root = config.dir.join("media");
         std::fs::create_dir_all(&root)?;
         let mut total_bytes = 0_u64;
         let mut entries = 0_usize;
@@ -155,7 +180,7 @@ impl DiskCache {
         }
         let cache = Self {
             root,
-            max_bytes: config.max_bytes,
+            max_bytes,
             mutation: Mutex::new(()),
             inner: Mutex::new(CacheInner {
                 total_bytes,
@@ -290,6 +315,57 @@ impl DiskCache {
     fn entry_path(&self, key: &CacheKey) -> PathBuf {
         self.root
             .join(format!("{}.{ENTRY_EXTENSION}", key.to_hex()))
+    }
+
+    /// Every entry file the store owns, with its key parsed from the name.
+    ///
+    /// Used by the durable vault to adopt and verify an existing cache without
+    /// parsing plain URLs; a name that is not a 64-hex stem is skipped.
+    pub(crate) fn entry_files(&self) -> Vec<(CacheKey, PathBuf, u64)> {
+        let Ok(files) = scan_entries(&self.root) else {
+            return Vec::new();
+        };
+        files
+            .into_iter()
+            .filter_map(|file| {
+                let stem = file.path.file_stem()?.to_str()?;
+                Some((CacheKey::from_hex(stem)?, file.path, file.len))
+            })
+            .collect()
+    }
+
+    /// Remove one entry by key, recomputing occupancy from the directory once.
+    pub(crate) fn remove_key(&self, key: &CacheKey) -> bool {
+        self.remove_entry(&self.entry_path(key), 0);
+        !self.entry_path(key).exists()
+    }
+
+    /// Read and verify every entry without deleting anything.
+    ///
+    /// Returns `(verified, corrupted, bytes)` where `bytes` is the on-disk
+    /// size including headers. A corrupt entry is counted, not repaired: this
+    /// is an integrity report, not a read path.
+    pub(crate) fn verify_entries(&self) -> (usize, usize, u64) {
+        let files = scan_entries(&self.root).unwrap_or_default();
+        let mut verified = 0_usize;
+        let mut corrupted = 0_usize;
+        let mut bytes = 0_u64;
+        for file in files {
+            bytes = bytes.saturating_add(file.len);
+            let Some(stem) = file.path.file_stem().and_then(|stem| stem.to_str()) else {
+                corrupted += 1;
+                continue;
+            };
+            let Some(key) = CacheKey::from_hex(stem) else {
+                corrupted += 1;
+                continue;
+            };
+            match std::fs::read(&file.path) {
+                Ok(data) if decode_entry(&data, &key).is_some() => verified += 1,
+                _ => corrupted += 1,
+            }
+        }
+        (verified, corrupted, bytes)
     }
 
     fn remove_entry(&self, path: &Path, _len: u64) {

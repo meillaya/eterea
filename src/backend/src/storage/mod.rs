@@ -36,14 +36,17 @@ pub use export::{
     EXPORT_JSON_VERSION,
 };
 pub use history::HISTORY_LIMIT;
-pub use media_index::{GalleryItem, GalleryOrder, MediaEmbedding, MediaHit, PendingMedia};
+pub use media_index::{
+    GalleryItem, GalleryOrder, MediaEmbedding, MediaHit, PendingMedia, VaultTarget, VaultTargetKind,
+};
 pub use mutations::BulkResult;
 pub use queries::{AuthorStats, BookmarkStats};
 pub use query::{
     BookmarkQuery, BookmarkSelection, ExportFormat, ExportRequest, ExportScope, ExportSummary,
 };
 pub use semantic::{
-    DEFAULT_MODEL, HYBRID_CANDIDATES, IMAGE_WEIGHT, RRF_RANK_CONSTANT, SEMANTIC_WEIGHT,
+    DEFAULT_MODEL, HYBRID_CANDIDATES, IMAGE_MIN_SIMILARITY, IMAGE_WEIGHT, RRF_RANK_CONSTANT,
+    SEMANTIC_WEIGHT,
 };
 pub use tag_management::{HashtagBridgeItem, HashtagBridgeReport};
 pub use tag_management::{TagRenameReport, TagSuggestion};

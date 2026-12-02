@@ -134,6 +134,7 @@ fn image_event_debug_is_compact() {
     // Type-level checks: the event and source variants the shell matches on.
     let source = ImageSource::Network;
     assert_ne!(source, ImageSource::DiskCache);
+    assert_ne!(source, ImageSource::Vault);
     let request = eterea_media::ImageRequest::new(1_u64, "https://x.com/a.jpg", ImageKind::Avatar);
     assert_eq!(request.id, RequestId(1));
 }

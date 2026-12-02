@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use eterea_logic::image_budget::ByteBudget;
 use eterea_media::{
     CacheStats, DiskCacheConfig, ImageKind, ImagePayload, MediaError, MediaEvent, MediaManager,
-    MediaManagerConfig,
+    MediaManagerConfig, VaultStats,
 };
 use rune::{Image, ImageCache};
 
@@ -159,13 +159,22 @@ impl ImageStore {
 
     #[allow(dead_code)]
     pub fn new(cache: ImageCache) -> Self {
-        Self::with_cache(cache, None)
+        Self::with_cache(cache, None, None)
     }
 
-    pub fn with_cache(cache: ImageCache, cache_dir: Option<&Path>) -> Self {
+    /// Build the store with an optional bounded cache and optional durable
+    /// vault directory. A vault that cannot be opened degrades to cache-only.
+    pub fn with_cache(
+        cache: ImageCache,
+        cache_dir: Option<&Path>,
+        vault_dir: Option<&Path>,
+    ) -> Self {
         let mut config = MediaManagerConfig::default();
         if let Some(dir) = cache_dir {
             config = config.with_cache(DiskCacheConfig::new(dir));
+        }
+        if let Some(dir) = vault_dir {
+            config = config.with_vault(dir);
         }
         let manager = MediaManager::new(config).ok();
         Self {
@@ -252,6 +261,20 @@ impl ImageStore {
         self.manager
             .as_ref()
             .and_then(|manager| manager.cache_stats())
+    }
+
+    /// Durable offline-vault occupancy, `None` when the vault is disabled.
+    pub fn vault_stats(&self) -> Option<VaultStats> {
+        self.manager
+            .as_ref()
+            .and_then(|manager| manager.vault_stats())
+    }
+
+    /// Empty the durable offline vault. The bounded cache is untouched.
+    pub fn clear_vault(&mut self) -> bool {
+        self.manager
+            .as_ref()
+            .is_some_and(|manager| manager.clear_vault().unwrap_or(false))
     }
 
     /// Whether `ETEREA_MEMORY_LOG=1` is on, so the shell can keep waking.

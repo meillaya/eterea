@@ -121,6 +121,8 @@ pub enum ImageSource {
     Network,
     /// Served from the opt-in disk cache.
     DiskCache,
+    /// Served from the durable offline vault.
+    Vault,
 }
 
 /// The display-ready payload of one fetched image.

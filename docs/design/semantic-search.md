@@ -9,9 +9,10 @@ models run through ONNX Runtime: an int4 EmbeddingGemma 2 text tower
 (`src/backend/src/semantic_model.rs`) and int8 SigLIP 2 text and vision towers
 (`src/backend/src/siglip_model.rs`). `eterea-cli embedding-index` and
 `media-embed` fill the queues (`--fetch` opts into downloading missing images);
-`semantic-search` and `image-search` print rankings; a semantic build's
-`semantic search` palette toggle switches the feed's retrieval, and the tag
-sheet's suggestions read the same text index. Default (no-feature) builds do not
+`semantic-search` and `image-search` print rankings; a semantic build's header
+search field carries a `semantic` chip (the palette's `semantic search` row is
+the same toggle) that switches the feed's retrieval, and the tag sheet's
+suggestions read the same text index. Default (no-feature) builds do not
 compile either model. The feature statically links ONNX Runtime: a release-fast
 desktop build grows from 36 MiB to 63 MiB, plus about 207 MB of text-model files
 and 394 MB of SigLIP files.
@@ -247,14 +248,25 @@ Labyrinth cover first (0.159, media 474), then other books and sketches;
 model-gated app test proves a post with no matching words is surfaced by its
 image alone through `semantic_page`.
 
+Image hits below 0.10 cosine are not offered to the fusion. Measured on the
+live archive with eight related and four unrelated queries (top-9 scores):
+related tops land at 0.117-0.159, unrelated tops at 0.097-0.118, and every list
+has a 0.09 tail. SigLIP's absolute baseline is high and compressed, so the
+floor trims the tail (3 of 72 plausible top-9 hits and 9 of 36 unrelated ones)
+without cutting a good top result; the 1.0 RRF weight, not the floor, is what
+keeps image-only evidence below text matches.
+
 ### Tag suggestions and the hashtag bridge
 
 The tag sheet asks the archive for suggestions for the post it edits: body
 hashtags the post's tags do not carry (rules), then tags of the 32 nearest
-tagged posts out of the 64 nearest neighbours in the text index, above 0.25
-cosine similarity, weighted by similarity (neighbours). Rule chips use the
-accent colour, neighbour chips are muted, and a reader presses one to apply it
-— nothing is ever applied automatically.
+tagged posts out of the 64 nearest neighbours in the text index, weighted by
+similarity (neighbours). A neighbour counts only when it is within 0.05 of the
+closest one and never below 0.70 cosine: measured over 65 sampled posts, the
+median closest neighbour scores 0.814 and the median 32nd scores 0.762, so the
+old 0.25 absolute floor filtered nothing at all on this corpus. Rule chips use
+the accent colour, neighbour chips are muted, and a reader presses one to apply
+it — nothing is ever applied automatically.
 
 The Settings maintenance row `hashtags | bridge into tags` (palette
 `sync hashtags`, CLI `tags-bridge`) adds every body hashtag as a tag across the
@@ -273,12 +285,12 @@ deterministic and additive: it never removes a tag.
 - int4 text quality on this archive is measured only qualitatively (ten probe
   queries); the archive's own recall should be checked before the quantization is
   treated as final.
-- Image retrieval has no minimum-similarity floor yet: a query whose images
-  match nothing still contributes its least-bad 200 candidates to the fusion,
-  where the RRF weight keeps them low. Calibrate a floor and a "matched by image"
-  label next.
-- The tag-suggestion neighbour window (64 scanned, 32 taken, 0.25 floor) is a
-  first setting, not a calibrated one; it needs a read on a few hundred posts.
+- Image retrieval now has a measured 0.10 floor, but the feed does not yet say
+  when a card matched only by its image: add a quiet "matched by image" label
+  (and a similarity readout behind a debug setting) next.
+- The tag-suggestion window is calibrated on 65 sampled posts (relative 0.05,
+  absolute 0.70); a few hundred samples should confirm it, and a post with a
+  tight cluster should suggest more tags than one with none.
 - Whether the 256d text truncation is enough for this corpus, or 512d is worth
   the extra 24 MB. The model card reports about a 1% MTEB difference between 256d
   and 768d; the shipped index keeps 768d until that is measured.
@@ -315,8 +327,11 @@ is about 166 ms, which is why the CLI is not the interface). Each JSONL line is
 `{"bookmark_id": "...", "vector": [ ... ]}`; the query file is
 `{"vector": [ ... ]}`.
 
-The implemented models can be exercised on the live archive (or a copy via
-`ETEREA_DB`) with the export under `~/.cache/eterea/models/`:
+The shipped app reads the SigLIP export from
+`~/.cache/eterea/models/siglip2-base-patch16-224-int8/` (the two ONNX files and
+the tokenizer); copy the export there once — Settings → media will then read
+`search model  installed · 394 MiB` — or point the environment variables below
+at it. The command pipeline on the live archive (or a copy via `ETEREA_DB`):
 
 ```bash
 eterea-cli embedding-index                  # fill the text queue

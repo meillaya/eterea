@@ -7,7 +7,9 @@
 //! and disposable, cascade-deleted with the media row.
 
 use super::database::Database;
+use crate::models::{Media, MediaType};
 use crate::{Error, Result};
+use eterea_logic::media_url::{best_avatar_url, best_media_url};
 use eterea_logic::palette::{MediaPalette, PaletteColor};
 use rusqlite::params;
 use tracing::warn;
@@ -29,6 +31,26 @@ pub struct MediaEmbedding {
     pub media_id: i64,
     pub bookmark_id: String,
     pub vector: Vec<f32>,
+}
+
+/// Which surface of the app requests one offline-vault URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum VaultTargetKind {
+    /// A post image (feed and detail request the large rendition).
+    Image,
+    /// A video/GIF poster image.
+    Poster,
+    /// An author avatar.
+    Avatar,
+}
+
+/// One image URL the app can request and the offline vault should hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultTarget {
+    /// The image kind, because the cache key includes it.
+    pub kind: VaultTargetKind,
+    /// The exact URL the shell requests.
+    pub url: String,
 }
 
 /// One image-search hit joined to its post, for the CLI and the app.
@@ -334,6 +356,99 @@ impl Database {
         Ok(media_ids.iter().filter_map(|id| hits.remove(id)).collect())
     }
 
+    /// Every image URL the shell can request, for the offline vault pass.
+    ///
+    /// The list mirrors the derivations in `eterea-logic::media_url` and
+    /// `eterea-logic::gallery`: post images ask for the large and the small
+    /// renditions (feed/detail and wall), video and GIF posters the same, and
+    /// avatars the 400×400 rendition. Quoted posts contribute their author
+    /// avatar and their media, so a quote card works offline too. Results are
+    /// deduplicated by kind and URL; the CLI pass adds its own dedupe across
+    /// rows that share an image.
+    pub fn media_vault_targets(&self) -> Result<Vec<VaultTarget>> {
+        use std::collections::HashSet;
+
+        let mut seen: HashSet<(VaultTargetKind, String)> = HashSet::new();
+        let mut targets = Vec::new();
+        let mut push = |kind: VaultTargetKind, url: String| {
+            if !url.is_empty() && seen.insert((kind, url.clone())) {
+                targets.push(VaultTarget { kind, url });
+            }
+        };
+
+        let mut statement = self
+            .conn
+            .prepare("SELECT url, media_type, COALESCE(poster_url, ''), COALESCE(preview_url, '') FROM media")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (url, media_type, poster, preview) = row?;
+            match media_type.as_str() {
+                "image" => {
+                    let large = best_media_url(&url);
+                    let small = eterea_logic::gallery::small_media_url(&url);
+                    push(VaultTargetKind::Image, large);
+                    push(VaultTargetKind::Image, small);
+                }
+                "video" | "gif" => {
+                    let source = if poster.is_empty() { preview } else { poster };
+                    if source.is_empty() {
+                        continue;
+                    }
+                    let large = best_media_url(&source);
+                    let small = eterea_logic::gallery::small_media_url(&source);
+                    push(VaultTargetKind::Poster, large.clone());
+                    if small != large {
+                        push(VaultTargetKind::Poster, small);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut statement = self.conn.prepare(
+            "SELECT author_profile_image FROM bookmarks
+             WHERE author_profile_image IS NOT NULL AND author_profile_image <> ''
+             UNION
+             SELECT author_profile_image FROM quoted_tweets
+             WHERE author_profile_image IS NOT NULL AND author_profile_image <> ''",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            push(VaultTargetKind::Avatar, best_avatar_url(&row?));
+        }
+
+        let mut statement = self
+            .conn
+            .prepare("SELECT media_json FROM quoted_tweets WHERE media_json LIKE '[{%'")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let Ok(media) = serde_json::from_str::<Vec<Media>>(&row?) else {
+                continue;
+            };
+            for item in media {
+                match item.media_type {
+                    MediaType::Image => push(VaultTargetKind::Image, best_media_url(&item.url)),
+                    MediaType::Video | MediaType::Gif => {
+                        let source = item.poster_url.or(item.preview_url);
+                        if let Some(source) = source {
+                            push(VaultTargetKind::Poster, best_media_url(&source));
+                        }
+                    }
+                    MediaType::Unknown => {}
+                }
+            }
+        }
+
+        Ok(targets)
+    }
+
     /// Every analysed tile in wall order: chromatic by hue, then neutral by
     /// lightness. The wall cuts this one list into columns, so it is read whole
     /// rather than paged; a page boundary would show as a seam at every page.
@@ -576,5 +691,110 @@ mod tests {
             .store_media_embedding(media_id, "siglip2", &[0.0, 0.0])
             .is_err());
         assert!(db.store_media_embedding(media_id, "", &[1.0, 0.0]).is_err());
+    }
+
+    #[test]
+    fn offline_targets_mirror_the_shells_requested_urls() {
+        use crate::models::{Media, MediaType, QuotedTweet};
+
+        let db = Database::open_memory().unwrap();
+        let mut video = Media::new(
+            "https://pbs.twimg.com/ext_tw_video_thumb/9/pu/img/vid.jpg",
+            MediaType::Video,
+        );
+        video.poster_url = Some("https://pbs.twimg.com/video/poster.jpg".to_string());
+        let mut quote = QuotedTweet::new(
+            "https://x.com/other/status/9",
+            "quoted body",
+            Some(Utc.with_ymd_and_hms(2024, 5, 2, 9, 0, 0).unwrap()),
+            "other",
+            "Other",
+        );
+        quote.author_profile_image =
+            Some("https://pbs.twimg.com/profile_images/2/q_normal.jpg".to_string());
+        quote.media = vec![Media::new(
+            "https://pbs.twimg.com/media/quoted.jpg",
+            MediaType::Image,
+        )];
+
+        let post = BookmarkBuilder::new()
+            .tweet_url("https://x.com/vault/status/1")
+            .content("offline targets")
+            .tweeted_at(Utc.with_ymd_and_hms(2024, 5, 1, 12, 0, 0).unwrap())
+            .author_handle("vault")
+            .author_name("Vault")
+            .author_profile_image("https://pbs.twimg.com/profile_images/1/a_normal.jpg")
+            .add_media_metadata(Media::new(
+                "https://pbs.twimg.com/media/one?format=jpg&name=small",
+                MediaType::Image,
+            ))
+            .add_media_metadata(video)
+            .quoted(quote)
+            .build()
+            .unwrap();
+        // A second post with the same avatar and image must not duplicate the
+        // vault entries: the key is kind and URL.
+        let twin = BookmarkBuilder::new()
+            .tweet_url("https://x.com/vault/status/2")
+            .content("same images")
+            .tweeted_at(Utc.with_ymd_and_hms(2024, 5, 1, 13, 0, 0).unwrap())
+            .author_handle("vault")
+            .author_name("Vault")
+            .author_profile_image("https://pbs.twimg.com/profile_images/1/a_normal.jpg")
+            .add_media_metadata(Media::new(
+                "https://pbs.twimg.com/media/one?format=jpg&name=small",
+                MediaType::Image,
+            ))
+            .build()
+            .unwrap();
+        db.insert_bookmarks(&[post, twin]).unwrap();
+
+        let targets = db.media_vault_targets().unwrap();
+        let has = |kind: VaultTargetKind, url: &str| {
+            targets
+                .iter()
+                .any(|target| target.kind == kind && target.url == url)
+        };
+        // Image: the feed asks for `large`, the wall for `small`.
+        assert!(has(
+            VaultTargetKind::Image,
+            "https://pbs.twimg.com/media/one?format=jpg&name=large"
+        ));
+        assert!(has(
+            VaultTargetKind::Image,
+            "https://pbs.twimg.com/media/one?format=jpg&name=small"
+        ));
+        // Video poster: a still image at the poster URL, large and small.
+        assert!(has(
+            VaultTargetKind::Poster,
+            "https://pbs.twimg.com/video/poster.jpg?name=large"
+        ));
+        assert!(has(
+            VaultTargetKind::Poster,
+            "https://pbs.twimg.com/video/poster.jpg?name=small"
+        ));
+        // Avatars: the 400x400 rendition, once for both posts.
+        assert!(has(
+            VaultTargetKind::Avatar,
+            "https://pbs.twimg.com/profile_images/1/a_400x400.jpg"
+        ));
+        // Quote cards: their author avatar and their media preview.
+        assert!(has(
+            VaultTargetKind::Avatar,
+            "https://pbs.twimg.com/profile_images/2/q_400x400.jpg"
+        ));
+        assert!(has(
+            VaultTargetKind::Image,
+            "https://pbs.twimg.com/media/quoted.jpg?name=large"
+        ));
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|target| target.kind == VaultTargetKind::Avatar
+                    && target.url.contains("profile_images/1/"))
+                .count(),
+            1,
+            "one request URL means one vault entry"
+        );
     }
 }

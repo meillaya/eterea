@@ -71,6 +71,9 @@ fn main() -> Result<()> {
             let text = args[4..].join(" ");
             hybrid_search(&args[2], Path::new(&args[3]), &text)?;
         }
+        "media-vault" => {
+            media_vault(args[2..].iter().cloned())?;
+        }
         #[cfg(feature = "semantic")]
         "embedding-index" => {
             embedding_index(args[2..].iter().cloned())?;
@@ -120,6 +123,11 @@ fn print_usage() {
     println!("                                 - Rank by vector similarity only");
     println!("  eterea-cli hybrid-search <model> <query-vector.json> <text...>");
     println!("                                 - Fuse vector and keyword rankings (RRF)");
+    println!("  eterea-cli media-vault [--fetch] [--adopt-cache] [--verify]");
+    println!("      [--dry-run] [--limit N]");
+    println!(
+        "                                 - Durable offline image store: status, fill, verify"
+    );
     #[cfg(feature = "semantic")]
     {
         println!("  eterea-cli embedding-index [--model PATH] [--tokenizer PATH]");
@@ -189,6 +197,248 @@ fn tags_bridge(args: impl Iterator<Item = String>) -> Result<()> {
         if report.tags_added == 1 { "" } else { "s" },
         report.links_added
     );
+    Ok(())
+}
+
+/// Human-readable byte count for CLI summaries.
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.1} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// The durable offline image vault: status, fill, adoption and verification.
+///
+/// The app writes every image it fetches into the vault; this command covers
+/// the archive-wide preload (so a fresh install can go offline in one pass),
+/// moving an existing bounded cache into the vault, and an integrity check.
+fn media_vault(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use eterea_media::{
+        CacheKey, DiskCache, DiskCacheConfig, ImageKind, IndexFetcher, MediaVault,
+        MAX_INDEX_IMAGE_BYTES,
+    };
+
+    let mut fetch = false;
+    let mut adopt = false;
+    let mut verify = false;
+    let mut dry_run = false;
+    let mut limit: Option<usize> = None;
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--fetch" => fetch = true,
+            "--adopt-cache" => adopt = true,
+            "--verify" => verify = true,
+            "--dry-run" => dry_run = true,
+            "--limit" => {
+                limit = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--limit needs a number"))?
+                        .parse()?,
+                )
+            }
+            other => anyhow::bail!("unknown media-vault argument {other}"),
+        }
+    }
+
+    let dir = eterea_core::media_vault_dir();
+    let cache_dir = eterea_core::media_cache_dir();
+
+    if adopt {
+        let cache = DiskCache::open(DiskCacheConfig::new(&cache_dir))
+            .map_err(|error| anyhow!("failed to open the media cache: {error}"))?;
+        let vault = MediaVault::open(&dir)
+            .map_err(|error| anyhow!("failed to open the vault at {}: {error}", dir.display()))?;
+        let started = std::time::Instant::now();
+        let stats = vault.adopt(&cache);
+        println!(
+            "adopted {} images ({} payload) into the vault in {:.2}s; skipped {}",
+            stats.adopted,
+            format_bytes(stats.bytes),
+            started.elapsed().as_secs_f64(),
+            stats.skipped
+        );
+        println!(
+            "cache: {} images, {} left",
+            cache.entry_count(),
+            format_bytes(cache.byte_len())
+        );
+        return Ok(());
+    }
+
+    if verify {
+        let vault = MediaVault::open(&dir)
+            .map_err(|error| anyhow!("failed to open the vault at {}: {error}", dir.display()))?;
+        let started = std::time::Instant::now();
+        let report = vault.verify();
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        println!(
+            "verified {} images, {} corrupt, {} read ({:.1} MiB/s) in {:.2}s",
+            report.verified,
+            report.corrupted,
+            format_bytes(report.bytes),
+            report.bytes as f64 / (1024.0 * 1024.0) / elapsed,
+            elapsed
+        );
+        return Ok(());
+    }
+
+    let vault = MediaVault::open(&dir)
+        .map_err(|error| anyhow!("failed to open the vault at {}: {error}", dir.display()))?;
+
+    if !fetch {
+        let stats = vault.stats();
+        println!(
+            "offline vault: {} images, {} at {}",
+            stats.entries,
+            format_bytes(stats.bytes),
+            dir.display()
+        );
+        if let Ok(cache) = DiskCache::open(DiskCacheConfig::new(&cache_dir)) {
+            if cache.entry_count() > 0 {
+                println!(
+                    "bounded cache: {} images, {} at {} (run --adopt-cache to move them)",
+                    cache.entry_count(),
+                    format_bytes(cache.byte_len()),
+                    cache_dir.display()
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let db = open_database()?;
+    let targets = db.media_vault_targets()?;
+    let mut missing: Vec<(ImageKind, String)> = Vec::new();
+    let mut already = 0usize;
+    for target in targets {
+        let kind = match target.kind {
+            eterea_core::VaultTargetKind::Image => ImageKind::Image,
+            eterea_core::VaultTargetKind::Poster => ImageKind::Poster,
+            eterea_core::VaultTargetKind::Avatar => ImageKind::Avatar,
+        };
+        let key = CacheKey::for_request(kind, &target.url);
+        if vault.get(&key).is_some() {
+            already += 1;
+            continue;
+        }
+        if limit.is_some_and(|limit| missing.len() >= limit) {
+            break;
+        }
+        missing.push((kind, target.url));
+    }
+    if dry_run {
+        println!(
+            "vault plan: {} to fetch, {} already stored",
+            missing.len(),
+            already
+        );
+        return Ok(());
+    }
+    if missing.is_empty() {
+        println!("offline vault is complete: {already} images already stored");
+        return Ok(());
+    }
+
+    // Fetching is CDN-latency bound like the image index pass; a handful of
+    // workers with warm connections is the measured optimum (see
+    // docs/design/offline-media.md). Bytes are stored on this thread so the
+    // vault's counters stay exact and disk writes never race.
+    const WORKERS: usize = 8;
+    let started = std::time::Instant::now();
+    let mut stored = 0usize;
+    let mut failed = 0usize;
+    let mut stored_bytes = 0u64;
+    let mut failed_examples: Vec<String> = Vec::new();
+
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<(usize, String)>();
+    let (done_tx, done_rx) =
+        std::sync::mpsc::channel::<(usize, Result<Vec<u8>, eterea_media::MediaError>)>();
+    let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+    let mut handles = Vec::with_capacity(WORKERS);
+    for _ in 0..WORKERS.min(missing.len()) {
+        let job_rx = std::sync::Arc::clone(&job_rx);
+        let done_tx = done_tx.clone();
+        handles.push(std::thread::spawn(move || {
+            let fetcher = IndexFetcher::new();
+            loop {
+                let job = {
+                    let receiver = job_rx.lock().expect("vault fetch queue lock");
+                    receiver.recv()
+                };
+                let Ok((index, url)) = job else {
+                    break;
+                };
+                let result = fetcher.fetch(&url, MAX_INDEX_IMAGE_BYTES);
+                if done_tx.send((index, result)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    drop(done_tx);
+    for (index, (_, url)) in missing.iter().enumerate() {
+        if job_tx.send((index, url.clone())).is_err() {
+            break;
+        }
+    }
+    drop(job_tx);
+
+    for _ in 0..missing.len() {
+        let Ok((index, result)) = done_rx.recv() else {
+            break;
+        };
+        let (kind, url) = &missing[index];
+        match result {
+            Ok(bytes) if !bytes.is_empty() => {
+                let key = CacheKey::for_request(*kind, url);
+                if vault.insert(&key, &bytes) {
+                    stored += 1;
+                    stored_bytes = stored_bytes.saturating_add(bytes.len() as u64);
+                } else {
+                    failed += 1;
+                }
+            }
+            _ => {
+                failed += 1;
+                if failed_examples.len() < 5 {
+                    failed_examples.push(url.clone());
+                }
+            }
+        }
+        if (stored + failed).is_multiple_of(64) {
+            println!(
+                "vaulted {stored} ({:.1}/s), skipped {already}, failed {failed}",
+                stored as f64 / started.elapsed().as_secs_f64().max(0.001)
+            );
+        }
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    let stats = vault.stats();
+    println!(
+        "vault fetch: stored {stored} ({}), failed {failed}, skipped {already} in {:.1}s; vault now {} images, {}",
+        format_bytes(stored_bytes),
+        started.elapsed().as_secs_f64(),
+        stats.entries,
+        format_bytes(stats.bytes)
+    );
+    if !failed_examples.is_empty() {
+        println!("failed examples:");
+        for url in &failed_examples {
+            println!("  {url}");
+        }
+    }
     Ok(())
 }
 
@@ -572,19 +822,6 @@ fn semantic_search(mut args: impl Iterator<Item = String>) -> Result<()> {
 }
 
 #[cfg(feature = "semantic")]
-fn media_cache_dir() -> std::path::PathBuf {
-    if let Some(dir) = std::env::var_os("ETEREA_CACHE_DIR") {
-        return std::path::PathBuf::from(dir);
-    }
-    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-        return std::path::PathBuf::from(dir).join("eterea");
-    }
-    std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".cache/eterea")
-}
-
 #[cfg(feature = "semantic")]
 fn media_display_url(row: &eterea_core::PendingMedia) -> Option<(&str, eterea_media::ImageKind)> {
     if row.media_type == "image" {
@@ -621,9 +858,10 @@ fn media_index(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
 
     let db = open_database()?;
-    let cache =
-        eterea_media::DiskCache::open(eterea_media::DiskCacheConfig::new(media_cache_dir()))
-            .map_err(|error| anyhow!("failed to open the media cache: {error}"))?;
+    let cache = eterea_media::DiskCache::open(eterea_media::DiskCacheConfig::new(
+        eterea_core::media_cache_dir(),
+    ))
+    .map_err(|error| anyhow!("failed to open the media cache: {error}"))?;
     if requeue {
         let count = db.requeue_media_missing_dimensions()?;
         println!("requeued {count} analysed media rows with no stored size");
@@ -764,9 +1002,10 @@ fn media_embed(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     let vision = SiglipVision::load(&vision_path)?;
     let db = open_database()?;
-    let cache =
-        eterea_media::DiskCache::open(eterea_media::DiskCacheConfig::new(media_cache_dir()))
-            .map_err(|error| anyhow!("failed to open the media cache: {error}"))?;
+    let cache = eterea_media::DiskCache::open(eterea_media::DiskCacheConfig::new(
+        eterea_core::media_cache_dir(),
+    ))
+    .map_err(|error| anyhow!("failed to open the media cache: {error}"))?;
 
     let started = std::time::Instant::now();
     let mut embedded = 0usize;

@@ -116,8 +116,16 @@ same actions.
   SigLIP 2 and fused with the keyword and text-vector rankings, so a post can
   surface by what its image shows even when no word matches. The ~394 MB export
   is a one-time local install (the image index is built with `eterea-cli
-  media-embed --fetch`); a missing export silently skips the image list instead
-  of breaking the feed.
+  media-embed --fetch`; Settings → media states whether it is installed); a
+  missing export silently skips the image list instead of breaking the feed.
+- Keeps images offline: every image the app fetches is stored permanently in a
+  vault beside the archive, never evicted, so the feed, detail and wall still
+  render without a network. The bounded cache stays a fast layer and its `clear`
+  never touches the vault. `eterea-cli media-vault --fetch` preloads the rest of
+  the archive (`--adopt-cache` moves the old cache in, `--verify` re-reads every
+  entry), and Settings → media shows `offline  N images · size` with a two-step
+  clear. The vault covers images, avatars and video posters; video playback keeps
+  its separate bounded cache.
 - Lets you read in order: `cmd-n` / `next unread` opens the next unread post and
   marks the current one read; when the view runs out it switches to the unread
   filter and starts again.

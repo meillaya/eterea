@@ -129,20 +129,20 @@
       "visible_texts": 16
     },
     "route/settings/1440x900/dark": {
-      "image_bytes": 67491,
-      "image_sha256": "6d79ce37a9ecad96371e554f112247f7092a49f419285692823d89c79657f53a",
-      "texts": 73,
-      "tree_nodes": 78,
-      "tree_sha256": "9dccbf0a8df342deeb98194a1d5d60cc2b0d09c530a5ea59bc2ee11b670c98cb",
-      "visible_texts": 72
+      "image_bytes": 66492,
+      "image_sha256": "db076990803d3344918b2a5c4b7166e3ea74a9ba48c7b022c8b0768fbff86f87",
+      "texts": 78,
+      "tree_nodes": 83,
+      "tree_sha256": "a5e95473ddbe865551f70fcbf6e1464292ab471098b76357c30badf352383125",
+      "visible_texts": 77
     },
     "route/settings/1440x900/light": {
-      "image_bytes": 67014,
-      "image_sha256": "3bf9f03d87c3eed6d02032c0ebd31b68a09e761c761b40ce61e9eb27738126b8",
-      "texts": 73,
-      "tree_nodes": 78,
-      "tree_sha256": "ddbd3ac5e163422c54087e783f81bfc73ac3877fff4fecfa0db2aa84c84f9759",
-      "visible_texts": 72
+      "image_bytes": 65983,
+      "image_sha256": "bef722ebdc1e5dde61fb7319e1aae4b51ad03d8ee3cf50c2cb732ee97eb24855",
+      "texts": 78,
+      "tree_nodes": 83,
+      "tree_sha256": "5e3b0469ecbd890b754a64948a02de7b50695414671667bcbdd1e65083640b09",
+      "visible_texts": 77
     },
     "route/topics/1440x900/dark": {
       "image_bytes": 33035,
@@ -1081,7 +1081,7 @@
       "fixtures/tags-suggest-demo.json": "33fb827db763dc3fdbf58cabe5bfddad1f3699c8bb08c10ada4d462212adee37",
       "fixtures/x-api-v2-demo.json": "1e1382c40b87d909caff7cf230b08e03e750c94c98c62350684c9dddce8c2612"
     },
-    "matrix_sha256": "74f9c1f46907f4200059188a3cb7478d783a655f1715ef8f1a1dffdebd984b23",
+    "matrix_sha256": "50d47ea1cd461e6cfaed59ec987143964344018b223f93c9facd3a341d2e1890",
     "scripts": {
       "scripts/authors-filter.json": "02435b0b928eac584118cdbbbbdd151b1f1377e43dbe4ecf9862e13971187d44",
       "scripts/calendar-week.json": "79fa5adf46d915e3b750b424adbea6bf12cdc47217bb5a0b3ea4cdc74a094cae",

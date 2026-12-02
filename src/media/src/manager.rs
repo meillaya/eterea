@@ -14,6 +14,7 @@ use crate::http::HttpClient;
 use crate::image_decode;
 use crate::request::{ImageKind, ImagePayload, ImageRequest, ImageSource, MediaEvent, RequestId};
 use crate::url::is_allowed_media_url;
+use crate::vault::{MediaVault, VaultStats};
 use crate::{
     DEFAULT_EVENT_BOUND, DEFAULT_QUEUE_BOUND, DEFAULT_WORKERS, HTTP_TIMEOUT, MAX_RESPONSE_BYTES,
     MAX_WORKERS,
@@ -38,6 +39,8 @@ pub struct MediaManagerConfig {
     pub timeout: Duration,
     /// Optional disk cache configuration. `None` disables the cache.
     pub cache: Option<DiskCacheConfig>,
+    /// Optional durable vault directory. `None` disables permanent storage.
+    pub vault: Option<std::path::PathBuf>,
 }
 
 impl Default for MediaManagerConfig {
@@ -49,6 +52,7 @@ impl Default for MediaManagerConfig {
             max_response_bytes: MAX_RESPONSE_BYTES,
             timeout: HTTP_TIMEOUT,
             cache: None,
+            vault: None,
         }
     }
 }
@@ -62,6 +66,12 @@ impl MediaManagerConfig {
     /// Enable the disk cache with the given configuration.
     pub fn with_cache(mut self, cache: DiskCacheConfig) -> Self {
         self.cache = Some(cache);
+        self
+    }
+
+    /// Keep every fetched image permanently under `dir` (the offline vault).
+    pub fn with_vault(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.vault = Some(dir.into());
         self
     }
 
@@ -93,6 +103,7 @@ pub struct MediaManager {
     events: Receiver<MediaEvent>,
     shared: Arc<Shared>,
     cache: Option<Arc<DiskCache>>,
+    vault: Option<Arc<MediaVault>>,
     config: MediaManagerConfig,
     workers: Vec<JoinHandle<()>>,
 }
@@ -103,6 +114,7 @@ impl std::fmt::Debug for MediaManager {
             .field("worker_count", &self.worker_count())
             .field("pending", &self.shared.pending_count())
             .field("cache", &self.cache)
+            .field("vault", &self.vault)
             .finish_non_exhaustive()
     }
 }
@@ -131,6 +143,12 @@ impl MediaManager {
             )),
             None => None,
         };
+        // The vault is an enhancement: a data directory that cannot be created
+        // or written must never take image loading down with it.
+        let vault = match &config.vault {
+            Some(dir) => MediaVault::open(dir.clone()).ok().map(Arc::new),
+            None => None,
+        };
         let (jobs, job_receiver) = bounded::<Job>(config.queue_bound);
         let (event_sender, events) = bounded::<MediaEvent>(config.event_bound);
         let shared = Arc::new(Shared::default());
@@ -141,6 +159,7 @@ impl MediaManager {
             let shared = Arc::clone(&shared);
             let fetcher = Arc::clone(&fetcher);
             let cache = cache.clone();
+            let vault = vault.clone();
             let max_response_bytes = config.max_response_bytes;
             let handle = std::thread::Builder::new()
                 .name(format!("eterea-media-{index}"))
@@ -151,6 +170,7 @@ impl MediaManager {
                         shared,
                         fetcher,
                         cache,
+                        vault,
                         max_response_bytes,
                     );
                 })
@@ -162,6 +182,7 @@ impl MediaManager {
             events,
             shared,
             cache,
+            vault,
             config,
             workers,
         })
@@ -255,13 +276,29 @@ impl MediaManager {
         self.cache.as_ref().map(|cache| cache.stats())
     }
 
-    /// Empty the opt-in disk cache.
+    /// Empty the opt-in disk cache. The offline vault is untouched.
     ///
     /// Returns `Ok(false)` when the cache is disabled, `Ok(true)` when it was
     /// cleared, and [`MediaError::Io`] on a filesystem error.
     pub fn clear_cache(&self) -> Result<bool, MediaError> {
         match &self.cache {
             Some(cache) => cache.clear().map(|()| true).map_err(|_| MediaError::Io),
+            None => Ok(false),
+        }
+    }
+
+    /// Offline vault occupancy, or `None` when the vault is disabled (default).
+    pub fn vault_stats(&self) -> Option<VaultStats> {
+        self.vault.as_ref().map(|vault| vault.stats())
+    }
+
+    /// Empty the durable offline vault.
+    ///
+    /// Returns `Ok(false)` when the vault is disabled, `Ok(true)` when it was
+    /// cleared, and [`MediaError::Io`] on a filesystem error.
+    pub fn clear_vault(&self) -> Result<bool, MediaError> {
+        match &self.vault {
+            Some(vault) => vault.clear().map(|()| true).map_err(|_| MediaError::Io),
             None => Ok(false),
         }
     }
@@ -392,6 +429,7 @@ fn worker_loop(
     shared: Arc<Shared>,
     fetcher: Arc<dyn Fetcher>,
     cache: Option<Arc<DiskCache>>,
+    vault: Option<Arc<MediaVault>>,
     max_response_bytes: usize,
 ) {
     while let Ok(job) = jobs.recv() {
@@ -403,7 +441,13 @@ fn worker_loop(
             shared.unregister_if_current(id, &job.cancel);
             continue;
         }
-        let outcome = load(&job, fetcher.as_ref(), cache.as_deref(), max_response_bytes);
+        let outcome = load(
+            &job,
+            fetcher.as_ref(),
+            cache.as_deref(),
+            vault.as_deref(),
+            max_response_bytes,
+        );
         // Remove the id before emitting: if `cancel` won the race, the entry is
         // already gone and the late result is dropped.
         if !shared.unregister_if_current(id, &job.cancel) {
@@ -429,6 +473,7 @@ fn load(
     job: &Job,
     fetcher: &dyn Fetcher,
     cache: Option<&DiskCache>,
+    vault: Option<&MediaVault>,
     max_response_bytes: usize,
 ) -> Result<(ImagePayload, ImageSource), MediaError> {
     // Defense in depth: the URL was validated at enqueue, but the policy is
@@ -439,16 +484,30 @@ fn load(
     // The cache identity is the kind and URL only: it stores the raw encoded
     // response, and the display target is applied per request below.
     let key = CacheKey::for_request(job.request.kind, &job.request.url);
-    let (bytes, source) = if let Some(bytes) = cache.and_then(|cache| cache.get(&key)) {
+    // Order: durable vault, then the bounded cache, then the network. A cache
+    // hit is promoted so an image fetched before the vault existed becomes
+    // permanent on its next view. Network bytes are written to the vault first;
+    // the cache is only used when there is no vault, because keeping a second
+    // copy of bytes the vault already owns wastes disk without a read win.
+    let (bytes, source) = if let Some(bytes) = vault.and_then(|vault| vault.get(&key)) {
+        (bytes, ImageSource::Vault)
+    } else if let Some(bytes) = cache.and_then(|cache| cache.get(&key)) {
+        if let Some(vault) = vault {
+            // Best effort: a failed promotion still serves the bytes.
+            vault.insert(&key, &bytes);
+        }
         (bytes, ImageSource::DiskCache)
     } else {
         let bytes = fetcher.fetch(&job.request, &job.cancel, max_response_bytes)?;
         if bytes.is_empty() {
             return Err(MediaError::EmptyResponse);
         }
-        if let Some(cache) = cache {
-            // Best effort: a cache write failure never fails a fetch.
-            cache.insert(&key, &bytes);
+        let stored = vault.is_some_and(|vault| vault.insert(&key, &bytes));
+        if !stored {
+            if let Some(cache) = cache {
+                // Best effort: a cache write failure never fails a fetch.
+                cache.insert(&key, &bytes);
+            }
         }
         (bytes, ImageSource::Network)
     };
@@ -1122,5 +1181,118 @@ mod tests {
         assert_send_sync::<MediaManager>();
         assert_send_sync::<MediaEvent>();
         assert_send_sync::<Arc<MediaManager>>();
+    }
+
+    #[test]
+    fn a_vault_hit_never_touches_the_network() {
+        let scratch = ScratchDir::new("vault-hit");
+        let vault_dir = scratch.path().join("vault");
+        let url = "https://pbs.twimg.com/media/vaulted.jpg";
+        let key = CacheKey::for_request(ImageKind::Image, url);
+        let vault = crate::MediaVault::open(&vault_dir).expect("vault");
+        assert!(vault.insert(&key, b"vaulted bytes"));
+        drop(vault);
+
+        let fetcher = FakeFetcher::new(echo_bytes());
+        let manager = manager_with(Arc::clone(&fetcher), test_config().with_vault(vault_dir));
+        manager
+            .enqueue(1_u64, url, ImageKind::Image)
+            .expect("enqueue");
+        let ready = expect_ready(next_event(&manager));
+        assert_eq!(ready.source, ImageSource::Vault);
+        assert_eq!(encoded_bytes(&ready.payload), b"vaulted bytes");
+        assert_eq!(fetcher.calls(), 0, "the vault must answer without a fetch");
+        assert_eq!(manager.vault_stats().map(|stats| stats.entries), Some(1));
+    }
+
+    #[test]
+    fn network_fetches_are_stored_in_the_vault_not_duplicated_in_the_cache() {
+        let scratch = ScratchDir::new("vault-write");
+        let vault_dir = scratch.path().join("vault");
+        let cache_dir = scratch.path().join("cache");
+        let url = "https://pbs.twimg.com/media/fresh.jpg";
+        let fetcher = FakeFetcher::new(Box::new(|_| Ok(b"fresh image".to_vec())));
+        let manager = manager_with(
+            Arc::clone(&fetcher),
+            test_config()
+                .with_cache(DiskCacheConfig::new(&cache_dir))
+                .with_vault(vault_dir.clone()),
+        );
+        manager
+            .enqueue(1_u64, url, ImageKind::Image)
+            .expect("enqueue");
+        let ready = expect_ready(next_event(&manager));
+        assert_eq!(ready.source, ImageSource::Network);
+        assert_eq!(encoded_bytes(&ready.payload), b"fresh image");
+
+        let key = CacheKey::for_request(ImageKind::Image, url);
+        let reopened = crate::MediaVault::open(&vault_dir).expect("reopen vault");
+        assert_eq!(
+            reopened.get(&key).as_deref(),
+            Some(b"fresh image".as_slice())
+        );
+        let cache = DiskCache::open(DiskCacheConfig::new(&cache_dir).with_max_bytes(1024 * 1024))
+            .expect("cache");
+        assert_eq!(cache.entry_count(), 0, "the vault owns the only copy");
+    }
+
+    #[test]
+    fn a_legacy_cache_hit_is_promoted_into_the_vault() {
+        let scratch = ScratchDir::new("vault-promote");
+        let vault_dir = scratch.path().join("vault");
+        let cache_dir = scratch.path().join("cache");
+        let url = "https://pbs.twimg.com/media/legacy.jpg";
+        let key = CacheKey::for_request(ImageKind::Image, url);
+        let cache = DiskCache::open(DiskCacheConfig::new(&cache_dir).with_max_bytes(1024 * 1024))
+            .expect("cache");
+        assert!(cache.insert(&key, b"legacy bytes"));
+
+        let fetcher = FakeFetcher::new(echo_bytes());
+        let manager = manager_with(
+            Arc::clone(&fetcher),
+            test_config()
+                .with_cache(DiskCacheConfig::new(&cache_dir))
+                .with_vault(vault_dir.clone()),
+        );
+        manager
+            .enqueue(1_u64, url, ImageKind::Image)
+            .expect("enqueue");
+        let ready = expect_ready(next_event(&manager));
+        assert_eq!(ready.source, ImageSource::DiskCache);
+        assert_eq!(encoded_bytes(&ready.payload), b"legacy bytes");
+        assert_eq!(fetcher.calls(), 0);
+
+        let reopened = crate::MediaVault::open(&vault_dir).expect("reopen vault");
+        assert_eq!(
+            reopened.get(&key).as_deref(),
+            Some(b"legacy bytes".as_slice())
+        );
+    }
+
+    #[test]
+    fn clearing_the_cache_leaves_the_vault_intact() {
+        let scratch = ScratchDir::new("vault-clear");
+        let vault_dir = scratch.path().join("vault");
+        let cache_dir = scratch.path().join("cache");
+        let url = "https://pbs.twimg.com/media/both.jpg";
+        let key = CacheKey::for_request(ImageKind::Image, url);
+        let cache = DiskCache::open(DiskCacheConfig::new(&cache_dir).with_max_bytes(1024 * 1024))
+            .expect("cache");
+        assert!(cache.insert(&key, b"bytes"));
+        let vault = crate::MediaVault::open(&vault_dir).expect("vault");
+        assert!(vault.insert(&key, b"bytes"));
+        drop(vault);
+
+        let fetcher = FakeFetcher::new(echo_bytes());
+        let manager = manager_with(
+            Arc::clone(&fetcher),
+            test_config()
+                .with_cache(DiskCacheConfig::new(&cache_dir))
+                .with_vault(vault_dir.clone()),
+        );
+        assert_eq!(manager.clear_cache(), Ok(true));
+        assert_eq!(manager.vault_stats().map(|stats| stats.entries), Some(1));
+        assert_eq!(manager.clear_vault(), Ok(true));
+        assert_eq!(manager.vault_stats().map(|stats| stats.entries), Some(0));
     }
 }

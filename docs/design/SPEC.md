@@ -170,7 +170,7 @@ Same column; 740px when a gallery needs it. Post, media at full size, quote, edi
 
 ### Semantic and image search
 
-A semantic build (the Nix package) adds a `semantic search` palette toggle. With it on, a text query is embedded locally and fused with the FTS5 ranking — keyword 1.0, text vectors 2.0, image vectors 1.0, RRF k = 60 — and the results page like any other query; a query that also sets a facet filter keeps the exact keyword path. Image retrieval needs the SigLIP 2 export (~394 MB) under the platform cache directory and an image index built with `eterea-cli media-embed --fetch`; the first query loads the 283 MB text tower, and a missing export or index silently leaves the image list empty rather than failing the feed. Image vectors live in `media_embeddings` (schema v10), keyed by media row; search reads vectors only, never the media cache. A default `cargo build` has none of this.
+A semantic build (the Nix package) adds a `semantic` chip inside the header search field and a `semantic search` palette row over the same toggle; the chip states `semantic on` while active. With it on, a text query is embedded locally and fused with the FTS5 ranking — keyword 1.0, text vectors 2.0, image vectors 1.0, RRF k = 60 — and the results page like any other query; a query that also sets a facet filter keeps the exact keyword path. Image retrieval needs the SigLIP 2 export (~394 MB) under the platform cache directory (Settings' `search model` row states whether it is installed) and an image index built with `eterea-cli media-embed --fetch`; the first query loads the 283 MB text tower, and a missing export or index silently leaves the image list empty rather than failing the feed. Image vectors live in `media_embeddings` (schema v10), keyed by media row; search reads vectors only, never the media cache. A default `cargo build` has none of this.
 
 ### Command palette
 
@@ -233,6 +233,32 @@ top. The footer's status slot reads the focused tile's post, `@handle · 28 Apr
 are built; images are requested at twice the column width. States: `no saved
 media` + `back to feed`, `could not read the media index` + `retry`, and
 `loading` in the count past 400 ms.
+
+### Offline media
+
+The bounded image cache keeps a session fast; the offline vault is what keeps
+the archive readable without a network. Every image the app fetches is written
+to `media-vault/` beside the archive (the data directory), using the same
+atomic, SHA-256-verified entry format as the cache, with no byte budget and no
+eviction. The manager reads the vault first, then the cache, then the network:
+a vault hit never opens a socket, a cache hit is promoted into the vault on its
+next view, and a network fetch is written to the vault before it is displayed.
+With a vault configured the bounded cache is not written, so the bytes are not
+duplicated.
+
+The archive-wide preload is `eterea-cli media-vault --fetch` (the same request
+URLs the shell uses: large renditions for feed and detail, small renditions for
+the wall, avatars at 400×400, quote avatars and quote media, video and GIF
+posters). `--adopt-cache` moves an existing bounded cache in without
+re-downloading it, `--verify` re-reads every entry and reports corrupt ones,
+and `--dry-run` prints the plan. The vault is images only: videos keep the
+separate bounded video cache, and a video post still needs its file for
+playback.
+
+Settings → media shows `offline  N images · size` with a two-step `clear` (the
+first press names the count, the second deletes); clearing the bounded cache
+never touches the vault. A vault directory that cannot be written degrades to
+cache-only behaviour instead of breaking image loading.
 
 ### Calendar
 
@@ -337,10 +363,10 @@ System decorations on Linux. 1280x820 default, minimum 960x640. Remember size/po
 - Quotes: author, text, posted date, media, optional unavailable flag. Missing quote body shows the quoted URL and `not in archive`; no invented text.
 - Media: type, URL, best playback URL, preview/poster URL, alt, width, height, duration, variants. No media bytes in SQLite.
 - Avatars load over HTTPS by default; a setting disables them and uses a monogram.
-- Post media loads automatically by default; Settings can switch to on-demand. Media bytes live in the local cache, never SQLite. Video downloads cache only when played.
+- Post media loads automatically by default; Settings can switch to on-demand. Media bytes live in the bounded local cache and the durable offline vault, never SQLite. Video downloads cache only when played.
 - No engagement counts, reach, verified badges, or synthetic fields.
 - External links require HTTPS and an explicit action. No private/loopback hosts for media fetches.
-- Remote images are requested without cookies or referrer. Disk cache is opt-in and bounded.
+- Remote images are requested without cookies or referrer. The bounded cache is opt-in; the offline vault is durable and removable only by its explicit two-step clear.
 
 ## 8. Copy
 

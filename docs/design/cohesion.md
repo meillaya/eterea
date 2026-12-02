@@ -13,6 +13,11 @@ one surface, and removing the places where two surfaces disagree.
 
 ## Shipped so far
 
+* **Semantic search has a visible home** (slice 4, semantic builds): the header
+  search field carries a `semantic` chip that turns the hybrid ranking on and
+  off, so the palette's `semantic search` row is an accelerator over the same
+  action rather than the only entrance. The chip states `semantic on` while the
+  toggle is active.
 * **Tag suggestions live in the tag sheet** (2026-12-02): the sheet that owns tag
   work now also offers what the archive knows — body hashtags the post does not
   carry, then tags of its nearest posts — as chips above the add field, with a
@@ -63,7 +68,7 @@ one surface, and removing the places where two surfaces disagree.
 | backup now, list backups, restore backup, check integrity | palette | Settings → Maintenance, each a button with its last result |
 | repair media, cancel repair, check availability | palette | Settings → Media (with the progress line that already exists in the footer) |
 | export | palette | a visible `export` action in Settings → Archive and in the selection bar |
-| semantic search | palette (feature build) | the search field's mode toggle, beside the query |
+| semantic search | palette (feature build) | the search field's mode toggle, beside the query (done) |
 | reload, cancel repair | palette | contextual: reload in the footer only while a view is stale; cancel on the progress row |
 
 ## Mouse-first rules
@@ -84,7 +89,8 @@ one surface, and removing the places where two surfaces disagree.
    actions behind their existing confirmations.
 3. ~~Tag sheet owns rename and prune; the palette row goes away.~~ Shipped:
    the sheet is the home, and the two palette words became aliases to it.
-4. Search field gains the semantic toggle (feature build only).
+4. ~~Search field gains the semantic toggle (feature build only).~~ Shipped:
+   a `semantic` chip in the field, with the palette row kept as an accelerator.
 5. Remove the now-duplicated palette rows as each home lands; the actions list
    keeps everything reachable while the homes are built. Rows that name the
    same request as a visible control stay as accelerators or aliases.
