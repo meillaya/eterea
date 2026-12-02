@@ -482,3 +482,24 @@ fn deleting_a_post_removes_it_from_every_derived_view() {
     assert_eq!(graph_rust(&services), 1, "the tag count drops");
     assert_eq!(calendar_count(&services), 2, "the calendar day count drops");
 }
+
+/// Timing probe for the wall read, run against a copy of a real archive:
+/// `ETEREA_BENCH_DB=/path/to/bookmarks.db cargo test -p eterea-app --lib
+/// bench_gallery_read -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_gallery_read() {
+    let Ok(path) = std::env::var("ETEREA_BENCH_DB") else {
+        return;
+    };
+    let services = AppServices::open(std::path::Path::new(&path)).expect("open archive");
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        let wall = services.gallery(Default::default()).expect("wall");
+        eprintln!(
+            "gallery read: {} tiles in {:.2} ms",
+            wall.tiles.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}

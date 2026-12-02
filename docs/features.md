@@ -74,9 +74,9 @@ same actions.
   resumes interrupted video downloads with HTTP ranges instead of restarting.
 - Shows saved images as a colour wall (`gallery` in the nav and the palette): a
   model-free pass decodes a thumbnail of each image and stores a chroma-weighted
-  hue in Lab. The hue-ordered list is cut into one contiguous run per column, so
-  the whole spectrum is on screen at any scroll, with mono images after a
-  `neutral` rule. Tiles keep their real aspect ratio (recorded from the decode
+  hue in Lab. The hue-ordered list is one stream packed into columns, so scrolling
+  walks the spectrum; a spectrum rail on the right edge seeks anywhere in it
+  and reads out the hue under the pointer. Tiles keep their real aspect ratio (recorded from the decode
   when the import carried none); five columns by default, 3-8 from the band's
   ruler or `[`/`]`, and three orders (hue up, hue down, lightness) from the
   band or `s`, both persisted. `j k h l` move, Enter opens the post with its

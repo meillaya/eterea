@@ -26,6 +26,37 @@ pub struct MediaPalette {
     pub colors: Vec<PaletteColor>,
 }
 
+/// Saturated sRGB for a hue angle, for the gallery's spectrum rail and its
+/// current-hue swatch. `hue` wraps; the value/saturation pair keeps every stop
+/// legible on the light and dark surfaces.
+pub fn hue_rgb(hue: f32) -> [u8; 3] {
+    let hue = if hue.is_finite() {
+        hue.rem_euclid(360.0)
+    } else {
+        0.0
+    };
+    let (saturation, value) = (0.62f32, 0.95f32);
+    let sector = hue / 60.0;
+    let index = sector.floor() as i32;
+    let fraction = sector - index as f32;
+    let p = value * (1.0 - saturation);
+    let q = value * (1.0 - saturation * fraction);
+    let t = value * (1.0 - saturation * (1.0 - fraction));
+    let (red, green, blue) = match index.rem_euclid(6) {
+        0 => (value, t, p),
+        1 => (q, value, p),
+        2 => (p, value, t),
+        3 => (p, q, value),
+        4 => (t, p, value),
+        _ => (value, p, q),
+    };
+    [
+        (red * 255.0).round() as u8,
+        (green * 255.0).round() as u8,
+        (blue * 255.0).round() as u8,
+    ]
+}
+
 /// Chroma below this is treated as monochrome for sorting. index-n2 uses ~12
 /// for its "mono" colour mode; the same threshold keeps near-greys out of the
 /// hue spectrum.
@@ -384,5 +415,20 @@ mod tests {
         assert!(palette.len() <= 8);
         let sum: f32 = palette.iter().map(|color| color.weight).sum();
         assert!((sum - 1.0).abs() < 1e-4, "sum {sum}");
+    }
+}
+
+#[cfg(test)]
+mod hue_tests {
+    #[test]
+    fn hue_colours_land_where_expected() {
+        let red = super::hue_rgb(0.0);
+        let green = super::hue_rgb(120.0);
+        let blue = super::hue_rgb(240.0);
+        assert!(red[0] > red[1] && red[0] > red[2], "0 is red");
+        assert!(green[1] > green[0] && green[1] > green[2], "120 is green");
+        assert!(blue[2] > blue[0] && blue[2] > blue[1], "240 is blue");
+        assert_eq!(super::hue_rgb(360.0), red, "hue wraps at a full turn");
+        assert_eq!(super::hue_rgb(-120.0), blue, "negative hue wraps");
     }
 }

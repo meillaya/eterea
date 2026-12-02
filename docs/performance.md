@@ -102,6 +102,26 @@ reference host on 2026-11-30 with `media-index --fetch`:
 Each stored palette clears its queue row, so an interrupted pass resumes where
 it stopped. See [`docs/design/colour-gallery.md`](design/colour-gallery.md).
 
+## Gallery wall
+
+Measured on the reference host on 2026-12-01 against the live 12,270-tile
+archive. The wall is a single hue-ordered stream; geometry is cached and the
+data is preloaded, so the route itself does no read.
+
+| Measurement | Result |
+|:---|--:|
+| Wall read (12,270 tiles, release-fast) | 88 ms, paid once after boot in the background |
+| Geometry build (release-fast) | 2.3 ms cold; once per width/columns/order/data change |
+| View build per commit | under 0.5 ms |
+| Frame CPU, headless release-fast | p50 7.7 ms, p95 10.6 ms at 60 fps |
+| Wall image bytes | `name=small` rendition, 22.6 KB vs 60.5 KB original (2.7x) |
+| Visible-screen image queueing | visible-screen tiles requested before the margin's prefetch |
+
+The wall does not claim a 100x. The costs that were structural are gone: no
+per-commit 12k-tile layout, no read on the click, and no full-size downloads
+for tiles a few hundred points wide. What remains is network-bound image
+loading, bounded by the media cache and the small rendition.
+
 ## Cargo build space
 
 The workspace runs Cargo through [cargo-gc](https://github.com/leostera/cargo-gc):

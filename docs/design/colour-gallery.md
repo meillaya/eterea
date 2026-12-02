@@ -80,16 +80,23 @@ each side, 8 pt between tiles, 16 pt above the first tile, 24 pt below the last.
 Tiles keep their intrinsic aspect ratio clamped between 0.62 and 2.2; only
 panoramas and towers are cropped. No captions, badges or hover-only controls.
 
-**Hue order and the cut.** The ordered list is chromatic by hue (0→359), then
-neutral by lightness. `eterea_logic::gallery` cuts it into one **contiguous**
-run per column and run `c` fills column `c` downwards, at the smallest height
-cap that fits the list into the column count (binary search, then a greedy
-split at that cap). That is the decisive choice: at 12k media a screen holds
-about 15 tiles, so a single top-to-bottom stream would make every screen one
-hue and the spectrum would arrive after hundreds of screens. Contiguous runs put
-the whole wheel on screen at any scroll. Because a tile's height scales with the
-column width, the cut is invariant to window resizing; only the column count or
-the data changes it.
+**One stream, not per-column bands.** The wall is a single list in hue order:
+each tile joins the column that currently ends highest, so a screen holds tiles
+with adjacent hues and scrolling walks the spectrum. The first version cut the
+list into one contiguous run per column; that put the whole wheel on one screen
+but every screen became a quilt of five far-apart colours, and the reader could
+not tell what colour they were at. A vertical **spectrum rail** on the right
+edge answers that: it paints the wall's real hue range and its thumb follows the
+scroll; press or drag it to jump anywhere in the stream. The band reads the hue
+under the thumb (swatch + degrees, or `neutral`).
+
+**Speed.** The wall's geometry (12k tiles) is built once per width, column
+count, order or data change and cached in the shell; scrolling, selecting and
+the image-demand pass reuse the same rectangles. The wall read runs in the
+background after the first feed page lands, so opening the route costs no read.
+The visible screen's images are queued before the margin's prefetch, and wall
+tiles fetch the `name=small` rendition (about 22 KB against 60 KB for the
+original; the lightbox still opens the full-size image).
 
 **Order.** Hue ↑ (default), hue ↓ or lightness, cycled by pressing the band's
 `order` value or `s`, persisted in `settings.json` as `gallery_order`. The hue

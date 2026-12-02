@@ -199,13 +199,19 @@ in `settings.json` (`gallery_columns`, 3–8, default 5).
 The wall runs from 96 to 796: 24px inset each side, 8px between tiles, 16px
 above the first tile, 24px below the last. A tile is the column width and
 `round(col / clamp(aspect, 0.62, 2.2))` tall, radius 2, image cover, `band`
-fill while decoding, no border or shadow. The hue-ordered list (chromatic 0→359
-by hue, then neutral by lightness) is cut into **contiguous runs**, one per
-column, at the smallest height cap that fits the column count; run c fills
-column c downwards, so the whole wheel is on screen at any scroll. The neutral
-section starts 32px after the last chromatic tile with a 1px `line` across the
-content and a mono 10.5 `neutral` label 16px under it. Selection is a 2px
-accent ring two points outside the tile, with no slide.
+fill while decoding, no border or shadow. The whole wall is one hue-ordered
+stream: each tile joins the column that currently ends highest, so a screen
+holds adjacent hues and scrolling walks the spectrum. Columns are not separate
+hue bands; the wall was that before and every screen became a quilt of five
+far-apart colours, which makes the hue impossible to feel while scrolling.
+Selection is a 2px accent ring two points outside the tile, with no slide.
+
+A vertical spectrum rail sits on the wall's right edge, 12px wide, 8px inset:
+it paints the wall's own hue range (spectrum above, a quiet neutral band where
+the chroma-less tail begins) and shows a 3px thumb at the reader's position.
+Press or drag anywhere on it to jump smoothly. The route band reads the hue
+under the thumb: a swatch and the angle (`212°`, or `neutral`) beside the
+count.
 
 Keys: `j`/`k` down and up a column, `h`/`l` the nearest tile by centre in the
 adjacent column, `g g` first, `G` last, `Enter` opens the post with its media in

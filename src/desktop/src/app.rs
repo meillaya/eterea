@@ -53,10 +53,6 @@ const GALLERY_INSET: f32 = 24.0;
 const GALLERY_GAP: f32 = 8.0;
 const GALLERY_TOP: f32 = 16.0;
 const GALLERY_BOTTOM: f32 = 24.0;
-/// The neutral section starts 32 pt after the last chromatic tile, then a 1 pt
-/// rule, an 11 pt gap, the 15 pt label line and 16 pt more.
-const GALLERY_MARK_GAP: f32 = 32.0;
-const GALLERY_MARK_HEIGHT: f32 = 43.0;
 const GALLERY_DEFAULT_COLUMNS: usize = 5;
 const GALLERY_MIN_COLUMNS: usize = 3;
 const GALLERY_MAX_COLUMNS: usize = 8;
@@ -409,6 +405,19 @@ pub(crate) struct State {
     gallery_columns: usize,
     /// Wall order, persisted in settings.
     gallery_order: GalleryOrder,
+    /// Bumped when the wall's data changes, so cached geometry is rebuilt.
+    gallery_revision: u64,
+    /// When the wall read was issued, for the open-latency log.
+    gallery_read_started: Option<std::time::Instant>,
+    /// Set when a read lands; the next view logs the first paint.
+    gallery_first_paint: std::cell::Cell<bool>,
+    /// The wall was read once in the background after boot, so opening it is
+    /// instant instead of paying the 12k-row read on the click.
+    gallery_preloaded: bool,
+    /// The wall's rectangles, rebuilt only when width, columns, order or the
+    /// data change; scrolling, selecting and hover reuse it.
+    gallery_geometry:
+        std::cell::RefCell<Option<(GalleryGeometryKey, std::rc::Rc<GalleryGeometry>)>>,
     /// Laid-out wall width in points, for the next commit's geometry.
     gallery_width: Live<f32>,
     /// Laid-out wall viewport and its scroll offset, for image demand.
@@ -594,6 +603,11 @@ impl State {
             gallery_since: None,
             gallery_columns: GALLERY_DEFAULT_COLUMNS,
             gallery_order: GalleryOrder::default(),
+            gallery_revision: 0,
+            gallery_read_started: None,
+            gallery_first_paint: std::cell::Cell::new(false),
+            gallery_preloaded: false,
+            gallery_geometry: std::cell::RefCell::new(None),
             gallery_width: Live::new(0.0),
             gallery_viewport: Live::new([0.0, 0.0]),
             gallery_scroll: Live::new(0.0),
@@ -895,7 +909,8 @@ impl State {
         };
         self.gallery_pending = true;
         self.gallery_error = None;
-        self.gallery_since = Some(std::time::Instant::now());
+        self.gallery_read_started = Some(std::time::Instant::now());
+        self.gallery_since = self.gallery_read_started;
         self.pending_views += 1;
         self.gallery_request = Some(store.gallery(self.gallery_order));
     }
@@ -1128,6 +1143,7 @@ impl State {
     /// and is rebuilt when it is entered.
     fn forget_derived(&mut self, keep_gallery: bool) {
         if !keep_gallery {
+            self.gallery_revision = self.gallery_revision.wrapping_add(1);
             // A reload keeps the reader on the same tile when it still exists.
             let selected = self
                 .gallery
@@ -2159,17 +2175,28 @@ fn refresh_media_demand(state: &mut State) {
     match state.route {
         Route::Gallery => {
             // Only the tiles within one screen above and below the viewport are
-            // asked for, and at twice the column width so the wall stays sharp.
+            // asked for, at twice the column width so the wall stays sharp. The
+            // screen's own tiles are queued before the margin's, so what is
+            // under the reader loads first instead of behind a screen of
+            // prefetch.
             if !state.gallery.is_empty() && state.gallery_width.get() > 0.0 {
                 let geometry = gallery_geometry(state);
                 let viewport_height = state.gallery_viewport.get()[1].max(1.0);
                 let scroll = state.gallery_scroll.get();
                 let top = (scroll - viewport_height).max(0.0);
                 let bottom = scroll + viewport_height * 2.0;
-                for rect in &geometry.rects {
-                    if !rect.intersects(top, bottom) {
-                        continue;
-                    }
+                let visible_bottom = scroll + viewport_height;
+                let mut queue: Vec<&eterea_logic::gallery::TileRect> = Vec::new();
+                queue.extend(
+                    geometry
+                        .rects
+                        .iter()
+                        .filter(|rect| rect.intersects(scroll, visible_bottom)),
+                );
+                queue.extend(geometry.rects.iter().filter(|rect| {
+                    rect.intersects(top, bottom) && !rect.intersects(scroll, visible_bottom)
+                }));
+                for rect in queue {
                     let Some(tile) = state.gallery.get(rect.index) else {
                         continue;
                     };
@@ -2178,9 +2205,12 @@ fn refresh_media_demand(state: &mut State) {
                     } else {
                         ImageKind::Poster
                     };
+                    // A wall tile is a few hundred points wide; the small
+                    // rendition is what it needs, not the post's original.
+                    let thumb = eterea_logic::gallery::small_media_url(&tile.display_url);
                     push_desired(
                         &mut desired,
-                        &tile.display_url,
+                        &thumb,
                         kind,
                         Some(round_px(rect.w * 2.0, scale)),
                     );
@@ -2621,6 +2651,15 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             state.feed_pending = false;
             match result {
                 Ok(page) => {
+                    if !state.demo
+                        && !state.gallery_preloaded
+                        && state.gallery.is_empty()
+                        && !state.gallery_pending
+                    {
+                        // The wall reads 12k rows; do it once, off the click.
+                        state.gallery_preloaded = true;
+                        state.request_gallery();
+                    }
                     let append = page.offset > 0 && !state.posts.is_empty();
                     if state.latest_month.is_none() {
                         if let Some(first) = page.items.first() {
@@ -2775,6 +2814,17 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             state.gallery_since = None;
             match result {
                 Ok(snapshot) => {
+                    if std::env::var_os("ETEREA_GALLERY_PERF").is_some() {
+                        if let Some(started) = state.gallery_read_started.take() {
+                            eprintln!(
+                                "gallery read: {} tiles in {:.2} ms",
+                                snapshot.tiles.len(),
+                                started.elapsed().as_secs_f64() * 1000.0
+                            );
+                        }
+                    }
+                    state.gallery_first_paint.set(true);
+                    state.gallery_revision = state.gallery_revision.wrapping_add(1);
                     state.gallery = snapshot.tiles;
                     state.gallery_chromatic = snapshot.chromatic.min(state.gallery.len());
                     if let Some(media_id) = state.gallery_restore_selection.take() {
@@ -5888,8 +5938,22 @@ struct GalleryGeometry {
     rects: Vec<eterea_logic::gallery::TileRect>,
     /// Full scroll-content height.
     height: f32,
-    /// Where the neutral rule sits, when there is a neutral section.
+    /// Tile tops with their hue, sorted by y: the scrubber's readout.
+    hues_by_y: Vec<(f32, Option<f32>)>,
+    /// Where the neutral (chroma-less) tail starts, if there is one. The rail
+    /// paints the spectrum above it and a quiet block below.
     neutral_top: Option<f32>,
+}
+
+/// What the cached geometry was built from. Any of these changing means the
+/// wall has to be re-cut; nothing else does, so scrolling and selecting reuse
+/// the same rectangles instead of rebuilding 12k of them every commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GalleryGeometryKey {
+    revision: u64,
+    width_bits: u32,
+    columns: usize,
+    order: GalleryOrder,
 }
 
 fn gallery_aspect(tile: &GalleryTile) -> f32 {
@@ -5900,44 +5964,98 @@ fn gallery_aspect(tile: &GalleryTile) -> f32 {
     }
 }
 
-fn gallery_geometry(state: &State) -> GalleryGeometry {
+fn build_gallery_geometry(state: &State) -> GalleryGeometry {
     let width = state.gallery_width.get().max(1.0);
     let columns = state
         .gallery_columns
         .clamp(GALLERY_MIN_COLUMNS, GALLERY_MAX_COLUMNS);
     let aspects: Vec<f32> = state.gallery.iter().map(gallery_aspect).collect();
-    let chromatic = state.gallery_chromatic.min(aspects.len());
-    let (chromatic_tiles, mut end) = eterea_logic::gallery::layout(
-        &aspects[..chromatic],
+    let (rects, bottom) = eterea_logic::gallery::layout(
+        &aspects,
         width,
         columns,
         GALLERY_GAP,
         GALLERY_INSET,
         GALLERY_TOP,
     );
-    let mut rects = chromatic_tiles;
-    let mut neutral_top = None;
-    if chromatic < aspects.len() {
-        let mark = end + GALLERY_MARK_GAP;
-        neutral_top = Some(mark);
-        let (neutral_tiles, bottom) = eterea_logic::gallery::layout(
-            &aspects[chromatic..],
-            width,
-            columns,
-            GALLERY_GAP,
-            GALLERY_INSET,
-            mark + GALLERY_MARK_HEIGHT,
-        );
-        rects.extend(neutral_tiles.into_iter().map(|mut rect| {
-            rect.index += chromatic;
-            rect
-        }));
-        end = bottom;
-    }
+    let mut hues_by_y: Vec<(f32, Option<f32>)> = rects
+        .iter()
+        .map(|rect| {
+            (
+                rect.y,
+                state.gallery.get(rect.index).and_then(|tile| tile.hue),
+            )
+        })
+        .collect();
+    hues_by_y.sort_by(|left, right| {
+        left.0
+            .partial_cmp(&right.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let neutral_top = rects
+        .iter()
+        .filter(|rect| {
+            state
+                .gallery
+                .get(rect.index)
+                .is_some_and(|tile| tile.hue.is_none())
+        })
+        .map(|rect| rect.y)
+        .min_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
     GalleryGeometry {
         rects,
-        height: end + GALLERY_BOTTOM,
+        height: bottom + GALLERY_BOTTOM,
+        hues_by_y,
         neutral_top,
+    }
+}
+
+/// The wall's geometry for the current width, column count, order and data.
+/// Built once per change and shared by the view, the keyboard, the image
+/// demand pass and the scrubber.
+fn gallery_geometry(state: &State) -> std::rc::Rc<GalleryGeometry> {
+    let key = GalleryGeometryKey {
+        revision: state.gallery_revision,
+        width_bits: state.gallery_width.get().to_bits(),
+        columns: state.gallery_columns,
+        order: state.gallery_order,
+    };
+    if let Some((cached, geometry)) = state.gallery_geometry.borrow().as_ref() {
+        if *cached == key {
+            return std::rc::Rc::clone(geometry);
+        }
+    }
+    let started = std::time::Instant::now();
+    let built = build_gallery_geometry(state);
+    if std::env::var_os("ETEREA_GALLERY_PERF").is_some() {
+        eprintln!(
+            "gallery geometry: {} tiles in {:.2} ms",
+            built.rects.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    let geometry = std::rc::Rc::new(built);
+    *state.gallery_geometry.borrow_mut() = Some((key, std::rc::Rc::clone(&geometry)));
+    geometry
+}
+
+/// The hue the reader is looking at: the tile whose top is nearest `scroll`.
+fn hue_at_scroll(geometry: &GalleryGeometry, scroll: f32) -> Option<Option<f32>> {
+    let rows = &geometry.hues_by_y;
+    let position = rows.partition_point(|(y, _)| *y < scroll);
+    let before = position.checked_sub(1).and_then(|index| rows.get(index));
+    let after = rows.get(position);
+    match (before, after) {
+        (Some((y_before, hue_before)), Some((y_after, hue_after))) => {
+            if (scroll - *y_before).abs() <= (scroll - *y_after).abs() {
+                Some(*hue_before)
+            } else {
+                Some(*hue_after)
+            }
+        }
+        (Some((_, hue)), None) => Some(*hue),
+        (None, Some((_, hue))) => Some(*hue),
+        (None, None) => None,
     }
 }
 
@@ -5954,8 +6072,24 @@ fn thousands(value: usize) -> String {
     out
 }
 
-/// The colour wall: a fixed 40 pt route band, then the scrolling map.
+/// The colour wall: a fixed 40 pt route band, then the scrolling map and its
+/// spectrum rail.
 fn gallery_view(state: &State, p: Palette) -> El {
+    let started = std::time::Instant::now();
+    let view = gallery_view_inner(state, p);
+    if std::env::var_os("ETEREA_GALLERY_PERF").is_some() {
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        if state.gallery_first_paint.get() && !state.gallery.is_empty() {
+            state.gallery_first_paint.set(false);
+            eprintln!("gallery first paint: {elapsed:.2} ms");
+        } else if elapsed > 0.5 {
+            eprintln!("gallery view: {elapsed:.2} ms");
+        }
+    }
+    view
+}
+
+fn gallery_view_inner(state: &State, p: Palette) -> El {
     let columns = state
         .gallery_columns
         .clamp(GALLERY_MIN_COLUMNS, GALLERY_MAX_COLUMNS);
@@ -5968,38 +6102,25 @@ fn gallery_view(state: &State, p: Palette) -> El {
     } else {
         thousands(state.gallery.len())
     };
-    let band = row()
-        .w_full()
-        .h(40.0)
-        .px(GALLERY_INSET)
-        .center_y()
-        .justify_between()
-        .child(text(count).font(theme::mono(10.5)).color(p.muted))
-        .child(
-            row()
-                .h(24.0)
-                .gap(18.0)
-                .center_y()
-                .child(gallery_order_control(p, state.gallery_order))
-                .child(gallery_column_control(p, columns)),
-        );
-    let body = col().w_full().grow(1.0).min_h(0.0).child(band);
     if state.gallery.is_empty() {
-        return body.child(gallery_placeholder(state, p));
+        let band = gallery_band(count, None, state.gallery_order, columns, p);
+        return col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(band)
+            .child(gallery_placeholder(state, p));
     }
 
     let geometry = gallery_geometry(state);
     let scroll = state.gallery_scroll.get();
+    let current_hue = hue_at_scroll(&geometry, scroll);
+    let band = gallery_band(count, current_hue, state.gallery_order, columns, p);
+
     let viewport_height = state.gallery_viewport.get()[1].max(1.0);
     let window_top = (scroll - viewport_height).max(0.0);
     let window_bottom = scroll + viewport_height * 2.0;
-    let content_width = (state.gallery_width.get() - GALLERY_INSET * 2.0).max(1.0);
     let mut map = col().w_full().h(geometry.height).key("gallery-map");
-    if let Some(mark) = geometry.neutral_top {
-        if mark < window_bottom && mark + GALLERY_MARK_HEIGHT > window_top {
-            map = map.child(neutral_mark(mark, content_width, p));
-        }
-    }
     for rect in &geometry.rects {
         if !rect.intersects(window_top, window_bottom) {
             continue;
@@ -6021,8 +6142,8 @@ fn gallery_view(state: &State, p: Palette) -> El {
     let scroll_cell = state.gallery_scroll.clone();
     let viewport_cell = state.gallery_viewport.clone();
     let width_cell = state.gallery_width.clone();
-    body.child(
-        map.scroll(ScrollSpec {
+    let wall_scroll = map
+        .scroll(ScrollSpec {
             stick_bottom: false,
         })
         .key("gallery")
@@ -6039,8 +6160,140 @@ fn gallery_view(state: &State, p: Palette) -> El {
             } else {
                 tx.live_only();
             }
-        }),
+        });
+    let rail = gallery_hue_rail(state, &geometry, p);
+    col().w_full().grow(1.0).min_h(0.0).child(band).child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(wall_scroll)
+            .child(rail),
     )
+}
+
+/// Opaque colour from an sRGB triplet.
+fn colour(rgb: [u8; 3]) -> Color {
+    Color {
+        r: f32::from(rgb[0]) / 255.0,
+        g: f32::from(rgb[1]) / 255.0,
+        b: f32::from(rgb[2]) / 255.0,
+        a: 1.0,
+    }
+}
+
+/// Opaque colour for a hue angle.
+fn colour_of(hue: f32) -> Color {
+    colour(eterea_logic::palette::hue_rgb(hue))
+}
+
+/// The route band: media count, the current hue, the order and the columns.
+fn gallery_band(
+    count: String,
+    hue: Option<Option<f32>>,
+    order: GalleryOrder,
+    columns: usize,
+    p: Palette,
+) -> El {
+    let mut left = row()
+        .h(24.0)
+        .gap(12.0)
+        .center_y()
+        .child(text(count).font(theme::mono(10.5)).color(p.muted));
+    if let Some(hue) = hue {
+        let (swatch, label) = match hue {
+            Some(hue) => (eterea_logic::palette::hue_rgb(hue), format!("{hue:.0}°")),
+            None => ([0x8a, 0x88, 0x80], "neutral".to_string()),
+        };
+        left = left
+            .child(el().size(8.0, 8.0).radius(1.0).fill(colour(swatch)))
+            .child(text(label).font(theme::mono(10.5)).color(p.muted));
+    }
+    row()
+        .w_full()
+        .h(40.0)
+        .px(GALLERY_INSET)
+        .center_y()
+        .justify_between()
+        .child(left)
+        .child(
+            row()
+                .h(24.0)
+                .gap(18.0)
+                .center_y()
+                .child(gallery_order_control(p, order))
+                .child(gallery_column_control(p, columns)),
+        )
+}
+
+/// A vertical spectrum rail over the wall's right edge: press or drag anywhere
+/// on it to jump to that part of the hue stream. The thumb shows where the
+/// reader is; the band reads out the hue under it.
+fn gallery_hue_rail(state: &State, geometry: &std::rc::Rc<GalleryGeometry>, p: Palette) -> El {
+    let height = state.gallery_viewport.get()[1].max(1.0);
+    let max_scroll = (geometry.height - height).max(0.0);
+    let scroll = state.gallery_scroll.get();
+    let fraction = if max_scroll > 0.0 {
+        (scroll / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // One canvas batch draws the whole spectrum and the thumb: 96 strips as
+    // elements would cost a render instance each on every frame.
+    let mut shapes = Shape::new();
+    let strips = 96;
+    let strip_height = height / strips as f32;
+    // The chromatic tail is not the whole wall: neutral tiles sit after it, so
+    // the rail paints the spectrum over that fraction and a quiet band below.
+    let spectrum = geometry
+        .neutral_top
+        .map(|top| (top / geometry.height).clamp(0.0, 1.0))
+        .unwrap_or(1.0);
+    let neutral = colour([0x8a, 0x88, 0x80]).alpha(0.55);
+    for index in 0..strips {
+        let fraction = (index as f32 + 0.5) / strips as f32;
+        let colour = if fraction < spectrum {
+            colour_of(fraction / spectrum.max(0.001) * 360.0)
+        } else {
+            neutral
+        };
+        let y = index as f32 * strip_height;
+        shapes = shapes.fill(
+            [
+                [0.0, y],
+                [12.0, y],
+                [12.0, y + strip_height + 0.6],
+                [0.0, y + strip_height + 0.6],
+            ],
+            colour,
+        );
+    }
+    let thumb_range = (height - 3.0).max(0.0);
+    let thumb_y = fraction * thumb_range;
+    shapes = shapes.fill(
+        [
+            [0.0, thumb_y],
+            [12.0, thumb_y],
+            [12.0, thumb_y + 3.0],
+            [0.0, thumb_y + 3.0],
+        ],
+        p.ink,
+    );
+    canvas(shapes)
+        .size(12.0, height)
+        .pin(None, Some(8.0), Some(8.0), Some(8.0))
+        .radius(2.0)
+        .clip_rounded(2.0)
+        .border(1.0, p.line)
+        .role("slider")
+        .label("hue position")
+        .on_drag(move |state: &mut State, drag: &mut Drag, tx: &mut Tx| {
+            // Seek live on every phase, release included: dragging the rail
+            // is direct manipulation of the scroll position.
+            let fraction = (drag.y / height).clamp(0.0, 1.0);
+            state.gallery_scroll.set(fraction * max_scroll);
+            tx.scroll_to_y("gallery", fraction * max_scroll);
+        })
 }
 
 /// Empty, loading and error states for the wall.
@@ -6111,6 +6364,12 @@ fn gallery_column_control(p: Palette, columns: usize) -> El {
         .h(24.0)
         .role("slider")
         .label("columns")
+        .on_drag(move |state: &mut State, drag: &mut Drag, _tx: &mut Tx| {
+            // The whole track is the hit area: click or drag snaps to the
+            // nearest of the six stops.
+            let fraction = (drag.x / drag.w.max(1.0)).clamp(0.0, 1.0);
+            state.set_gallery_columns(GALLERY_MIN_COLUMNS + (fraction * 5.0).round() as usize);
+        })
         .child(el().absolute(0.0, 11.5).w(96.0).h(1.0).fill(p.line));
     for step in 0..6 {
         let value = GALLERY_MIN_COLUMNS + step;
@@ -6148,19 +6407,6 @@ fn gallery_column_control(p: Palette, columns: usize) -> El {
         )
 }
 
-/// The rule and label between the chromatic and neutral sections.
-fn neutral_mark(top: f32, width: f32, p: Palette) -> El {
-    el().absolute(GALLERY_INSET, top)
-        .w(width)
-        .child(el().w_full().h(1.0).fill(p.line))
-        .child(
-            row()
-                .w_full()
-                .pt(11.0)
-                .child(text("neutral").font(theme::mono(10.5)).color(p.muted)),
-        )
-}
-
 /// One tile: the image at cover, or its band while the bytes are in flight.
 fn gallery_tile(state: &State, rect: &eterea_logic::gallery::TileRect, p: Palette) -> El {
     let Some(tile) = state.gallery.get(rect.index) else {
@@ -6190,7 +6436,8 @@ fn gallery_tile(state: &State, rect: &eterea_logic::gallery::TileRect, p: Palett
             state.gallery_selected = index;
             state.open_gallery_tile(id.clone(), url.clone());
         });
-    if let Some(image) = state.images.resolve(&tile.display_url) {
+    let thumb = eterea_logic::gallery::small_media_url(&tile.display_url);
+    if let Some(image) = state.images.resolve(&thumb) {
         view = view.pixels_fit(image.pixels(), SurfaceFit::Fill);
     }
     if video {
