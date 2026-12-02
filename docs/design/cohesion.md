@@ -13,6 +13,13 @@ one surface, and removing the places where two surfaces disagree.
 
 ## Shipped so far
 
+* **Tag suggestions live in the tag sheet** (2026-12-02): the sheet that owns tag
+  work now also offers what the archive knows — body hashtags the post does not
+  carry, then tags of its nearest posts — as chips above the add field, with a
+  press applying exactly one and nothing applied automatically. The archive-wide
+  bridge that turns body hashtags into tags has its own home in Settings →
+  maintenance (`hashtags | bridge into tags`), with the palette's
+  `sync hashtags` and the CLI `tags-bridge` as the same request.
 * **Tag sheet owns rename and prune** (slice 3): `t` (feed and detail), the
   detail's `edit tags` and the palette's `tags` all open one sheet. A tag's name
   renames it in place, `×` removes it from the post, and the footer's
@@ -83,5 +90,5 @@ one surface, and removing the places where two surfaces disagree.
    same request as a visible control stay as accelerators or aliases.
 
 Each slice is proven the same way: data-layer integration test, headless
-capture for the surface, and the 132-case matrix regenerated with a mechanical
+capture for the surface, and the 134-case matrix regenerated with a mechanical
 diff check that only the intended text/nodes changed.

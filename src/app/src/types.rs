@@ -7,9 +7,30 @@ pub use eterea_core::storage::{
     ExportScope, ExportSummary, FileImportOutcome,
 };
 pub use eterea_core::{
-    HistoryDetail, HistoryEvent, HistoryItem, HistoryKind, HistoryState, HistorySummary,
-    LinkEntity, LinkKind, TagColor, TagMutation, UndoResult,
+    HashtagBridgeReport, HistoryDetail, HistoryEvent, HistoryItem, HistoryKind, HistoryState,
+    HistorySummary, LinkEntity, LinkKind, TagColor, TagMutation, UndoResult,
 };
+
+/// One tag the archive suggests for a post, with the evidence's strength.
+///
+/// Suggestions are shown, never applied automatically: the tag sheet renders
+/// them and a press adds exactly the tag pressed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SuggestedTag {
+    pub tag: String,
+    /// Summed similarity of the posts that carry the tag (neighbour
+    /// suggestions); `0.0` for a rule such as a hashtag in the body.
+    pub weight: f32,
+}
+
+/// What the tag sheet offers for one post.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SuggestedTags {
+    /// Hashtags the post mentions but its tags do not carry yet.
+    pub rules: Vec<String>,
+    /// Tags of the most similar tagged posts, best first.
+    pub neighbours: Vec<SuggestedTag>,
+}
 
 /// Composable filter predicate shared by the feed, saved searches and bulk
 /// operations. Every populated field narrows the set; an empty spec means "all".

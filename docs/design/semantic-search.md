@@ -1,17 +1,20 @@
-# Semantic search: proposal and measured utility
+# Semantic search: text and image retrieval
 
-Status: **implemented behind the `semantic` feature; off in default builds.**
-Schema v9 carries `post_embeddings` and `embedding_queue` (with triggers on
-`bookmarks` and `quoted_tweets`), `Database` stores, loads and ranks vectors and
-fuses them with FTS5 through RRF. The int4 ONNX text tower runs through ONNX
-Runtime in `src/backend/src/semantic_model.rs`; `eterea-cli embedding-index`
-fills the queue and `eterea-cli semantic-search` embeds a query and prints the
-hybrid ranking; the desktop shell built with `--features semantic` gains a
-`semantic search` palette toggle. Default builds do not compile the embedder
-and ship unchanged. Remaining work is an in-app model download and settings
-surface, facet-aware fusion, paging past the 200-candidate cap, and the
-multimodal encoders. The feature statically links ONNX Runtime: a release-fast
-desktop build grows from 36 MiB to 63 MiB, plus about 207 MB of model files.
+Status: **implemented behind the `semantic` feature; the Nix package ships it
+enabled.** Schema v10 carries `post_embeddings`, `embedding_queue`,
+`media_embeddings` and `media_embedding_queue` (with triggers on `bookmarks`,
+`quoted_tweets` and `media`), `Database` stores, loads and ranks vectors and the
+desktop fuses FTS5, text vectors and image vectors through RRF. Two local
+models run through ONNX Runtime: an int4 EmbeddingGemma 2 text tower
+(`src/backend/src/semantic_model.rs`) and int8 SigLIP 2 text and vision towers
+(`src/backend/src/siglip_model.rs`). `eterea-cli embedding-index` and
+`media-embed` fill the queues (`--fetch` opts into downloading missing images);
+`semantic-search` and `image-search` print rankings; a semantic build's
+`semantic search` palette toggle switches the feed's retrieval, and the tag
+sheet's suggestions read the same text index. Default (no-feature) builds do not
+compile either model. The feature statically links ONNX Runtime: a release-fast
+desktop build grows from 36 MiB to 63 MiB, plus about 207 MB of text-model files
+and 394 MB of SigLIP files.
 This document records what EmbeddingGemma 2 and two
 sibling local-first bookmark readers suggest for eterea, and what an experiment
 on the maintainer's 11,813-post live archive measured.
@@ -137,29 +140,28 @@ baseline:
 
 ## Verdict
 
-- **Text semantic search is worth prototyping**, as an opt-in index, not a
-  default. The deployment shape is the int4 ONNX text tower: 174 MB on disk,
-  about 19 ms per query, about 12 minutes to index the live archive, and 36 MB
-  of vectors at 768 dimensions. Keep 768 dimensions rather than the 256d MRL
-  truncation: the 24 MB saved is not worth the accuracy loss now that the model
-  fits on disk. The full BF16 multimodal checkpoint (1.5 GB plus a second vision
-  graph) is not the first target.
+- **Text semantic search shipped as an opt-in index**, not a replacement. The
+  deployment shape is the int4 ONNX text tower: 174 MB on disk, about 19 ms per
+  query, about 12 minutes to index the live archive, and 36 MB of vectors at 768
+  dimensions. Keep 768 dimensions rather than the 256d MRL truncation: the 24 MB
+  saved is not worth the accuracy loss now that the model fits on disk.
 - **Do not make it the default search.** FTS5 is exact, instant, dependency-free
   and already ships. Semantic results are worse at returning the post a reader
   can name from memory, and a false-positive "similar" result undermines trust
   in a local archive.
-- **Image embeddings are a later step.** The vision encoder adds 170M
-  parameters and needs decoded keyframes; eterea already caches media, but the
-  index and the encode cost grow with media count, not post count.
+- **Image embeddings shipped next to the text index** (measured section below):
+  the vision tower indexes the cached media once, and the text tower's query
+  vector lets a reader find a post by what its image shows. This closes the gap
+  alt text left: only 409 of 12,084 image rows carried any.
 - **Multimodal/audio embeddings are out of scope** for a bookmarks reader;
   video and audio posts are read by title and poster, not by content.
 
 ## Proposed shape for eterea
 
-1. A `semantic` cargo feature, off by default and off in release artifacts.
-   The model is never downloaded automatically. A settings action explains the
-   size, asks for the download, and stores the model under the platform cache
-   directory with a checksum.
+1. A `semantic` cargo feature, off in plain `cargo build` and on in the Nix
+   package. The model is never downloaded automatically. A settings action
+   explains the size, asks for the download, and stores the model under the
+   platform cache directory with a checksum.
 2. Schema v9 keeps vectors in a side table, not on `bookmarks`, so imports and
    backups do not carry them and a model change can drop them:
    `post_embeddings(bookmark_id TEXT PRIMARY KEY REFERENCES bookmarks(id) ON
@@ -191,26 +193,100 @@ baseline:
 6. Explainability: a result card that came only from the semantic side says so
    (or at least does not claim a text match); highlight terms only on text hits.
 
+## Shipped: image search with SigLIP 2
+
+### The model and its storage
+
+- Export: `google/siglip2-base-patch16-224` converted to int8 ONNX. Text tower
+  283 MB, vision tower 95 MB, tokenizer 34 MB — 394 MB under
+  `~/.cache/eterea/models/siglip2-base-patch16-224-int8/`. Both towers return a
+  768-d `pooler_output` in one shared space, L2-normalised at read time, so
+  cosine similarity is a dot product.
+- The app loads only the text tower, lazily, on the first semantic query. A
+  missing export leaves the image list empty instead of failing the feed; the
+  vision tower is only loaded by the CLI index pass.
+- Schema v10 stores `media_embeddings(media_id, model, dim, vector BLOB,
+  indexed_at)` and `media_embedding_queue(media_id, queued_at)`; triggers
+  enqueue new media and deletes cascade. At 11,804 posts and 12,250 indexed
+  images the text and image vector tables measure 36.3 MB and 37.6 MB.
+- Image input: shortest edge scaled to 224, centre crop, RGB in 0..1; the
+  preprocessor normalisation (mean/std 0.5) folds into the CHW −1..1 tensor.
+  Text input: the tokenizer's fixed 64 tokens, pad id 0, `<eos>` suffix; SigLIP's
+  text tower has no attention mask.
+
+### The index pass
+
+Measured on the 11,804-post live archive (8 threads, CPU):
+
+| Measurement | Result |
+|:---|--:|
+| Indexed images | 12,250 of 13,151 media rows (901 dead, 403 or hot-link failures dropped) |
+| Throughput, serial fetch | 2.6 images/s |
+| Throughput, 8 fetch workers and original-URL fallback | 12-16 images/s |
+| Full pass, remaining queue | 3,424 images in 284 s |
+| Decode, centre-crop 224² | 6.6 ms/image |
+| Vision inference, batch 1 | 59-69 ms/image |
+| Vision inference, batch 8 | 83 ms/image (batch 1 is faster) |
+
+`media-embed --fetch` is opt-in and bounded: a failed fetch leaves the row
+queued until the pass drops it, and search itself never touches the network.
+
+### Retrieval and fusion
+
+The query's text-tower output joins a brute-force cosine scan over the image
+vectors. Media hits collapse to posts first (a post's best image sets its
+rank), then three rankings fuse by RRF (k = 60): keyword 1.0, text vectors 2.0,
+image vectors 1.0. The image list is empty — never fatal — when the model or the
+index is missing. Measured: `image-search` on the full index takes 1.4 s
+including the one-time 283 MB model load; the scan over 12,250 × 768 vectors is
+about 2 ms.
+
+Quality on the live archive: "a book cover with a red maze" ranks the Red
+Labyrinth cover first (0.159, media 474), then other books and sketches;
+"typography poster" and "city at night" return plausible first hits. The
+model-gated app test proves a post with no matching words is surfaced by its
+image alone through `semantic_page`.
+
+### Tag suggestions and the hashtag bridge
+
+The tag sheet asks the archive for suggestions for the post it edits: body
+hashtags the post's tags do not carry (rules), then tags of the 32 nearest
+tagged posts out of the 64 nearest neighbours in the text index, above 0.25
+cosine similarity, weighted by similarity (neighbours). Rule chips use the
+accent colour, neighbour chips are muted, and a reader presses one to apply it
+— nothing is ever applied automatically.
+
+The Settings maintenance row `hashtags | bridge into tags` (palette
+`sync hashtags`, CLI `tags-bridge`) adds every body hashtag as a tag across the
+archive in one transaction: existing tag names match case-insensitively and are
+reused, new names are created, `tags_text` is rebuilt so search follows, and
+the pass is idempotent. Measured on the live archive: 323 posts gained 629
+links and 383 new tag names; the second pass planned nothing. The bridge is
+deterministic and additive: it never removes a tag.
+
 ## Open questions
 
-- The runtime is chosen: `ort` with an int4 ONNX export. The open packaging
-  question is how it meets Nix — `load-dynamic` against a nixpkgs
-  `onnxruntime`, or a vendored shared library beside the release tarball's
-  `lib/`. Both are testable; neither is prototyped.
-- int4 quality on this archive is unmeasured. The published delta is small
-  (about 0.4 MTEB points), but the archive's own recall should be checked
-  before the quantization is accepted.
-- Vision, later: key image vectors to `media.id`, never to a cache path (the
-  media cache evicts by design), skip avatars and posters, and only walk images
-  that were actually fetched. Only 409 of the 12,084 image rows carry alt text,
-  which is the gap image embeddings would close.
-- License and redistribution: the model card serves Apache-2.0; the app ships
-  without the model either way, and the download screen must say the licence.
-- Re-indexing cost after a model update: acceptable at 20 minutes per 12k posts,
-  but a reader with 100k+ bookmarks needs GPU acceleration or a smaller model.
-- Whether the 256d truncation is enough for this corpus, or 512d is worth the
-  extra 24 MB. The model card reports about a 1% MTEB difference between 256d
-  and 768d; measure on this archive before deciding.
+- The runtime is `ort`, statically linked; the Nix package builds the semantic
+  feature, so packaging is settled on this host. A release that must avoid the
+  27 MiB ONNX Runtime growth still needs the `load-dynamic` experiment against a
+  nixpkgs `onnxruntime`.
+- int4 text quality on this archive is measured only qualitatively (ten probe
+  queries); the archive's own recall should be checked before the quantization is
+  treated as final.
+- Image retrieval has no minimum-similarity floor yet: a query whose images
+  match nothing still contributes its least-bad 200 candidates to the fusion,
+  where the RRF weight keeps them low. Calibrate a floor and a "matched by image"
+  label next.
+- The tag-suggestion neighbour window (64 scanned, 32 taken, 0.25 floor) is a
+  first setting, not a calibrated one; it needs a read on a few hundred posts.
+- Whether the 256d text truncation is enough for this corpus, or 512d is worth
+  the extra 24 MB. The model card reports about a 1% MTEB difference between 256d
+  and 768d; the shipped index keeps 768d until that is measured.
+- License and redistribution: EmbeddingGemma 2 and SigLIP 2 are Apache-2.0; the
+  app ships without either model, and an install screen must say the licence.
+- Re-indexing cost after a model update: the text pass is about 12 minutes per
+  12k posts, the image pass about 16 minutes per 12k images; a reader with 100k+
+  bookmarks needs GPU acceleration or a smaller model.
 
 ## Reproduce
 
@@ -239,10 +315,32 @@ is about 166 ms, which is why the CLI is not the interface). Each JSONL line is
 `{"bookmark_id": "...", "vector": [ ... ]}`; the query file is
 `{"vector": [ ... ]}`.
 
+The implemented models can be exercised on the live archive (or a copy via
+`ETEREA_DB`) with the export under `~/.cache/eterea/models/`:
+
+```bash
+eterea-cli embedding-index                  # fill the text queue
+eterea-cli media-embed --fetch --batch 1    # fill the image queue, opt into downloads
+eterea-cli media-status                     # indexed vs pending image vectors
+eterea-cli image-search "a book cover with a red maze"
+eterea-cli tags-bridge --dry-run            # plan the hashtag→tag pass
+eterea-cli tags-bridge                      # apply it (idempotent)
+```
+
+Set `ETEREA_SIGLIP_DIR` / `ETEREA_SIGLIP_TEXT_MODEL` / `ETEREA_SIGLIP_TOKENIZER`
+to point at another export; the app also reads them, which is how the harness
+tests run without the cache copy. The model-gated tests are `#[ignore]`d and
+need those paths: `cargo test -p eterea-core --features semantic text_query_ranks
+-- --ignored`, and the end-to-end app test
+`semantic_page_adds_posts_whose_image_matches_even_when_no_word_does` with
+`--include-ignored`.
+
 ## References
 
 - `google/embeddinggemma-2`: <https://huggingface.co/google/embeddinggemma-2>,
   technical report <https://arxiv.org/abs/2610.37364>.
+- `google/siglip2-base-patch16-224`:
+  <https://huggingface.co/google/siglip2-base-patch16-224>.
 - Xray: <https://github.com/alexeyalbert/Xray> (`EmbeddingsManager.swift`,
   `SQLiteManager.swift`, `SearchOperator.swift`).
 - index-n2: <https://github.com/refractionweb/index-n2>.

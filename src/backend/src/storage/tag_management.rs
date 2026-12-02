@@ -25,6 +25,24 @@ pub struct TagSuggestion {
     pub count: i64,
 }
 
+/// One post whose body mentions hashtags its tags do not carry yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashtagBridgeItem {
+    pub bookmark_id: String,
+    pub missing: Vec<String>,
+}
+
+/// What one hashtag→tag bridge pass changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HashtagBridgeReport {
+    /// Posts that gained at least one tag.
+    pub posts: usize,
+    /// New tag names created in the archive.
+    pub tags_added: usize,
+    /// New post/tag associations.
+    pub links_added: usize,
+}
+
 impl Database {
     /// Rename one tag, merging into the destination when it already exists.
     pub fn rename_tag(&self, from: &str, to: &str) -> Result<TagRenameReport> {
@@ -174,6 +192,148 @@ impl Database {
         }
     }
 
+    /// Posts with hashtags in their body that are not tags yet, newest first.
+    ///
+    /// Read-only, so the Settings action and the CLI can report what a bridge
+    /// pass would touch before it writes anything. Matching is
+    /// case-insensitive, like the `tags.name` uniqueness rule.
+    pub fn hashtag_bridge_plan(&self) -> Result<Vec<HashtagBridgeItem>> {
+        let mut posts = self.conn.prepare(
+            "SELECT id, content FROM bookmarks WHERE content <> '' ORDER BY tweeted_at DESC, id",
+        )?;
+        let mut current: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        let mut tags = self.conn.prepare(
+            "SELECT bt.bookmark_id, t.name FROM bookmark_tags bt JOIN tags t ON t.id = bt.tag_id",
+        )?;
+        let rows = tags.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (bookmark_id, name) = row?;
+            current
+                .entry(bookmark_id)
+                .or_default()
+                .insert(name.to_lowercase());
+        }
+        let mut plan = Vec::new();
+        let rows = posts.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (bookmark_id, content) = row?;
+            let known = current.get(&bookmark_id);
+            let missing: Vec<String> = eterea_logic::hashtags::hashtags_in_text(&content)
+                .into_iter()
+                .filter(|tag| !known.is_some_and(|known| known.contains(tag)))
+                .collect();
+            if !missing.is_empty() {
+                plan.push(HashtagBridgeItem {
+                    bookmark_id,
+                    missing,
+                });
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Add every missing body hashtag as a tag, in one transaction.
+    ///
+    /// A hashtag that case-insensitively matches an existing tag links to that
+    /// tag instead of creating a duplicate; the search document of every
+    /// affected post is rebuilt so the new tags are searchable immediately.
+    pub fn apply_hashtag_bridge(&self) -> Result<HashtagBridgeReport> {
+        let plan = self.hashtag_bridge_plan()?;
+        let mut report = HashtagBridgeReport::default();
+        if plan.is_empty() {
+            return Ok(report);
+        }
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let result = (|| -> Result<HashtagBridgeReport> {
+            self.conn.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS _eterea_tag_bridge (id TEXT PRIMARY KEY);
+                 DELETE FROM _eterea_tag_bridge;",
+            )?;
+            for item in &plan {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO _eterea_tag_bridge (id) VALUES (?1)",
+                    params![item.bookmark_id],
+                )?;
+                for tag in &item.missing {
+                    let before: i64 = self.conn.query_row(
+                        "SELECT COUNT(*) FROM tags WHERE name = ?1",
+                        params![tag],
+                        |row| row.get(0),
+                    )?;
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO tags (name) VALUES (?1)",
+                        params![tag],
+                    )?;
+                    if before == 0 {
+                        report.tags_added += 1;
+                    }
+                    let tag_id: i64 = self.conn.query_row(
+                        "SELECT id FROM tags WHERE name = ?1",
+                        params![tag],
+                        |row| row.get(0),
+                    )?;
+                    let linked = self.conn.execute(
+                        "INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id) VALUES (?1, ?2)",
+                        params![item.bookmark_id, tag_id],
+                    )?;
+                    if linked > 0 {
+                        report.links_added += 1;
+                    }
+                }
+            }
+            self.conn.execute(
+                r#"UPDATE bookmarks_search_docs
+                   SET tags_text = COALESCE((
+                       SELECT group_concat(name, ' ')
+                       FROM (
+                           SELECT t.name FROM bookmark_tags bt
+                           JOIN tags t ON t.id = bt.tag_id
+                           WHERE bt.bookmark_id = bookmarks_search_docs.bookmark_id
+                           ORDER BY t.name
+                       )
+                   ), '')
+                   WHERE bookmark_id IN (SELECT id FROM _eterea_tag_bridge)"#,
+                [],
+            )?;
+            report.posts = plan.len();
+            Ok(report)
+        })();
+        match result {
+            Ok(report) => {
+                self.conn.execute("COMMIT", [])?;
+                Ok(report)
+            }
+            Err(error) => {
+                let _ = self.conn.execute("ROLLBACK", []);
+                Err(error)
+            }
+        }
+    }
+
+    /// Body text and current tag names of one post, for rule suggestions.
+    pub fn bookmark_tag_context(&self, bookmark_id: &str) -> Result<Option<(String, Vec<String>)>> {
+        let content: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT content FROM bookmarks WHERE id = ?1",
+                params![bookmark_id],
+                |row| row.get(0),
+            )
+            .ok();
+        let Some(content) = content else {
+            return Ok(None);
+        };
+        let mut tags =
+            self.tags_for_bookmark_ids(std::slice::from_ref(&bookmark_id.to_string()))?;
+        let names = tags.remove(bookmark_id).unwrap_or_default();
+        Ok(Some((content, names)))
+    }
+
     /// Remove a persisted colour override so the tag returns to its seeded colour.
     pub fn reset_tag_color(&self, tag: &str) -> Result<bool> {
         Ok(self
@@ -309,6 +469,58 @@ mod tests {
         assert_eq!(suggestions[0].tag, "design");
         assert_eq!(suggestions[0].count, 2);
         assert!(suggestions.iter().any(|item| item.tag == "design-system"));
+    }
+
+    #[test]
+    fn bridge_adds_only_missing_hashtags_case_insensitively() {
+        let db = Database::open_memory().unwrap();
+        let tagged = {
+            let mut builder = BookmarkBuilder::new()
+                .tweet_url("https://x.com/bridge/status/tagged".to_string())
+                .content("#rustlang".to_string())
+                .tweeted_at(Utc.with_ymd_and_hms(2024, 6, 1, 12, 0, 0).unwrap())
+                .author_handle("bridge")
+                .author_name("Bridge");
+            builder = builder.add_tag("RustLang");
+            builder.build().unwrap()
+        };
+        let untagged = BookmarkBuilder::new()
+            .tweet_url("https://x.com/bridge/status/plain".to_string())
+            .content("Notes on #RustLang and a fresh #newtag".to_string())
+            .tweeted_at(Utc.with_ymd_and_hms(2024, 6, 2, 12, 0, 0).unwrap())
+            .author_handle("bridge")
+            .author_name("Bridge")
+            .build()
+            .unwrap();
+        db.insert_bookmarks(&[tagged, untagged.clone()]).unwrap();
+
+        // Only the post whose tags lack the mentions is planned. The archive
+        // already has `RustLang`, so the bridge must link that tag rather than
+        // create a second spelling of it.
+        let plan = db.hashtag_bridge_plan().unwrap();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert_eq!(
+            plan[0].missing,
+            vec!["rustlang".to_string(), "newtag".to_string()]
+        );
+
+        let report = db.apply_hashtag_bridge().unwrap();
+        assert_eq!(report.posts, 1);
+        assert_eq!(report.tags_added, 1, "only `newtag` is a new tag name");
+        assert_eq!(report.links_added, 2);
+        // The new tag is searchable at once: the search document was rebuilt.
+        assert_eq!(db.search("newtag", 10).unwrap().len(), 1);
+        // The associated tag is the pre-existing one, not a second `rustlang`.
+        let (_, tags) = db
+            .bookmark_tag_context(&untagged.id)
+            .unwrap()
+            .expect("context");
+        assert!(tags.contains(&"RustLang".to_string()), "{tags:?}");
+
+        // A second pass has nothing left to do.
+        assert!(db.hashtag_bridge_plan().unwrap().is_empty());
+        let again = db.apply_hashtag_bridge().unwrap();
+        assert_eq!(again, HashtagBridgeReport::default());
     }
 
     #[test]

@@ -19,7 +19,7 @@ use eterea_app::{
     ExportScope, FilterSpec, GalleryOrder, GalleryTile, GraphData, GraphRequest, HistoryDetail,
     HistoryEvent, HistoryKind, HistoryListRequest, HistoryState, ImportBatchPreview,
     ImportBatchSummary, ImportProgress, RepairEvent, RepairOptions, RequestId, Response,
-    SavedSearch, StoreHandle, TagMutation, TagSuggestion, TopicSummary, TrashEntry,
+    SavedSearch, StoreHandle, SuggestedTags, TagMutation, TagSuggestion, TopicSummary, TrashEntry,
 };
 use eterea_media::{ImageKind, VideoCache, VideoCacheConfig, VideoPlayer, VideoPlayerOptions};
 use eterea_ui_model::{Mode, Route};
@@ -128,6 +128,7 @@ enum CommandItem {
     EditNote,
     NextUnread,
     Tags,
+    SyncHashtags,
     SaveSearch,
     SavedSearches,
     AddTagFilter,
@@ -169,6 +170,7 @@ static COMMANDS: std::sync::LazyLock<Vec<(&'static str, CommandItem)>> =
             ("edit note", CommandItem::EditNote),
             ("next unread", CommandItem::NextUnread),
             ("tags", CommandItem::Tags),
+            ("sync hashtags", CommandItem::SyncHashtags),
             ("save search", CommandItem::SaveSearch),
             ("saved searches", CommandItem::SavedSearches),
             ("add tag filter", CommandItem::AddTagFilter),
@@ -496,6 +498,8 @@ pub(crate) struct State {
     tag_suggestions: Vec<TagSuggestion>,
     /// Tags no post uses, shown by the tag sheet's prune action.
     unused_tags: usize,
+    /// Rule and neighbour suggestions for the post the tag sheet edits.
+    suggested_tags: Option<SuggestedTags>,
     /// Lightbox zoom (1.0 fits the window; keys/wheel adjust it).
     lightbox_zoom: f32,
     /// Previewed timeline offset while dragging the video scrub bar.
@@ -677,6 +681,7 @@ impl State {
             tag_rename_buffer: TextEdit::new(""),
             tag_suggestions: Vec::new(),
             unused_tags: 0,
+            suggested_tags: None,
             lightbox_zoom: 1.0,
             video_scrub: None,
             thread: Vec::new(),
@@ -1614,6 +1619,14 @@ impl State {
             CommandItem::EditNote => open_note_editor(self),
             CommandItem::NextUnread => next_unread(self),
             CommandItem::Tags => open_tag_sheet(self, tx),
+            CommandItem::SyncHashtags => {
+                if let Some(store) = self.store.as_ref() {
+                    store.sync_hashtags();
+                    self.pending_views += 1;
+                    let now = tx.clock();
+                    self.set_status("bridging hashtags into tags", now);
+                }
+            }
             CommandItem::SaveSearch => open_save_search(self, tx.clock()),
             CommandItem::SavedSearches => {
                 if let Some(store) = self.store.as_ref() {
@@ -1701,6 +1714,7 @@ fn dismiss_overlay(state: &mut State) {
     state.tag_edit = None;
     state.tag_rename_from = None;
     state.tag_rename_buffer = TextEdit::new("");
+    state.suggested_tags = None;
     state.delete_target = None;
     state.export_sheet = None;
     state.graph_color_tag = None;
@@ -3395,6 +3409,38 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             match result {
                 Ok(count) => state.unused_tags = count,
                 Err(error) => state.set_status(error.message, clock),
+            }
+        }
+        Response::SyncHashtags { result, .. } => {
+            state.pending_views = state.pending_views.saturating_sub(1);
+            let now = clock;
+            match result {
+                Ok(report) if report.links_added == 0 => {
+                    state.set_status("no missing hashtags", now)
+                }
+                Ok(report) => {
+                    state.set_status(
+                        format!(
+                            "bridged {} hashtag{} on {} post{}",
+                            report.links_added,
+                            plural(report.links_added),
+                            report.posts,
+                            plural(report.posts)
+                        ),
+                        now,
+                    );
+                    state.archive_edited();
+                    state.refresh_feed();
+                }
+                Err(error) => state.set_status(error.message, now),
+            }
+        }
+        Response::SuggestedTags { result, .. } => {
+            state.pending_views = state.pending_views.saturating_sub(1);
+            if let Ok(tags) = result {
+                if state.overlay == Overlay::Tags {
+                    state.suggested_tags = Some(tags);
+                }
             }
         }
         Response::ResetTagColor { result, .. } => {
@@ -5128,6 +5174,7 @@ fn close_tag_sheet(state: &mut State) {
     state.tag_edit = None;
     state.tag_rename_from = None;
     state.tag_rename_buffer = TextEdit::new("");
+    state.suggested_tags = None;
 }
 
 fn save_tag_rename(state: &mut State) {
@@ -5291,12 +5338,20 @@ fn begin_tag_edit(state: &mut State, tx: &mut Tx) {
     state.tag_rename_buffer = TextEdit::new("");
     state.overlay = Overlay::Tags;
     state.pending_focus = Some("tag-input".into());
-    // The sheet offers rename suggestions and counts unused tags before it
-    // offers to prune, so both arrive with it rather than after a click.
+    state.suggested_tags = None;
+    // The sheet offers rename suggestions, suggested tags and the unused-tag
+    // count with it, so every action states its evidence before a click.
     if let Some(store) = state.store.as_ref() {
         store.tag_suggestions("", 50);
         store.unused_tag_count();
-        state.pending_views += 2;
+        store.suggested_tags(
+            state
+                .tag_edit
+                .as_ref()
+                .map(|edit| edit.bookmark_id.clone())
+                .unwrap_or_default(),
+        );
+        state.pending_views += 3;
     }
     let _ = tx;
 }
@@ -5331,6 +5386,7 @@ fn add_tag(state: &mut State) {
         }
     }
     state.tag_buffer = TextEdit::new("");
+    forget_suggestion(state, &value);
     save_tags(state);
 }
 
@@ -5341,6 +5397,36 @@ fn remove_tag(state: &mut State, index: usize) {
         }
     }
     save_tags(state);
+}
+
+/// Apply one suggestion: the reader pressed exactly this tag, which is the
+/// review step. Nothing is ever applied automatically.
+fn add_suggested_tag(state: &mut State, tag: &str) {
+    let Some(edit) = state.tag_edit.as_mut() else {
+        return;
+    };
+    if !edit
+        .tags
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(tag))
+    {
+        edit.tags.push(tag.to_string());
+        save_tags(state);
+    }
+    forget_suggestion(state, tag);
+}
+
+/// Drop a suggestion that is no longer useful (just applied, renamed away, or
+/// added by hand).
+fn forget_suggestion(state: &mut State, tag: &str) {
+    if let Some(suggestions) = state.suggested_tags.as_mut() {
+        suggestions
+            .rules
+            .retain(|candidate| !candidate.eq_ignore_ascii_case(tag));
+        suggestions
+            .neighbours
+            .retain(|candidate| !candidate.tag.eq_ignore_ascii_case(tag));
+    }
 }
 
 fn begin_delete(state: &mut State) {
@@ -8896,6 +8982,43 @@ fn overlay_view(state: &State, p: Palette) -> El {
                 }
             }
             panel = panel.child(tags);
+            // What the archive suggests: rule mentions first (a hashtag the
+            // post already carries), then tags of the most similar posts.
+            // Pressing one is the review step; nothing is applied on its own.
+            if let Some(suggestions) = state.suggested_tags.as_ref() {
+                let mut suggested = row()
+                    .w_full()
+                    .center_y()
+                    .gap(10.0)
+                    .flex_wrap()
+                    .child(text("suggested").font(theme::mono(10.5)).color(p.muted));
+                let mut index = 0usize;
+                for tag in &suggestions.rules {
+                    let value = tag.clone();
+                    suggested = suggested.child(
+                        text(format!("#{tag}"))
+                            .key(format!("tag-suggest-{index}"))
+                            .font(theme::mono(11.0))
+                            .color(p.accent)
+                            .on_press(move |state: &mut State| add_suggested_tag(state, &value)),
+                    );
+                    index += 1;
+                }
+                for item in suggestions.neighbours.iter().take(4) {
+                    let value = item.tag.clone();
+                    suggested = suggested.child(
+                        text(format!("#{}", item.tag))
+                            .key(format!("tag-suggest-{index}"))
+                            .font(theme::mono(11.0))
+                            .color(p.muted)
+                            .on_press(move |state: &mut State| add_suggested_tag(state, &value)),
+                    );
+                    index += 1;
+                }
+                if index > 0 {
+                    panel = panel.child(suggested);
+                }
+            }
             // The sheet shows one editing affordance at a time: the add field
             // normally, the rename strip while a tag is being renamed.
             if let Some(from) = renaming.as_deref() {
@@ -9852,6 +9975,17 @@ fn settings_view(state: &State, p: Palette) -> El {
             .child(settings_label("integrity", p))
             .child(settings_action("check", CommandItem::IntegrityCheck, p))
             .child(settings_action("reload the view", CommandItem::Reload, p)),
+    );
+    rows = rows.child(
+        row()
+            .gap(22.0)
+            .center_y()
+            .child(settings_label("hashtags", p))
+            .child(settings_action(
+                "bridge into tags",
+                CommandItem::SyncHashtags,
+                p,
+            )),
     );
 
     // Media: cache, repair and the tools that back playback.

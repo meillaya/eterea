@@ -364,10 +364,7 @@ impl Database {
     }
 
     /// Tags of many bookmarks in one query, ordered by tag name.
-    pub(crate) fn tags_for_bookmark_ids(
-        &self,
-        ids: &[String],
-    ) -> Result<HashMap<String, Vec<String>>> {
+    pub fn tags_for_bookmark_ids(&self, ids: &[String]) -> Result<HashMap<String, Vec<String>>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }

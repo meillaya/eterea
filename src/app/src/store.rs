@@ -132,6 +132,8 @@ pub enum Command {
     DeleteSavedSearch(String),
     PruneTags,
     UnusedTagCount,
+    SyncHashtags,
+    SuggestedTags(String),
     TagSuggestions {
         prefix: String,
         limit: usize,
@@ -303,6 +305,14 @@ pub enum Response {
         id: RequestId,
         result: Result<usize, StoreError>,
     },
+    SyncHashtags {
+        id: RequestId,
+        result: Result<eterea_core::HashtagBridgeReport, StoreError>,
+    },
+    SuggestedTags {
+        id: RequestId,
+        result: Result<crate::types::SuggestedTags, StoreError>,
+    },
     TagSuggestions {
         id: RequestId,
         result: Result<Vec<eterea_core::TagSuggestion>, StoreError>,
@@ -406,6 +416,8 @@ impl Response {
             | Self::SavedSearches { id, .. }
             | Self::PruneTags { id, .. }
             | Self::UnusedTagCount { id, .. }
+            | Self::SyncHashtags { id, .. }
+            | Self::SuggestedTags { id, .. }
             | Self::TagSuggestions { id, .. }
             | Self::ResetTagColor { id, .. }
             | Self::BulkTag { id, .. }
@@ -670,6 +682,14 @@ impl StoreHandle {
 
     pub fn unused_tag_count(&self) -> RequestId {
         self.issue(Command::UnusedTagCount)
+    }
+
+    pub fn sync_hashtags(&self) -> RequestId {
+        self.issue(Command::SyncHashtags)
+    }
+
+    pub fn suggested_tags(&self, bookmark_id: impl Into<String>) -> RequestId {
+        self.issue(Command::SuggestedTags(bookmark_id.into()))
     }
 
     pub fn tag_suggestions(&self, prefix: impl Into<String>, limit: usize) -> RequestId {
@@ -988,6 +1008,16 @@ fn dispatch(services: &mut AppServices, request: Request) -> Response {
         Command::UnusedTagCount => Response::UnusedTagCount {
             id,
             result: services.unused_tag_count().map_err(StoreError::from),
+        },
+        Command::SyncHashtags => Response::SyncHashtags {
+            id,
+            result: services.sync_hashtags().map_err(StoreError::from),
+        },
+        Command::SuggestedTags(bookmark_id) => Response::SuggestedTags {
+            id,
+            result: services
+                .tag_suggestions_for(&bookmark_id)
+                .map_err(StoreError::from),
         },
         Command::TagSuggestions { prefix, limit } => Response::TagSuggestions {
             id,

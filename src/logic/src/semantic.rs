@@ -93,7 +93,6 @@ pub fn reciprocal_rank_fusion(
 /// The semantic side is weighted above the keyword side in the app because a
 /// relaxed keyword query can match two common words and outrank a good vector
 /// neighbour; the keyword score remains a tie-breaker for exact matches.
-#[allow(clippy::too_many_arguments)]
 pub fn reciprocal_rank_fusion_weighted(
     keyword: &[String],
     semantic: &[String],
@@ -102,18 +101,37 @@ pub fn reciprocal_rank_fusion_weighted(
     semantic_weight: f32,
     limit: usize,
 ) -> Vec<(String, f32)> {
+    reciprocal_rank_fusion_many(
+        &[(keyword, keyword_weight), (semantic, semantic_weight)],
+        rank_constant,
+        limit,
+    )
+}
+
+/// Reciprocal rank fusion over any number of weighted rankings.
+///
+/// Each list contributes `weight / (rank_constant + rank)` to an id's score,
+/// with ranks starting at 1. A zero-weight list still counts for nothing; ids
+/// that appear in several lists add up, so agreement wins. Ties break on the
+/// id, and the result is truncated to `limit`.
+pub fn reciprocal_rank_fusion_many(
+    lists: &[(&[String], f32)],
+    rank_constant: usize,
+    limit: usize,
+) -> Vec<(String, f32)> {
     if limit == 0 {
         return Vec::new();
     }
     let rank_constant = rank_constant.max(1);
     let mut scores: BTreeMap<&str, f32> = BTreeMap::new();
-    for (rank, id) in keyword.iter().enumerate() {
-        *scores.entry(id.as_str()).or_insert(0.0) +=
-            keyword_weight / (rank_constant + rank + 1) as f32;
-    }
-    for (rank, id) in semantic.iter().enumerate() {
-        *scores.entry(id.as_str()).or_insert(0.0) +=
-            semantic_weight / (rank_constant + rank + 1) as f32;
+    for (ids, weight) in lists {
+        if *weight == 0.0 {
+            continue;
+        }
+        for (rank, id) in ids.iter().enumerate() {
+            *scores.entry(id.as_str()).or_insert(0.0) +=
+                *weight / (rank_constant + rank + 1) as f32;
+        }
     }
     let mut ranked: Vec<(String, f32)> = scores
         .into_iter()
@@ -193,6 +211,26 @@ mod tests {
         let weighted = reciprocal_rank_fusion_weighted(&ids(&["a"]), &ids(&["b"]), 60, 1.0, 2.0, 2);
         assert_eq!(weighted[0].0, "b");
         assert!(weighted[0].1 > weighted[1].1);
+    }
+
+    #[test]
+    fn three_way_fusion_rewards_agreement_and_respects_weights() {
+        use super::reciprocal_rank_fusion_many;
+
+        let keyword = ids(&["k1", "shared"]);
+        let text = ids(&["t1", "shared"]);
+        let image = ids(&["shared", "i1"]);
+        let fused =
+            reciprocal_rank_fusion_many(&[(&keyword, 1.0), (&text, 2.0), (&image, 1.0)], 60, 10);
+        assert_eq!(fused[0].0, "shared", "an id in all three lists wins");
+        let order: Vec<&str> = fused.iter().map(|(id, _)| id.as_str()).collect();
+        // t1 outranks k1 and i1 because the text list is weighted double.
+        assert_eq!(order, vec!["shared", "t1", "k1", "i1"]);
+
+        // A zero weight contributes nothing.
+        let unweighted = reciprocal_rank_fusion_many(&[(&keyword, 1.0), (&text, 0.0)], 60, 10);
+        assert!(!unweighted.iter().any(|(id, _)| id == "t1"));
+        assert!(reciprocal_rank_fusion_many(&[(&keyword, 1.0)], 60, 0).is_empty());
     }
 
     #[test]

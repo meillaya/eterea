@@ -129,20 +129,20 @@
       "visible_texts": 16
     },
     "route/settings/1440x900/dark": {
-      "image_bytes": 65220,
-      "image_sha256": "d4ba4f8f0bd1e54e5b75a07a80890b80f6f1b45131c6476294555342d195c8df",
-      "texts": 71,
-      "tree_nodes": 76,
-      "tree_sha256": "d2695f2679bac5d77a147027736ecd1c1f0f2df03405f76b222e1a98979795dc",
-      "visible_texts": 70
+      "image_bytes": 67491,
+      "image_sha256": "6d79ce37a9ecad96371e554f112247f7092a49f419285692823d89c79657f53a",
+      "texts": 73,
+      "tree_nodes": 78,
+      "tree_sha256": "9dccbf0a8df342deeb98194a1d5d60cc2b0d09c530a5ea59bc2ee11b670c98cb",
+      "visible_texts": 72
     },
     "route/settings/1440x900/light": {
-      "image_bytes": 64816,
-      "image_sha256": "fb922f8621157c894718ad1212f8f6190614c6a07b8fcb55226196fb3a384a7f",
-      "texts": 71,
-      "tree_nodes": 76,
-      "tree_sha256": "c3a19e57de5aa6648799c72c354b72a6b623ad6fe2d3c4be5127a694d44f9730",
-      "visible_texts": 70
+      "image_bytes": 67014,
+      "image_sha256": "3bf9f03d87c3eed6d02032c0ebd31b68a09e761c761b40ce61e9eb27738126b8",
+      "texts": 73,
+      "tree_nodes": 78,
+      "tree_sha256": "ddbd3ac5e163422c54087e783f81bfc73ac3877fff4fecfa0db2aa84c84f9759",
+      "visible_texts": 72
     },
     "route/topics/1440x900/dark": {
       "image_bytes": 33035,
@@ -451,50 +451,50 @@
     "scene/palette/1280x820/dark": {
       "image_bytes": 125564,
       "image_sha256": "abbef7a5e53f1b9b617f7fe093bc368acb405fa8cfc269d83c117864a7a9796c",
-      "texts": 130,
-      "tree_nodes": 147,
-      "tree_sha256": "92026def953808d7ec0af248336bec0e6ced18c8429b69b1b87474427bc12d05",
-      "visible_texts": 82
+      "texts": 132,
+      "tree_nodes": 149,
+      "tree_sha256": "b76ba4efabf7f3cad0d216bd48555bd09a490065c32ad8f2b34adcfdcdd77d2f",
+      "visible_texts": 83
     },
     "scene/palette/1280x820/light": {
       "image_bytes": 139992,
       "image_sha256": "3e082c2f1fe973d720ee6dff8d06f748c6fdb87d5e076e7fe97270bb00779524",
-      "texts": 130,
-      "tree_nodes": 147,
-      "tree_sha256": "62f78fd43b8bceb9c41283160f553cac8d1948fd3e7f463408d54b03d6667293",
-      "visible_texts": 82
+      "texts": 132,
+      "tree_nodes": 149,
+      "tree_sha256": "d322e4b04b3f5bb9c245aed109f4de33121be049bfdee74037d93434c8e78eca",
+      "visible_texts": 83
     },
     "scene/palette/1440x900/dark": {
       "image_bytes": 150389,
       "image_sha256": "b5ecaac3135347081e37c94e3050a2b250124253502eeff0af445759d81a397a",
-      "texts": 137,
-      "tree_nodes": 158,
-      "tree_sha256": "6c5fad49d18c94d6ed4dd32ac42be7b9b137e59e1bf667c31b9896876ced2c17",
-      "visible_texts": 87
+      "texts": 139,
+      "tree_nodes": 160,
+      "tree_sha256": "2c9711dc0568b98ef26ac121f680a58c353f573ea46f71be004ab336edc18354",
+      "visible_texts": 88
     },
     "scene/palette/1440x900/light": {
       "image_bytes": 168666,
       "image_sha256": "a958cd04b8b694114d34e5207008e9304ea2254b7a6db2ec6e7d791c2567abdc",
-      "texts": 137,
-      "tree_nodes": 158,
-      "tree_sha256": "024ad1d3db1229e29f34da96cac18e221158b7eb1cc31466da06aaf6b8044aa5",
-      "visible_texts": 87
+      "texts": 139,
+      "tree_nodes": 160,
+      "tree_sha256": "e5dc5122c839e1dba4244f3fb61d18dafd25ee77c167e0fcc59a78e21dcae52f",
+      "visible_texts": 88
     },
     "scene/palette/960x640/dark": {
       "image_bytes": 76381,
       "image_sha256": "744239e4c5220e8942348c898920aab9670162dc334c44e19a2ce133a4669a1e",
-      "texts": 121,
-      "tree_nodes": 136,
-      "tree_sha256": "93959be0865f85c355fbd0782533ef79994441c65c6ff233ae2dd8ecb6863c17",
-      "visible_texts": 75
+      "texts": 123,
+      "tree_nodes": 138,
+      "tree_sha256": "beec8f2b63bbd69e455e97e7c7749bb321c18efc998d455a2b26ea23c3d1ade1",
+      "visible_texts": 76
     },
     "scene/palette/960x640/light": {
       "image_bytes": 83041,
       "image_sha256": "6bde3019bb13f64bb44a30e25bc64ed139b4da9c0184fb3952fa570368d389c4",
-      "texts": 121,
-      "tree_nodes": 136,
-      "tree_sha256": "9844da3e415f1cb99aeb662777be0e0b49d919432fc5200e7dc2ca250c447db5",
-      "visible_texts": 75
+      "texts": 123,
+      "tree_nodes": 138,
+      "tree_sha256": "50803d6392611e7fee1dc4f19bc6b7e2ce5bb4c0ab1556a58a33b5111b9ae7d3",
+      "visible_texts": 76
     },
     "scene/quote/1280x820/dark": {
       "image_bytes": 64972,
@@ -1055,6 +1055,22 @@
       "tree_nodes": 56,
       "tree_sha256": "49461dfd6f3be0f58fc56da46a86fbad7e3e980ddad76c795669c981d8ecd3f7",
       "visible_texts": 39
+    },
+    "script/tags-suggest-apply/1440x900/light": {
+      "image_bytes": 34603,
+      "image_sha256": "c41f35e0382ddcb5f07781084950de81b8f93d6e8abb76d43474d913f97791b7",
+      "texts": 40,
+      "tree_nodes": 47,
+      "tree_sha256": "d94677d63b1d8a16c100d2dd6a093f2f2cef36157a2f9098670c5902f09de175",
+      "visible_texts": 32
+    },
+    "script/tags-suggest/1440x900/light": {
+      "image_bytes": 35964,
+      "image_sha256": "080381717b8fc59f152fffb5182640f9e987a5433aa30f88fdac00ef3d1f1bbd",
+      "texts": 40,
+      "tree_nodes": 47,
+      "tree_sha256": "996601d05a1a56b6b77a07d2cdfeccb1e9e617d24bcdde462e02dafc5daa3ad2",
+      "visible_texts": 32
     }
   },
   "generated_by": "verification/ui/harness.py --update",
@@ -1062,9 +1078,10 @@
     "fixtures": {
       "fixtures/eterea-export-carousel.json": "62c2a32a0cc757ecd3c5afe2eb0b68633d396b3b3fa1597de7114976d11a9767",
       "fixtures/tags-demo.json": "8409e885e337ef45a3e569b90b3ce0c5a7d5076aedeabc7a6cebff98f75b2761",
+      "fixtures/tags-suggest-demo.json": "33fb827db763dc3fdbf58cabe5bfddad1f3699c8bb08c10ada4d462212adee37",
       "fixtures/x-api-v2-demo.json": "1e1382c40b87d909caff7cf230b08e03e750c94c98c62350684c9dddce8c2612"
     },
-    "matrix_sha256": "c91a36e92ff9c6e8db93238a9cc3c6adeabcdb02983271f5d0ec497919d9da3a",
+    "matrix_sha256": "74f9c1f46907f4200059188a3cb7478d783a655f1715ef8f1a1dffdebd984b23",
     "scripts": {
       "scripts/authors-filter.json": "02435b0b928eac584118cdbbbbdd151b1f1377e43dbe4ecf9862e13971187d44",
       "scripts/calendar-week.json": "79fa5adf46d915e3b750b424adbea6bf12cdc47217bb5a0b3ea4cdc74a094cae",
@@ -1081,7 +1098,9 @@
       "scripts/search.json": "5232694c3a659e9691fb1b1be3a4390e7973b13f7eca13b470a4c53f4707a528",
       "scripts/selection-bar.json": "52388de4f99fc65c690449757c8b3fa431d0ca6a153823214775a85b95dfbecd",
       "scripts/tags-prune.json": "63253348b4760141a8964acbbf6d4b371b2c447e9da5ad4295dd35e5b9c511f5",
-      "scripts/tags-rename.json": "ea50dd29626406a164f0df1dae514b8fc0f64115caeecb7f849bb670ab4d188b"
+      "scripts/tags-rename.json": "ea50dd29626406a164f0df1dae514b8fc0f64115caeecb7f849bb670ab4d188b",
+      "scripts/tags-suggest-apply.json": "ee23e5f4f5031214834ce6dfe956609745208570a72a70bb93b55c769ebe1402",
+      "scripts/tags-suggest.json": "fac33239d50ea096e205b3dc103d3f5d3c13c1919db851c79caac7ac265879b6"
     }
   },
   "note": "Run --update after an intentional UI change. Inputs hashes (matrix, fixtures, scripts) must match too. Scene captures use the demo deck; database/script captures read temp archives with remote media and avatars off, which keeps their images deterministic.",

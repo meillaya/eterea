@@ -10,11 +10,20 @@ use super::AppServices;
 use crate::types::BookmarkPage;
 use anyhow::{anyhow, bail, Context, Result};
 use eterea_core::semantic_model::{default_model_paths, Embedder};
+use eterea_core::siglip_model::{self, SiglipText, SIGLIP_MODEL_NAME};
 use eterea_core::{
-    BookmarkQuery, DEFAULT_MODEL, HYBRID_CANDIDATES, RRF_RANK_CONSTANT, SEMANTIC_WEIGHT,
+    BookmarkQuery, DEFAULT_MODEL, HYBRID_CANDIDATES, IMAGE_WEIGHT, RRF_RANK_CONSTANT,
+    SEMANTIC_WEIGHT,
 };
-use eterea_logic::semantic::{rank_rows, reciprocal_rank_fusion_weighted};
+use eterea_logic::semantic::{rank_rows, reciprocal_rank_fusion_many};
 use std::path::PathBuf;
+
+/// Posts scanned for tag-neighbour suggestions before taking the closest.
+pub(super) const NEIGHBOURS_SCANNED: usize = 64;
+/// Neighbour posts whose tags are collected for one suggestion set.
+pub(super) const NEIGHBOURS_TAKEN: usize = 32;
+/// Similarity below which a neighbour is too far away to suggest its tags.
+pub(super) const NEIGHBOUR_MIN_SIMILARITY: f32 = 0.25;
 
 /// Decoded vectors held in memory between queries.
 ///
@@ -27,8 +36,17 @@ pub(super) struct VectorCache {
     dim: usize,
 }
 
+/// Decoded image vectors, keyed by media row and carrying the post that owns
+/// it. A scan ranks media first and then collapses to one entry per post.
+pub(super) struct MediaVectorCache {
+    fingerprint: (i64, i64),
+    bookmarks: Vec<String>,
+    data: Vec<f32>,
+    dim: usize,
+}
+
 impl AppServices {
-    fn vector_cache(&self) -> Result<std::sync::MutexGuard<'_, Option<VectorCache>>> {
+    pub(super) fn vector_cache(&self) -> Result<std::sync::MutexGuard<'_, Option<VectorCache>>> {
         let fingerprint = self
             .db
             .embedding_fingerprint(DEFAULT_MODEL)
@@ -63,6 +81,189 @@ impl AppServices {
             });
         }
         Ok(guard)
+    }
+
+    /// The SigLIP text tower, loaded on the first image query.
+    ///
+    /// An archive without the export still searches: a missing model leaves
+    /// `None` and every query then skips the image list instead of failing the
+    /// feed.
+    fn siglip(&self) -> Result<Option<std::sync::MutexGuard<'_, Option<SiglipText>>>> {
+        let mut guard = self
+            .siglip
+            .lock()
+            .map_err(|_| anyhow!("siglip model lock poisoned"))?;
+        if guard.is_none() {
+            let dir = std::env::var_os("ETEREA_SIGLIP_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(siglip_model::default_model_dir);
+            let (model, tokenizer) = (
+                std::env::var_os("ETEREA_SIGLIP_TEXT_MODEL")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| dir.join("text_model_int8.onnx")),
+                std::env::var_os("ETEREA_SIGLIP_TOKENIZER")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| dir.join("tokenizer.json")),
+            );
+            if !model.exists() || !tokenizer.exists() {
+                return Ok(None);
+            }
+            *guard = Some(SiglipText::load(&model, &tokenizer).with_context(|| {
+                format!("failed to load the SigLIP text model {}", model.display())
+            })?);
+        }
+        Ok(Some(guard))
+    }
+
+    fn media_vector_cache(&self) -> Result<std::sync::MutexGuard<'_, Option<MediaVectorCache>>> {
+        let fingerprint = self
+            .db
+            .media_embedding_fingerprint(SIGLIP_MODEL_NAME)
+            .context("failed to read the image index fingerprint")?;
+        let mut guard = self
+            .media_vectors
+            .lock()
+            .map_err(|_| anyhow!("image vector cache lock poisoned"))?;
+        let stale = guard
+            .as_ref()
+            .is_none_or(|cache| cache.fingerprint != fingerprint);
+        if stale {
+            let loaded = self
+                .db
+                .load_media_embeddings(SIGLIP_MODEL_NAME)
+                .context("failed to load image vectors")?;
+            let dim = loaded.first().map_or(0, |row| row.vector.len());
+            let mut bookmarks = Vec::with_capacity(loaded.len());
+            let mut data = Vec::with_capacity(loaded.len() * dim);
+            for row in loaded {
+                if row.vector.len() != dim {
+                    continue;
+                }
+                bookmarks.push(row.bookmark_id);
+                data.extend_from_slice(&row.vector);
+            }
+            *guard = Some(MediaVectorCache {
+                fingerprint,
+                bookmarks,
+                data,
+                dim,
+            });
+        }
+        Ok(guard)
+    }
+
+    /// Posts whose images match the query, best first. Empty when the image
+    /// export or the index is absent; image search is additive, never a reason
+    /// for the feed to fail.
+    fn image_ids(&self, text: &str) -> Result<Vec<String>> {
+        let vector = {
+            let Some(guard) = self.siglip()? else {
+                return Ok(Vec::new());
+            };
+            let Some(model) = guard.as_ref() else {
+                return Ok(Vec::new());
+            };
+            model.embed_query(text)?
+        };
+        let cache = self.media_vector_cache()?;
+        let Some(cache) = cache.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if cache.dim == 0 || cache.data.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Collapse media hits to their post, keeping each post's best rank.
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::new();
+        for (index, _score) in rank_rows(
+            &cache.data,
+            cache.dim,
+            &vector,
+            HYBRID_CANDIDATES.saturating_mul(2),
+        ) {
+            if !cache.bookmarks[index].is_empty() && seen.insert(cache.bookmarks[index].clone()) {
+                ids.push(cache.bookmarks[index].clone());
+                if ids.len() >= HYBRID_CANDIDATES {
+                    break;
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Tags of the nearest posts in the text index, weighted by similarity.
+    ///
+    /// Used by the tag sheet's suggestions: the evidence is the archive's own
+    /// labels, not a new model, so it costs one vector scan and no inference.
+    pub(super) fn neighbour_tags(
+        &self,
+        bookmark_id: &str,
+        known: &std::collections::HashSet<String>,
+        limit: usize,
+    ) -> Result<Vec<crate::types::SuggestedTag>> {
+        let cache = self.vector_cache()?;
+        let Some(cache) = cache.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let Some(position) = cache.ids.iter().position(|id| id == bookmark_id) else {
+            return Ok(Vec::new());
+        };
+        if cache.dim == 0 {
+            return Ok(Vec::new());
+        }
+        let row = &cache.data[position * cache.dim..(position + 1) * cache.dim];
+        // Rank the post against its own index; the first hit is itself.
+        let ranked: Vec<(usize, f32)> = rank_rows(&cache.data, cache.dim, row, NEIGHBOURS_SCANNED)
+            .into_iter()
+            .filter(|(index, _)| *index != position)
+            .take(NEIGHBOURS_TAKEN)
+            .collect();
+        if ranked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = ranked
+            .iter()
+            .map(|(index, _)| cache.ids[*index].clone())
+            .collect();
+        let tags = self
+            .db
+            .tags_for_bookmark_ids(&ids)
+            .context("failed to read neighbour tags")?;
+        let mut weights: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
+        let mut display: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for (index, score) in &ranked {
+            let Some(post_tags) = tags.get(&cache.ids[*index]) else {
+                continue;
+            };
+            if *score < NEIGHBOUR_MIN_SIMILARITY {
+                continue;
+            }
+            for tag in post_tags {
+                let lower = tag.to_lowercase();
+                if known.contains(&lower) {
+                    continue;
+                }
+                *weights.entry(lower.clone()).or_insert(0.0) += *score;
+                display.entry(lower).or_insert_with(|| tag.clone());
+            }
+        }
+        let mut ranked_tags: Vec<crate::types::SuggestedTag> = weights
+            .into_iter()
+            .map(|(lower, weight)| crate::types::SuggestedTag {
+                tag: display.remove(&lower).unwrap_or(lower),
+                weight,
+            })
+            .collect();
+        ranked_tags.sort_by(|left, right| {
+            right
+                .weight
+                .partial_cmp(&left.weight)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.tag.cmp(&right.tag))
+        });
+        ranked_tags.truncate(limit);
+        Ok(ranked_tags)
     }
 
     fn embedder(&self) -> Result<std::sync::MutexGuard<'_, Option<Embedder>>> {
@@ -141,13 +342,18 @@ impl AppServices {
                 .context("failed to run keyword search")?;
             (keyword, semantic)
         };
+        // The image ranking is the third list: a post whose media matches the
+        // query joins the same fusion. A missing model or an unindexed archive
+        // contributes nothing and leaves the two-sided ranking intact.
+        let images = self.image_ids(text).unwrap_or_default();
         let wanted = query.offset.saturating_add(query.limit);
-        let fused = reciprocal_rank_fusion_weighted(
-            &keyword,
-            &semantic,
+        let fused = reciprocal_rank_fusion_many(
+            &[
+                (&keyword, 1.0),
+                (&semantic, SEMANTIC_WEIGHT),
+                (&images, IMAGE_WEIGHT),
+            ],
             RRF_RANK_CONSTANT,
-            1.0,
-            SEMANTIC_WEIGHT,
             wanted,
         );
         let total = fused.len() as i64;
@@ -258,6 +464,88 @@ mod tests {
 mod cache_tests {
     use super::*;
     use std::time::Instant;
+
+    /// Ignored by default: needs both exports. Run with the EmbeddingGemma
+    /// paths in `ETEREA_EMBED_MODEL`/`ETEREA_EMBED_TOKENIZER` and the SigLIP
+    /// export in `ETEREA_SIGLIP_DIR`.
+    #[test]
+    #[ignore = "needs the EmbeddingGemma and SigLIP models"]
+    fn semantic_page_adds_posts_whose_image_matches_even_when_no_word_does() {
+        use eterea_core::siglip_model::{SiglipVision, SIGLIP_IMAGE_SIDE, SIGLIP_MODEL_NAME};
+        use eterea_core::{Media, MediaType};
+
+        use chrono::Utc;
+        use eterea_core::BookmarkBuilder;
+
+        let Some(dir) = std::env::var_os("ETEREA_SIGLIP_DIR").map(PathBuf::from) else {
+            return;
+        };
+        let services = AppServices::open_memory().unwrap();
+        let text_post = BookmarkBuilder::new()
+            .tweet_url("https://x.com/semantic/status/1".to_string())
+            .content("Rust memory layout and ownership explained.".to_string())
+            .tweeted_at(Utc::now())
+            .author_handle("semantic")
+            .author_name("Semantic")
+            .build()
+            .unwrap();
+        let image_post = BookmarkBuilder::new()
+            .tweet_url("https://x.com/semantic/status/2".to_string())
+            .content("Studio lighting reference for the film.".to_string())
+            .tweeted_at(Utc::now())
+            .author_handle("semantic")
+            .author_name("Semantic")
+            .add_media_metadata(
+                Media::new(
+                    "https://pbs.twimg.com/media/redsquare.jpg".to_string(),
+                    MediaType::Image,
+                )
+                .with_dimensions(Some(224), Some(224)),
+            )
+            .build()
+            .unwrap();
+        services
+            .db
+            .insert_bookmarks(&[text_post, image_post.clone()])
+            .unwrap();
+
+        // The post's image is a red square with a pale block; index it with the
+        // same vision tower the CLI pass uses.
+        let pending = services.db.pending_media_embeddings(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        let side = SIGLIP_IMAGE_SIDE as usize;
+        let mut pixels = Vec::with_capacity(side * side * 3);
+        for y in 0..side {
+            for x in 0..side {
+                let inside =
+                    (side / 3..side * 2 / 3).contains(&x) && (side / 3..side * 2 / 3).contains(&y);
+                let color: [u8; 3] = if inside {
+                    [250, 250, 250]
+                } else {
+                    [220, 30, 30]
+                };
+                pixels.extend(color.iter().map(|value| f32::from(*value) / 255.0));
+            }
+        }
+        let vision = SiglipVision::load(&dir.join("vision_model_int8.onnx")).unwrap();
+        let vector = vision.embed_image(&pixels).unwrap();
+        services
+            .db
+            .store_media_embedding(pending[0].media_id, SIGLIP_MODEL_NAME, &vector)
+            .unwrap();
+
+        // Neither post mentions red or a square: only the image list can
+        // surface the film post.
+        let page = services
+            .semantic_page(&BookmarkQuery {
+                query: Some("a red square".to_string()),
+                limit: 2,
+                ..BookmarkQuery::default()
+            })
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, image_post.id);
+    }
 
     /// Ignored by default: needs the model and a copy of an archive that
     /// already has vectors. Set `ETEREA_SEMANTIC_DB` to the copy.

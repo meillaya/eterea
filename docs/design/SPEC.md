@@ -168,6 +168,10 @@ Same column; 740px when a gallery needs it. Post, media at full size, quote, edi
 
 `/` or `Ctrl/Cmd-F` reveals a 360px field at the right, replacing the nav with a 160ms fade. The nav's rightmost item is the word `search`, so the field is discoverable with a pointer as well; it opens the same field. Placeholder `search`. Typing filters the feed over text, name, handle, tags. Enter opens the first result. Esc clears and closes. The feed pages as it scrolls, so a broad query reaches every match. No result count, no "results" label. A palette command `unread` filters unread posts.
 
+### Semantic and image search
+
+A semantic build (the Nix package) adds a `semantic search` palette toggle. With it on, a text query is embedded locally and fused with the FTS5 ranking — keyword 1.0, text vectors 2.0, image vectors 1.0, RRF k = 60 — and the results page like any other query; a query that also sets a facet filter keeps the exact keyword path. Image retrieval needs the SigLIP 2 export (~394 MB) under the platform cache directory and an image index built with `eterea-cli media-embed --fetch`; the first query loads the 283 MB text tower, and a missing export or index silently leaves the image list empty rather than failing the feed. Image vectors live in `media_embeddings` (schema v10), keyed by media row; search reads vectors only, never the media cache. A default `cargo build` has none of this.
+
 ### Command palette
 
 `:` or `Ctrl/Cmd-P`. 560px wide, top 80px, centered, `bg` panel with a 1px `line` border, 2px radius. One field, one list. Commands, lowercase, no descriptions, keycaps only where a shortcut exists: feed, favorites, authors, topics, gallery, graph, calendar, import, settings, favorite, load media, copy link, open on x, clear filter, reload, repair media, cancel repair. `repair media` is the only command that touches the network after import; it reports progress in the footer and `cancel repair` (shown only while one is running) stops it. Filter with substring; arrows move; Enter runs; Esc closes. No footer hints.
@@ -244,6 +248,8 @@ Browses the archive by month and year without leaving the reading column.
 
 The tag sheet (`t` on feed or detail, the palette's `tags`, the detail's `edit tags`) is the one home for tag work. A chip per tag carries the name and `×`: pressing a name renames that tag everywhere it is used, `×` takes it off the post. While renaming, the strip replaces the add field and shows autocomplete names (with usage); renaming into an existing tag merges the two, moving associations and the persisted colour, and the document's `tags_text` is rebuilt so search follows. `Enter` adds a tag or commits a rename, `Esc` backs out of a rename first and then closes. The footer's `prune unused tags (n)` removes tags no bookmark uses with their stale colours, and reads `no unused tags` when there are none. The palette words `rename tag` and `prune tags` stay as aliases that open the sheet, so the actions have one implementation and one surface. The graph colour panel's `reset` deletes the stored override.
 
+Above the add field the sheet shows what the archive suggests for this post, never applied on its own: body hashtags the post's tags do not carry (accent), then tags of its nearest neighbours in the text index (muted, weighted by similarity, top 32 of the nearest 64 above 0.25). A press adds exactly the tag pressed and drops it from the list. Settings → maintenance `hashtags | bridge into tags` (palette `sync hashtags`, CLI `tags-bridge`) runs the archive-wide bridge: every body hashtag becomes a tag, existing names match case-insensitively, the search document is rebuilt, and a second pass writes nothing.
+
 ### Reading queue
 
 `cmd-n` or the palette's `next unread` opens the next unread post after the current selection and marks the current post read; when the loaded view has no unread posts left it switches to the unread filter and starts from the newest unread. The `unread` route remains the full list; the queue is the one-key path through it.
@@ -282,7 +288,8 @@ the right edge:
 - archive: post/author/tag counts, database path (read-only), backups (count,
   `backup now`, `list`, `restore`), `export`, `trash` (`open`, `restore last
   deleted`, `empty`)
-- maintenance: `integrity` (`check`), `reload the view`
+- maintenance: `integrity` (`check`), `reload the view`, `hashtags`
+  (`bridge into tags`)
 - media: cache stats and `clear`, repair (`missing media`, `check availability`,
   `cancel` while running), tools (ffmpeg/ffplay status)
 - about: source link, version

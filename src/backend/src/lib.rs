@@ -9,6 +9,8 @@ pub mod models;
 pub mod search;
 #[cfg(feature = "semantic")]
 pub mod semantic_model;
+#[cfg(feature = "semantic")]
+pub mod siglip_model;
 pub mod storage;
 
 pub use error::{Error, Result};
@@ -20,7 +22,8 @@ pub use models::{
 };
 pub use storage::{
     BackupInfo, BookmarkQuery, BookmarkSelection, Database, ExportFormat, ExportRequest,
-    ExportScope, ExportSummary, GalleryItem, GalleryOrder, IntegrityReport, PendingMedia,
-    RestoreSummary, TagRenameReport, TagSuggestion, DEFAULT_MODEL, HYBRID_CANDIDATES,
-    RRF_RANK_CONSTANT, SEMANTIC_WEIGHT,
+    ExportScope, ExportSummary, GalleryItem, GalleryOrder, HashtagBridgeItem, HashtagBridgeReport,
+    IntegrityReport, MediaEmbedding, MediaHit, PendingMedia, RestoreSummary, TagRenameReport,
+    TagSuggestion, DEFAULT_MODEL, HYBRID_CANDIDATES, IMAGE_WEIGHT, RRF_RANK_CONSTANT,
+    SEMANTIC_WEIGHT,
 };

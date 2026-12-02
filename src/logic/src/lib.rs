@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod gallery;
+pub mod hashtags;
 pub mod image_budget;
 pub mod palette;
 pub mod semantic;

@@ -17,6 +17,6 @@ pub use types::{
     GraphNode, GraphRequest, HistoryDetail, HistoryEvent, HistoryItem, HistoryKind,
     HistoryListRequest, HistoryPage, HistoryState, HistorySummary, ImportBatchPreview,
     ImportBatchSummary, ImportFileResult, ImportPhase, ImportPreview, ImportPreviewItem,
-    ImportProgress, ImportSummary, LinkEntity, LinkKind, PaginatedResponse, SavedSearch, TagColor,
-    TagMutation, TopicSummary, UndoResult,
+    ImportProgress, ImportSummary, LinkEntity, LinkKind, PaginatedResponse, SavedSearch,
+    SuggestedTag, SuggestedTags, TagColor, TagMutation, TopicSummary, UndoResult,
 };

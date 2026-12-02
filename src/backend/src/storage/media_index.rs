@@ -10,6 +10,7 @@ use super::database::Database;
 use crate::{Error, Result};
 use eterea_logic::palette::{MediaPalette, PaletteColor};
 use rusqlite::params;
+use tracing::warn;
 
 /// One media row waiting in a queue.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +21,27 @@ pub struct PendingMedia {
     pub media_type: String,
     pub preview_url: Option<String>,
     pub poster_url: Option<String>,
+}
+
+/// One stored image vector and the post that owns it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaEmbedding {
+    pub media_id: i64,
+    pub bookmark_id: String,
+    pub vector: Vec<f32>,
+}
+
+/// One image-search hit joined to its post, for the CLI and the app.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaHit {
+    pub media_id: i64,
+    pub bookmark_id: String,
+    pub url: String,
+    pub media_type: String,
+    pub alt_text: Option<String>,
+    pub handle: String,
+    pub content: String,
+    pub tweeted_at: i64,
 }
 
 /// How the wall orders its tiles.
@@ -223,6 +245,93 @@ impl Database {
                     row.get(0)
                 })?;
         Ok((indexed, pending))
+    }
+
+    /// Every stored image vector for one model, with the post it belongs to.
+    /// Malformed rows are skipped with a warning instead of poisoning a scan.
+    pub fn load_media_embeddings(&self, model: &str) -> Result<Vec<MediaEmbedding>> {
+        let mut statement = self.conn.prepare(
+            "SELECT e.media_id, m.bookmark_id, e.dim, e.vector
+             FROM media_embeddings e JOIN media m ON m.id = e.media_id
+             WHERE e.model = ?1
+             ORDER BY e.media_id",
+        )?;
+        let rows = statement.query_map(params![model], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        let mut loaded = Vec::new();
+        for row in rows {
+            let (media_id, bookmark_id, dim, bytes) = row?;
+            let dim = usize::try_from(dim).unwrap_or(0);
+            if dim == 0 || bytes.len() != dim * 4 {
+                warn!(target: "eterea::media", media_id, "skipping malformed media embedding");
+                continue;
+            }
+            let (chunks, _remainder) = bytes.as_chunks::<4>();
+            let vector: Vec<f32> = chunks
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect();
+            loaded.push(MediaEmbedding {
+                media_id,
+                bookmark_id,
+                vector,
+            });
+        }
+        Ok(loaded)
+    }
+
+    /// Change token for one model's image vectors: row count and newest write.
+    /// A cached scan matrix is stale when either differs.
+    pub fn media_embedding_fingerprint(&self, model: &str) -> Result<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(indexed_at), 0)
+             FROM media_embeddings WHERE model = ?1",
+            params![model],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    /// Display rows for image-search hits, in the order the ids were asked.
+    pub fn media_hits(&self, media_ids: &[i64]) -> Result<Vec<MediaHit>> {
+        if media_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; media_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT m.id, m.bookmark_id, m.url, m.media_type, m.alt_text,
+                    b.author_handle, b.content, b.tweeted_at
+             FROM media m JOIN bookmarks b ON b.id = m.bookmark_id
+             WHERE m.id IN ({placeholders})"
+        );
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map(
+            rusqlite::params_from_iter(media_ids.iter().copied()),
+            |row| {
+                Ok(MediaHit {
+                    media_id: row.get(0)?,
+                    bookmark_id: row.get(1)?,
+                    url: row.get(2)?,
+                    media_type: row.get(3)?,
+                    alt_text: row.get(4)?,
+                    handle: row.get(5)?,
+                    content: row.get(6)?,
+                    tweeted_at: row.get(7)?,
+                })
+            },
+        )?;
+        let mut hits: std::collections::HashMap<i64, MediaHit> =
+            std::collections::HashMap::with_capacity(media_ids.len());
+        for row in rows {
+            let hit = row?;
+            hits.insert(hit.media_id, hit);
+        }
+        Ok(media_ids.iter().filter_map(|id| hits.remove(id)).collect())
     }
 
     /// Every analysed tile in wall order: chromatic by hue, then neutral by

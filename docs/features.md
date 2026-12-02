@@ -105,6 +105,19 @@ same actions.
   together, with autocomplete), `×` removes it from the post, and
   `prune unused tags (n)` removes tags no post uses. Per-tag colours can be reset
   to their seeded colour from the graph's colour panel.
+- Suggests tags while the tag sheet is open, and never applies one on its own:
+  body hashtags the post does not carry come first (accent), then tags of the
+  posts closest to it in the text index (muted, weighted by similarity). A press
+  adds exactly that tag; the suggestion disappears once used. Settings →
+  maintenance → `hashtags | bridge into tags` (palette `sync hashtags`) turns
+  every body hashtag in the archive into a tag in one idempotent pass, reusing
+  existing names case-insensitively and rebuilding the search document.
+- Searches images by description in semantic builds: the query is embedded with
+  SigLIP 2 and fused with the keyword and text-vector rankings, so a post can
+  surface by what its image shows even when no word matches. The ~394 MB export
+  is a one-time local install (the image index is built with `eterea-cli
+  media-embed --fetch`); a missing export silently skips the image list instead
+  of breaking the feed.
 - Lets you read in order: `cmd-n` / `next unread` opens the next unread post and
   marks the current one read; when the view runs out it switches to the unread
   filter and starts again.

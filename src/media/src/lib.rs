@@ -92,8 +92,8 @@ mod test_support;
 pub use cache::{CacheKey, CacheStats, DiskCache, DiskCacheConfig, DEFAULT_CACHE_BYTES};
 pub use error::MediaError;
 pub use index::{
-    analyse_image, analyse_image_bytes, decode_rgb_square, fetch_image_bytes, MediaAnalysis,
-    MAX_INDEX_IMAGE_BYTES, PALETTE_SAMPLE_SIDE,
+    analyse_image, analyse_image_bytes, decode_rgb_center_square, decode_rgb_square,
+    fetch_image_bytes, IndexFetcher, MediaAnalysis, MAX_INDEX_IMAGE_BYTES, PALETTE_SAMPLE_SIDE,
 };
 pub use manager::{MediaManager, MediaManagerConfig};
 pub use player::{

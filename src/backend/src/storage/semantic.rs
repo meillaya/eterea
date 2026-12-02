@@ -27,6 +27,10 @@ pub const DEFAULT_MODEL: &str = "embeddinggemma-2-int4-768d-v1";
 pub const RRF_RANK_CONSTANT: usize = 60;
 /// Candidates taken from each side before fusion.
 pub const HYBRID_CANDIDATES: usize = 200;
+/// How the image ranking weighs against the keyword and text rankings. An
+/// image match is evidence about a post's media, not its words, so it counts
+/// below the text vector but above a mere keyword coincidence.
+pub const IMAGE_WEIGHT: f32 = 1.0;
 
 impl Database {
     /// Queue one bookmark for embedding, for callers that change text without

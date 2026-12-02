@@ -46,7 +46,7 @@ fn onnx(error: impl std::fmt::Display) -> Error {
 }
 
 /// ONNX Runtime allows one environment per process; every embedder shares it.
-fn environment() -> Result<&'static Environment> {
+pub(crate) fn environment() -> Result<&'static Environment> {
     static ENVIRONMENT: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
     let environment = ENVIRONMENT.get_or_init(|| {
         ort::init()

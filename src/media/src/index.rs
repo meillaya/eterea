@@ -24,11 +24,40 @@ pub const MAX_INDEX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Fetch one image over the crate's safe HTTPS path, without cookies/referrer.
 pub fn fetch_image_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, MediaError> {
-    if !is_allowed_media_url(url) {
-        return Err(MediaError::UnsafeUrl);
+    IndexFetcher::new().fetch(url, max_bytes)
+}
+
+/// A reusable fetcher for media-index passes.
+///
+/// One client keeps one TLS connection pool: a pass over thousands of images
+/// reuses a connection to the CDN instead of paying a handshake for every
+/// image. The fetcher is `Send` and cheap to clone per worker thread.
+pub struct IndexFetcher {
+    client: HttpClient,
+}
+
+impl IndexFetcher {
+    /// Open one client (with its connection pool) for a whole pass.
+    pub fn new() -> Self {
+        Self {
+            client: HttpClient::new(Duration::from_secs(20)),
+        }
     }
-    let client = HttpClient::new(Duration::from_secs(20));
-    client.fetch_bytes(url, &AtomicBool::new(false), max_bytes)
+
+    /// Fetch one image, applying the crate's URL and byte-size policy.
+    pub fn fetch(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, MediaError> {
+        if !is_allowed_media_url(url) {
+            return Err(MediaError::UnsafeUrl);
+        }
+        self.client
+            .fetch_bytes(url, &AtomicBool::new(false), max_bytes)
+    }
+}
+
+impl Default for IndexFetcher {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// One indexed image: the palette the gallery sorts by and the intrinsic size
@@ -71,6 +100,39 @@ pub fn decode_rgb_square(bytes: &[u8], side: u32) -> Result<Vec<f32>, MediaError
     let image = decode(bytes)?;
     let resized = image.resize_exact(side, side, FilterType::CatmullRom);
     let rgb = resized.to_rgb8();
+    Ok(rgb
+        .as_raw()
+        .iter()
+        .map(|value| f32::from(*value) / 255.0)
+        .collect())
+}
+
+/// Decode an image and produce the centre square a retrieval model expects.
+///
+/// The shortest edge is scaled to `side`, then the middle `side × side` is
+/// cropped, matching the model preprocessor's resize-then-centre-crop. The
+/// first resize is a fast thumbnail at twice the target, so a 4000 px original
+/// is not filtered at full resolution.
+pub fn decode_rgb_center_square(bytes: &[u8], side: u32) -> Result<Vec<f32>, MediaError> {
+    if side == 0 {
+        return Err(MediaError::InvalidConfig);
+    }
+    let image = decode(bytes)?;
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return Err(MediaError::DecodeFailed);
+    }
+    // Fit the short edge to `side`: scale to at least side×side, then crop.
+    let scale = f64::from(side) / f64::from(width.min(height));
+    let scaled_w = ((f64::from(width) * scale).round() as u32).max(side);
+    let scaled_h = ((f64::from(height) * scale).round() as u32).max(side);
+    // A cheap thumbnail to twice the target keeps the expensive filter small.
+    let preview = image.thumbnail(scaled_w.min(side * 4), scaled_h.min(side * 4));
+    let resized = preview.resize_exact(scaled_w, scaled_h, FilterType::Triangle);
+    let left = (scaled_w - side) / 2;
+    let top = (scaled_h - side) / 2;
+    let cropped = resized.crop_imm(left, top, side, side);
+    let rgb = cropped.to_rgb8();
     Ok(rgb
         .as_raw()
         .iter()

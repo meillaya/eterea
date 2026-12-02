@@ -123,6 +123,14 @@
         "light"
       ],
       "size": "1440x900"
+    },
+    "tags-suggest": {
+      "fixture": "fixtures/tags-suggest-demo.json",
+      "routes": [],
+      "themes": [
+        "light"
+      ],
+      "size": "1440x900"
     }
   },
   "script_cases": [
@@ -506,6 +514,51 @@
         "prune unused tags"
       ],
       "min_texts": 12
+    },
+    {
+      "id": "tags-suggest",
+      "script": "scripts/tags-suggest.json",
+      "dataset": "tags-suggest",
+      "route": "feed",
+      "size": "1440x900",
+      "themes": [
+        "light"
+      ],
+      "at": 2.6,
+      "expect": [
+        "tags",
+        "suggested",
+        "#uxdesign",
+        "#design"
+      ],
+      "visible_expect": [
+        "suggested",
+        "#uxdesign"
+      ],
+      "min_texts": 12
+    },
+    {
+      "id": "tags-suggest-apply",
+      "script": "scripts/tags-suggest-apply.json",
+      "dataset": "tags-suggest",
+      "route": "feed",
+      "size": "1440x900",
+      "themes": [
+        "light"
+      ],
+      "at": 3.6,
+      "expect": [
+        "tags",
+        "#uxdesign",
+        "#design"
+      ],
+      "visible_expect": [
+        "#uxdesign"
+      ],
+      "absent": [
+        "suggested"
+      ],
+      "min_texts": 12
     }
   ],
   "limits": {
@@ -555,7 +608,8 @@
         "edit tags"
       ],
       "palette": [
-        "Noor Haddad"
+        "Noor Haddad",
+        "sync hashtags"
       ],
       "keys": [
         "Noor Haddad"
@@ -659,6 +713,8 @@
       ],
       "settings": [
         "appearance",
+        "maintenance",
+        "bridge into tags",
         "media",
         "load automatically",
         "load on demand",

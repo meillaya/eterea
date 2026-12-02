@@ -14,6 +14,7 @@ mod query;
 mod saved_searches;
 #[cfg(feature = "semantic")]
 mod semantic;
+mod suggestions;
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,14 @@ pub struct AppServices {
     /// Decoded vector matrix, reloaded only when the stored index changes.
     #[cfg(feature = "semantic")]
     vector_cache: std::sync::Mutex<Option<semantic::VectorCache>>,
+    /// The SigLIP text tower for image search, loaded on the first image
+    /// query. `None` also covers "the export is not installed", which leaves
+    /// the image list empty instead of failing the feed.
+    #[cfg(feature = "semantic")]
+    siglip: std::sync::Mutex<Option<eterea_core::siglip_model::SiglipText>>,
+    /// Decoded image-vector matrix; reloaded when the stored index changes.
+    #[cfg(feature = "semantic")]
+    media_vectors: std::sync::Mutex<Option<semantic::MediaVectorCache>>,
 }
 
 impl AppServices {
@@ -43,6 +52,10 @@ impl AppServices {
             embedder: std::sync::Mutex::new(None),
             #[cfg(feature = "semantic")]
             vector_cache: std::sync::Mutex::new(None),
+            #[cfg(feature = "semantic")]
+            siglip: std::sync::Mutex::new(None),
+            #[cfg(feature = "semantic")]
+            media_vectors: std::sync::Mutex::new(None),
         })
     }
 
@@ -56,6 +69,10 @@ impl AppServices {
             embedder: std::sync::Mutex::new(None),
             #[cfg(feature = "semantic")]
             vector_cache: std::sync::Mutex::new(None),
+            #[cfg(feature = "semantic")]
+            siglip: std::sync::Mutex::new(None),
+            #[cfg(feature = "semantic")]
+            media_vectors: std::sync::Mutex::new(None),
         })
     }
 
@@ -68,6 +85,10 @@ impl AppServices {
             embedder: std::sync::Mutex::new(None),
             #[cfg(feature = "semantic")]
             vector_cache: std::sync::Mutex::new(None),
+            #[cfg(feature = "semantic")]
+            siglip: std::sync::Mutex::new(None),
+            #[cfg(feature = "semantic")]
+            media_vectors: std::sync::Mutex::new(None),
         })
     }
 
