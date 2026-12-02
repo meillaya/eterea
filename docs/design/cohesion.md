@@ -96,5 +96,5 @@ one surface, and removing the places where two surfaces disagree.
    same request as a visible control stay as accelerators or aliases.
 
 Each slice is proven the same way: data-layer integration test, headless
-capture for the surface, and the 134-case matrix regenerated with a mechanical
+capture for the surface, and the 136-case matrix regenerated with a mechanical
 diff check that only the intended text/nodes changed.

@@ -74,7 +74,7 @@ Exit codes: `0` pass, `1` verification failure, `2` usage or environment error.
 
 ## Matrix
 
-130 captures. Scenes run at all three sizes and both themes; routes, datasets and
+136 captures. Scenes run at all three sizes and both themes; routes, datasets and
 scripts run at `1440x900` (scripts in both themes or light only, as the table
 notes). Everything uses `--scale 1`, so PNG pixels equal the requested point
 size.
@@ -82,7 +82,7 @@ size.
 | Group | Cases | How |
 | --- | --- | --- |
 | Scenes: `detail`, `selected`, `quote`, `video`, `hidden`, `palette`, `keys`, `searching`, `lightbox`, `repair`, `note`, `filters`, `saved`, `unavailable`, `trash` | 15 x 3 sizes x 2 themes = **90** | `ETEREA_DEMO=1`, bundled demo deck, no database, no network |
-| Routes: `feed`, `authors`, `topics`, `graph`, `calendar`, `import`, `settings`, `detail` | 8 x 1 size x 2 themes = **16** | main temp archive + `ETEREA_ROUTE` |
+| Routes: `feed`, `authors`, `topics`, `graph`, `gallery`, `calendar`, `import`, `settings`, `detail` | 9 x 1 size x 2 themes = **18** | main temp archive + `ETEREA_ROUTE` |
 | Route sets: `data/empty/history` (empty archive) and `data/carousel/feed` (twenty-media archive) | 2 x 2 themes = **4** | secondary temp archives + `ETEREA_ROUTE` |
 | Scripts: 14 `--script` interactions (export sheet, selection bar, carousel pages 1-2, keys sheet, search field, mouse back, authors filter, click-to-open, feed return, calendar year/week, delete-then-graph, delete-then-calendar) | 6 x 2 themes + 8 x 1 theme = **20** | main/carousel/script-only archives + Rune `--script` |
 
