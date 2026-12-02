@@ -131,6 +131,7 @@ pub enum Command {
     },
     DeleteSavedSearch(String),
     PruneTags,
+    UnusedTagCount,
     TagSuggestions {
         prefix: String,
         limit: usize,
@@ -298,6 +299,10 @@ pub enum Response {
         id: RequestId,
         result: Result<usize, StoreError>,
     },
+    UnusedTagCount {
+        id: RequestId,
+        result: Result<usize, StoreError>,
+    },
     TagSuggestions {
         id: RequestId,
         result: Result<Vec<eterea_core::TagSuggestion>, StoreError>,
@@ -400,6 +405,7 @@ impl Response {
             | Self::RenameTag { id, .. }
             | Self::SavedSearches { id, .. }
             | Self::PruneTags { id, .. }
+            | Self::UnusedTagCount { id, .. }
             | Self::TagSuggestions { id, .. }
             | Self::ResetTagColor { id, .. }
             | Self::BulkTag { id, .. }
@@ -660,6 +666,10 @@ impl StoreHandle {
 
     pub fn prune_tags(&self) -> RequestId {
         self.issue(Command::PruneTags)
+    }
+
+    pub fn unused_tag_count(&self) -> RequestId {
+        self.issue(Command::UnusedTagCount)
     }
 
     pub fn tag_suggestions(&self, prefix: impl Into<String>, limit: usize) -> RequestId {
@@ -974,6 +984,10 @@ fn dispatch(services: &mut AppServices, request: Request) -> Response {
         Command::PruneTags => Response::PruneTags {
             id,
             result: services.prune_tags().map_err(StoreError::from),
+        },
+        Command::UnusedTagCount => Response::UnusedTagCount {
+            id,
+            result: services.unused_tag_count().map_err(StoreError::from),
         },
         Command::TagSuggestions { prefix, limit } => Response::TagSuggestions {
             id,

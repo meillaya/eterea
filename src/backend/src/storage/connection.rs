@@ -33,7 +33,12 @@ impl Database {
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
 
         let db = Self { conn };
-        if had_archive {
+        // Tooling runs (headless captures, scripted verification) must not
+        // write into an archive: the rotating copy is a user-data safeguard,
+        // and its count would otherwise depend on how many processes opened the
+        // same file. Never set this for a real launch.
+        let tooling = std::env::var_os("ETEREA_NO_AUTO_BACKUP").is_some();
+        if had_archive && !tooling {
             // Protect the pre-migration shape before `initialize` can touch it.
             db.rotate_backup_before_migration(path)?;
         }

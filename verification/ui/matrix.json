@@ -107,6 +107,22 @@
         "light"
       ],
       "size": "1440x900"
+    },
+    "tags": {
+      "fixture": "fixtures/tags-demo.json",
+      "routes": [],
+      "themes": [
+        "light"
+      ],
+      "size": "1440x900"
+    },
+    "tags-prune": {
+      "fixture": "fixtures/tags-demo.json",
+      "routes": [],
+      "themes": [
+        "light"
+      ],
+      "size": "1440x900"
     }
   },
   "script_cases": [
@@ -437,6 +453,59 @@
       ],
       "min_texts": 60,
       "nav": true
+    },
+    {
+      "id": "tags-rename",
+      "script": "scripts/tags-rename.json",
+      "dataset": "tags",
+      "route": "feed",
+      "size": "1440x900",
+      "themes": [
+        "light"
+      ],
+      "at": 4.2,
+      "expect": [
+        "tags",
+        "click a tag to rename",
+        "#rust",
+        "#systems",
+        "no unused tags",
+        "merged tag · 1 post"
+      ],
+      "visible_expect": [
+        "click a tag to rename",
+        "#rust",
+        "#systems"
+      ],
+      "absent": [
+        "#rustlang"
+      ],
+      "min_texts": 12
+    },
+    {
+      "id": "tags-prune",
+      "script": "scripts/tags-prune.json",
+      "dataset": "tags-prune",
+      "route": "feed",
+      "size": "1440x900",
+      "themes": [
+        "light"
+      ],
+      "at": 4.6,
+      "expect": [
+        "tags",
+        "no unused tags",
+        "removed 2 unused tags",
+        "#rust"
+      ],
+      "visible_expect": [
+        "no unused tags",
+        "#rust"
+      ],
+      "absent": [
+        "prune unused tags"
+      ],
+      "min_texts": 12
     }
   ],
   "limits": {
@@ -643,5 +712,8 @@
         }
       }
     }
+  },
+  "base_env": {
+    "ETEREA_NO_AUTO_BACKUP": "1"
   }
 }

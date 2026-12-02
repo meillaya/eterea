@@ -41,7 +41,10 @@ Capture modes:
 Database-backed captures run with `ETEREA_HIDE_MEDIA=1` and avatars off in an
 isolated settings dir: remote references are never fetched, so screenshots are
 deterministic and no network is used. Scene captures keep the demo deck's
-bundled media on.
+bundled media on. The matrix's `base_env` also pins `ETEREA_NO_AUTO_BACKUP=1`, so
+a capture process never writes the rotating archive backup: the capture stays
+read-only, and the backup count Settings reports is stable instead of depending
+on how many cases opened the same file first.
 
 Usage:
   python3 verification/ui/harness.py --update        rewrite the golden manifest

@@ -36,6 +36,10 @@ impl AppServices {
         Ok(self.db.prune_unused_tags()?)
     }
 
+    pub fn unused_tag_count(&self) -> Result<usize> {
+        Ok(self.db.unused_tag_count()?)
+    }
+
     pub fn tag_suggestions(
         &self,
         prefix: &str,

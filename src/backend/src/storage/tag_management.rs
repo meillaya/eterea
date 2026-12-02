@@ -137,6 +137,17 @@ impl Database {
         }
     }
 
+    /// How many tags no bookmark uses. The tag sheet shows this before it
+    /// offers to prune, so the action states what it will remove.
+    pub fn unused_tag_count(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM bookmark_tags)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
     /// Delete tags no bookmark uses, plus their stale colour overrides.
     pub fn prune_unused_tags(&self) -> Result<usize> {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
@@ -252,9 +263,37 @@ mod tests {
         db.conn
             .execute("DELETE FROM bookmark_tags WHERE tag_id = (SELECT id FROM tags WHERE name = 'orphan')", [])
             .unwrap();
+        assert_eq!(db.unused_tag_count().unwrap(), 1);
         let pruned = db.prune_unused_tags().unwrap();
         assert_eq!(pruned, 1);
+        assert_eq!(db.unused_tag_count().unwrap(), 0);
         assert!(db.tag_suggestions("orphan", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unused_tag_count_tracks_tags_losing_their_last_post() {
+        let db = Database::open_memory().unwrap();
+        db.insert_bookmarks(&[bookmark("1", &["kept"]), bookmark("2", &["lonely"])])
+            .unwrap();
+        assert_eq!(db.unused_tag_count().unwrap(), 0);
+        // Deleting the only post that carried a tag leaves the tag row behind;
+        // the count is what the sheet reports before pruning.
+        let doomed = db
+            .get_bookmarks(0, 10)
+            .unwrap()
+            .into_iter()
+            .find(|bookmark| bookmark.content.ends_with('2'))
+            .expect("the second fixture post")
+            .id;
+        db.delete_bookmark(&doomed).unwrap();
+        assert_eq!(db.unused_tag_count().unwrap(), 1);
+        assert_eq!(db.prune_unused_tags().unwrap(), 1);
+        assert_eq!(db.unused_tag_count().unwrap(), 0);
+        assert!(!db
+            .get_top_tags(10)
+            .unwrap()
+            .iter()
+            .any(|(tag, _)| tag == "lonely"));
     }
 
     #[test]

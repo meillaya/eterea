@@ -1,0 +1,8 @@
+[
+  {"t": 1.5, "type": "key", "name": ":"},
+  {"t": 1.7, "type": "type", "text": "tags"},
+  {"t": 2.1, "type": "key", "name": "Enter"},
+  {"t": 2.6, "type": "tap", "key": "tag-chip-0"},
+  {"t": 3.1, "type": "type", "text": "rust"},
+  {"t": 3.6, "type": "key", "name": "Enter"}
+]

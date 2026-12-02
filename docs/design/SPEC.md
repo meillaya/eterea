@@ -98,7 +98,7 @@ No visual/multi-select mode. One selected post at a time.
 | `Shift-j` `Shift-k` | extend selection | select | no |
 | `Cmd/Ctrl-A` | select current page | select page | no |
 | `Shift-Cmd/Ctrl-A` | select all matching the filter | select all | no |
-| `t` | edit tags; bulk tag in selection | tag | no |
+| `t` | tag sheet (feed and detail); bulk tag in selection | tag | no |
 | `d` | delete with confirmation | delete | no |
 | `u` / `r` | mark unread / read | read state | no |
 | `h` | history and undo | history | no |
@@ -242,7 +242,7 @@ Browses the archive by month and year without leaving the reading column.
 
 ### Tag management
 
-`rename tag` (palette) opens a two-step panel for the selected post: choose one of its tags, then type or pick the new name from autocomplete suggestions (existing tags with usage counts). Renaming into an existing tag merges the two, moving associations and the persisted colour; the document's `tags_text` is rebuilt so search follows. `prune tags` removes tags no bookmark uses (and their stale colours). The graph colour panel's `reset` deletes the stored override.
+The tag sheet (`t` on feed or detail, the palette's `tags`, the detail's `edit tags`) is the one home for tag work. A chip per tag carries the name and `×`: pressing a name renames that tag everywhere it is used, `×` takes it off the post. While renaming, the strip replaces the add field and shows autocomplete names (with usage); renaming into an existing tag merges the two, moving associations and the persisted colour, and the document's `tags_text` is rebuilt so search follows. `Enter` adds a tag or commits a rename, `Esc` backs out of a rename first and then closes. The footer's `prune unused tags (n)` removes tags no bookmark uses with their stale colours, and reads `no unused tags` when there are none. The palette words `rename tag` and `prune tags` stay as aliases that open the sheet, so the actions have one implementation and one surface. The graph colour panel's `reset` deletes the stored override.
 
 ### Reading queue
 

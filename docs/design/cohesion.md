@@ -13,6 +13,13 @@ one surface, and removing the places where two surfaces disagree.
 
 ## Shipped so far
 
+* **Tag sheet owns rename and prune** (slice 3): `t` (feed and detail), the
+  detail's `edit tags` and the palette's `tags` all open one sheet. A tag's name
+  renames it in place, `×` removes it from the post, and the footer's
+  `prune unused tags (n)` removes unused tags with their stale colours. The
+  separate rename overlay and the `rename tag` / `prune tags` palette rows are
+  gone; those two words stay as palette aliases to `tags`, so the keyboard path
+  survives without a second surface.
 * **Feed filter bar** (slice 2): `all`, `favorites`, `unread`, `media`, saved
   searches, `edit` and `save view` as visible chips above the list; the palette
   commands remain shortcuts. The per-facet removable chips stay for query, tag,
@@ -44,7 +51,7 @@ one surface, and removing the places where two surfaces disagree.
 | saved searches, save search, add tag filter | palette | feed filter row: saved searches as chips, "save this view" beside them |
 | clear filter | palette | the filter chip row itself (an × on the active chip) |
 | favorite, copy link, open on x, load media, retry media | keys + rail | the post rail on hover/focus (already), plus the detail header |
-| edit note, tags, rename tag, prune tags | palette / `t` | the post rail and the tag sheet: rename and prune belong in the tag sheet, not the palette |
+| edit note, tags, rename tag, prune tags | keys + palette | the post rail and the tag sheet (done): one sheet owns add, remove, rename and prune; the palette keeps `tags` plus `rename tag` / `prune tags` as aliases |
 | trash, restore last deleted, empty trash | palette | Settings → Archive (with counts), and the delete confirmation's "undo" line |
 | backup now, list backups, restore backup, check integrity | palette | Settings → Maintenance, each a button with its last result |
 | repair media, cancel repair, check availability | palette | Settings → Media (with the progress line that already exists in the footer) |
@@ -68,11 +75,13 @@ one surface, and removing the places where two surfaces disagree.
 1. Feed filter chips (favorites, unread, media, saved searches, clear).
 2. Settings split into Archive / Maintenance / Media, with the destructive
    actions behind their existing confirmations.
-3. Tag sheet owns rename and prune; the palette row goes away.
+3. ~~Tag sheet owns rename and prune; the palette row goes away.~~ Shipped:
+   the sheet is the home, and the two palette words became aliases to it.
 4. Search field gains the semantic toggle (feature build only).
 5. Remove the now-duplicated palette rows as each home lands; the actions list
-   keeps everything reachable while the homes are built.
+   keeps everything reachable while the homes are built. Rows that name the
+   same request as a visible control stay as accelerators or aliases.
 
 Each slice is proven the same way: data-layer integration test, headless
-capture for the surface, and the 130-case matrix regenerated with a mechanical
+capture for the surface, and the 132-case matrix regenerated with a mechanical
 diff check that only the intended text/nodes changed.

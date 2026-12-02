@@ -426,3 +426,91 @@ fn deletes_are_recoverable_from_trash_through_the_store_actor() {
 
     handle.shutdown();
 }
+
+#[test]
+fn tag_sheet_commands_count_prune_and_merge_through_the_actor() {
+    let handle = imported_handle();
+
+    // A fresh import leaves no tag without a post.
+    let count_id = handle.unused_tag_count();
+    match recv(&handle) {
+        Response::UnusedTagCount { id, result } => {
+            assert_eq!(id, count_id);
+            assert_eq!(result.expect("count should load"), 0);
+        }
+        other => panic!("expected unused tag count response, got {other:?}"),
+    }
+
+    // Deleting the only post carrying `#ops` leaves the tag row behind, so the
+    // sheet's prune row has exactly one thing to remove.
+    let feed_id = handle.feed(BookmarkQuery {
+        limit: 10,
+        ..BookmarkQuery::default()
+    });
+    let feed = match recv(&handle) {
+        Response::Feed { id, result } => {
+            assert_eq!(id, feed_id);
+            result.expect("feed should load")
+        }
+        other => panic!("expected feed response, got {other:?}"),
+    };
+    let doomed = feed
+        .items
+        .iter()
+        .find(|bookmark| bookmark.author_handle == "cy_ops")
+        .expect("fixture post from cy_ops")
+        .id
+        .clone();
+    let delete_id = handle.delete_bookmark(&doomed);
+    match recv(&handle) {
+        Response::DeleteBookmark { id, result } => {
+            assert_eq!(id, delete_id);
+            assert!(result.expect("delete should succeed"));
+        }
+        other => panic!("expected delete response, got {other:?}"),
+    }
+    let count_id = handle.unused_tag_count();
+    match recv(&handle) {
+        Response::UnusedTagCount { id, result } => {
+            assert_eq!(id, count_id);
+            assert_eq!(result.expect("count should load"), 1);
+        }
+        other => panic!("expected unused tag count response, got {other:?}"),
+    }
+
+    let prune_id = handle.prune_tags();
+    match recv(&handle) {
+        Response::PruneTags { id, result } => {
+            assert_eq!(id, prune_id);
+            assert_eq!(result.expect("prune should succeed"), 1);
+        }
+        other => panic!("expected prune response, got {other:?}"),
+    }
+
+    // Renaming into a tag that exists folds the two together.
+    let rename_id = handle.rename_tag("design", "rust");
+    match recv(&handle) {
+        Response::RenameTag { id, result } => {
+            assert_eq!(id, rename_id);
+            let report = result.expect("rename should succeed");
+            assert!(report.merged);
+            assert_eq!(report.tag, "rust");
+            assert_eq!(report.affected, 1);
+        }
+        other => panic!("expected rename response, got {other:?}"),
+    }
+    let merged_id = handle.feed(BookmarkQuery {
+        tag: Some("rust".to_string()),
+        limit: 10,
+        ..BookmarkQuery::default()
+    });
+    match recv(&handle) {
+        Response::Feed { id, result } => {
+            assert_eq!(id, merged_id);
+            assert_eq!(result.expect("tagged feed should load").total, 2);
+        }
+        other => panic!("expected feed response, got {other:?}"),
+    }
+
+    handle.shutdown();
+}

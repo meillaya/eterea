@@ -240,7 +240,7 @@ corrupt, if a hash/signature does not match, or if an input file changed.
   code, not a silent pass.
 - **Cost.** Each capture is a full offscreen app launch (debug build, GPU init,
   virtual frames): roughly 17-18 s for a demo scene and 2-5 s for a
-  database/script route; the full 130-case matrix takes ~135-140 s on this host
+  database/script route; the full 132-case matrix takes ~140-160 s on this host
   with the default 8 workers (plus the cargo build). The debug `eterea` binary
   is ~650 MB.
 - **copy-lint scope.** It lints the aggregate of accessibility and paint text

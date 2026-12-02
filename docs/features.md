@@ -100,9 +100,11 @@ same actions.
 - Highlights search terms in the feed body with a pale lavender mark, and opens
   the trash (`trash`) to list recoverable deletes by author with selective
   restore or a two-step empty; restoring a backup asks for confirmation.
-- Curates tags: `rename tag` renames a tag on the selected post (merging into an
-  existing tag folds both together, with autocomplete suggestions), `prune tags`
-  removes unused tags, and per-tag colours can be reset to their seeded colour.
+- Curates tags in the tag sheet (`t`, or `tags` in the actions list): pressing a
+  tag renames it everywhere it is used (merging into an existing tag folds both
+  together, with autocomplete), `×` removes it from the post, and
+  `prune unused tags (n)` removes tags no post uses. Per-tag colours can be reset
+  to their seeded colour from the graph's colour panel.
 - Lets you read in order: `cmd-n` / `next unread` opens the next unread post and
   marks the current one read; when the view runs out it switches to the unread
   filter and starts again.

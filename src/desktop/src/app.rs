@@ -84,7 +84,6 @@ enum Overlay {
     BulkTag,
     GraphColor,
     Note,
-    TagRename,
     GraphSearch,
     SaveSearch,
     SavedSearches,
@@ -128,8 +127,7 @@ enum CommandItem {
     RetryMedia,
     EditNote,
     NextUnread,
-    RenameTag,
-    PruneTags,
+    Tags,
     SaveSearch,
     SavedSearches,
     AddTagFilter,
@@ -170,8 +168,7 @@ static COMMANDS: std::sync::LazyLock<Vec<(&'static str, CommandItem)>> =
             ("restore last deleted", CommandItem::RestoreDeleted),
             ("edit note", CommandItem::EditNote),
             ("next unread", CommandItem::NextUnread),
-            ("rename tag", CommandItem::RenameTag),
-            ("prune tags", CommandItem::PruneTags),
+            ("tags", CommandItem::Tags),
             ("save search", CommandItem::SaveSearch),
             ("saved searches", CommandItem::SavedSearches),
             ("add tag filter", CommandItem::AddTagFilter),
@@ -183,6 +180,22 @@ static COMMANDS: std::sync::LazyLock<Vec<(&'static str, CommandItem)>> =
         commands.push(("semantic search", CommandItem::SemanticSearch));
         commands
     });
+
+/// Words a reader may reach for that belong to an action with a different
+/// visible name. The tag sheet owns rename and prune, so those words find it
+/// instead of disappearing when their own palette rows did.
+fn command_aliases(item: CommandItem) -> &'static [&'static str] {
+    match item {
+        CommandItem::Tags => &[
+            "tags",
+            "rename tag",
+            "rename tags",
+            "prune tags",
+            "tag rename",
+        ],
+        _ => &[],
+    }
+}
 
 enum InitResult {
     Ready(StoreHandle),
@@ -481,6 +494,8 @@ pub(crate) struct State {
     tag_rename_from: Option<String>,
     tag_rename_buffer: TextEdit,
     tag_suggestions: Vec<TagSuggestion>,
+    /// Tags no post uses, shown by the tag sheet's prune action.
+    unused_tags: usize,
     /// Lightbox zoom (1.0 fits the window; keys/wheel adjust it).
     lightbox_zoom: f32,
     /// Previewed timeline offset while dragging the video scrub bar.
@@ -661,6 +676,7 @@ impl State {
             tag_rename_from: None,
             tag_rename_buffer: TextEdit::new(""),
             tag_suggestions: Vec::new(),
+            unused_tags: 0,
             lightbox_zoom: 1.0,
             video_scrub: None,
             thread: Vec::new(),
@@ -1503,7 +1519,13 @@ impl State {
         COMMANDS
             .iter()
             .copied()
-            .filter(|(name, _)| needle.is_empty() || name.contains(&needle))
+            .filter(|(name, item)| {
+                needle.is_empty()
+                    || name.contains(&needle)
+                    || command_aliases(*item)
+                        .iter()
+                        .any(|alias| alias.contains(&needle))
+            })
             // Cancelling only exists while a repair is running.
             .filter(|(_, item)| *item != CommandItem::CancelRepair || self.repair_active)
             .collect()
@@ -1591,7 +1613,7 @@ impl State {
             }
             CommandItem::EditNote => open_note_editor(self),
             CommandItem::NextUnread => next_unread(self),
-            CommandItem::RenameTag => open_tag_rename(self),
+            CommandItem::Tags => open_tag_sheet(self, tx),
             CommandItem::SaveSearch => open_save_search(self, tx.clock()),
             CommandItem::SavedSearches => {
                 if let Some(store) = self.store.as_ref() {
@@ -1622,12 +1644,6 @@ impl State {
                 self.filter_tag_buffer = TextEdit::new("");
                 if let Some(store) = self.store.as_ref() {
                     store.tag_suggestions("", 40);
-                    self.pending_views += 1;
-                }
-            }
-            CommandItem::PruneTags => {
-                if let Some(store) = self.store.as_ref() {
-                    store.prune_tags();
                     self.pending_views += 1;
                 }
             }
@@ -1683,6 +1699,8 @@ fn dismiss_overlay(state: &mut State) {
     state.palette_index = 0;
     state.lightbox = None;
     state.tag_edit = None;
+    state.tag_rename_from = None;
+    state.tag_rename_buffer = TextEdit::new("");
     state.delete_target = None;
     state.export_sheet = None;
     state.graph_color_tag = None;
@@ -3351,15 +3369,32 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             state.pending_views = state.pending_views.saturating_sub(1);
             let now = clock;
             match result {
-                Ok(0) => state.set_status("no unused tags", now),
                 Ok(count) => {
-                    state.set_status(
-                        format!("removed {} unused tag{}", count, plural(count)),
-                        now,
-                    );
-                    state.archive_edited();
+                    // The sheet stays open and its own row is the receipt: it
+                    // now has nothing left to prune.
+                    state.unused_tags = 0;
+                    if let Some(store) = state.store.as_ref() {
+                        store.tag_suggestions("", 50);
+                        state.pending_views += 1;
+                    }
+                    if count == 0 {
+                        state.set_status("no unused tags", now);
+                    } else {
+                        state.set_status(
+                            format!("removed {} unused tag{}", count, plural(count)),
+                            now,
+                        );
+                        state.archive_edited();
+                    }
                 }
                 Err(error) => state.set_status(error.message, now),
+            }
+        }
+        Response::UnusedTagCount { result, .. } => {
+            state.pending_views = state.pending_views.saturating_sub(1);
+            match result {
+                Ok(count) => state.unused_tags = count,
+                Err(error) => state.set_status(error.message, clock),
             }
         }
         Response::ResetTagColor { result, .. } => {
@@ -3748,7 +3783,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 begin_bulk_tag(state);
                 state.pending_focus = Some("bulk-tag-input".into());
                 let _ = tx;
-            } else if state.route == Route::Detail {
+            } else if matches!(state.route, Route::Detail | Route::Feed) {
                 begin_tag_edit(state, tx);
             }
             true
@@ -3864,8 +3899,22 @@ fn overlay_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         },
         Overlay::Tags => match &event.key {
-            Key::Escape => dismiss_overlay(state),
-            Key::Enter => add_tag(state),
+            // Esc backs out one step at a time: a rename in progress returns to
+            // the tag list, and Esc again closes the sheet.
+            Key::Escape => {
+                if state.tag_rename_from.is_some() {
+                    cancel_tag_rename(state);
+                } else {
+                    dismiss_overlay(state);
+                }
+            }
+            Key::Enter => {
+                if state.tag_rename_from.is_some() {
+                    save_tag_rename(state);
+                } else {
+                    add_tag(state);
+                }
+            }
             _ => {}
         },
         Overlay::GraphColor => {
@@ -3934,11 +3983,6 @@ fn overlay_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Overlay::Note => match &event.key {
             Key::Escape => dismiss_overlay(state),
             Key::Enter if event.mods.primary() => save_note(state),
-            _ => {}
-        },
-        Overlay::TagRename => match &event.key {
-            Key::Escape => dismiss_overlay(state),
-            Key::Enter => save_tag_rename(state),
             _ => {}
         },
         Overlay::GraphSearch => match &event.key {
@@ -5051,15 +5095,39 @@ fn delete_selected_search(state: &mut State) {
         .min(state.saved_searches.len().saturating_sub(1));
 }
 
-fn open_tag_rename(state: &mut State) {
-    state.overlay = Overlay::TagRename;
+/// Open the tag sheet for the post under the cursor. The sheet is the one home
+/// for tag work — add, remove, rename in place, prune unused — and both `t` and
+/// the palette's `tags` entry land on it.
+fn open_tag_sheet(state: &mut State, tx: &mut Tx) {
+    if !matches!(state.route, Route::Feed | Route::Detail) {
+        let now = tx.clock();
+        state.set_status("open a post to edit its tags", now);
+        return;
+    }
+    begin_tag_edit(state, tx);
+}
+
+/// Start renaming one tag in place. The sheet stays open around it.
+fn begin_tag_rename(state: &mut State, tag: &str) {
+    // The strip names the tag being renamed; the field starts empty so the new
+    // name is typed, not appended to the old one.
+    state.tag_rename_from = Some(tag.to_string());
+    state.tag_rename_buffer = TextEdit::new("");
+    state.pending_focus = Some("tag-rename-input".into());
+}
+
+fn cancel_tag_rename(state: &mut State) {
     state.tag_rename_from = None;
     state.tag_rename_buffer = TextEdit::new("");
-    state.tag_suggestions.clear();
-    if let Some(store) = state.store.as_ref() {
-        store.tag_suggestions("", 50);
-        state.pending_views += 1;
-    }
+    state.pending_focus = Some("tag-input".into());
+}
+
+/// Close the sheet and drop its in-place rename state with it.
+fn close_tag_sheet(state: &mut State) {
+    state.overlay = Overlay::None;
+    state.tag_edit = None;
+    state.tag_rename_from = None;
+    state.tag_rename_buffer = TextEdit::new("");
 }
 
 fn save_tag_rename(state: &mut State) {
@@ -5073,16 +5141,41 @@ fn save_tag_rename(state: &mut State) {
         .trim_start_matches('#')
         .to_string();
     if to.is_empty() || to.eq_ignore_ascii_case(&from) {
-        state.overlay = Overlay::None;
+        cancel_tag_rename(state);
         return;
     }
     if let Some(store) = state.store.as_ref() {
-        store.rename_tag(from, to);
+        store.rename_tag(from.clone(), to.clone());
         state.pending_views += 1;
     }
-    state.overlay = Overlay::None;
+    // The sheet stays open on the post it edits, and its chips follow the
+    // rename at once (a merge can collapse two chips into one); the response
+    // reports how many posts the rename touched.
+    if let Some(edit) = state.tag_edit.as_mut() {
+        for tag in edit.tags.iter_mut() {
+            if tag.eq_ignore_ascii_case(&from) {
+                *tag = to.clone();
+            }
+        }
+        let lower = to.to_lowercase();
+        let mut seen = false;
+        edit.tags.retain(|tag| {
+            if tag.to_lowercase() == lower {
+                if seen {
+                    return false;
+                }
+                seen = true;
+            }
+            true
+        });
+    }
     state.tag_rename_from = None;
     state.tag_rename_buffer = TextEdit::new("");
+    state.pending_focus = Some("tag-input".into());
+    if let Some(store) = state.store.as_ref() {
+        store.tag_suggestions("", 50);
+        state.pending_views += 1;
+    }
 }
 
 /// Move the reading queue forward: open the next unread post, filtering to
@@ -5194,8 +5287,17 @@ fn begin_tag_edit(state: &mut State, tx: &mut Tx) {
         tags,
     });
     state.tag_buffer = TextEdit::new("");
+    state.tag_rename_from = None;
+    state.tag_rename_buffer = TextEdit::new("");
     state.overlay = Overlay::Tags;
     state.pending_focus = Some("tag-input".into());
+    // The sheet offers rename suggestions and counts unused tags before it
+    // offers to prune, so both arrive with it rather than after a click.
+    if let Some(store) = state.store.as_ref() {
+        store.tag_suggestions("", 50);
+        store.unused_tag_count();
+        state.pending_views += 2;
+    }
     let _ = tx;
 }
 
@@ -8539,131 +8641,6 @@ fn overlay_view(state: &State, p: Palette) -> El {
                         .child(panel),
                 )
         }
-        Overlay::TagRename => {
-            let tags = state
-                .posts
-                .get(state.selected)
-                .map(|post| post.tags.clone())
-                .unwrap_or_default();
-            let mut panel = col()
-                .w(560.0)
-                .gap(12.0)
-                .padding(18.0)
-                .fill(p.bg)
-                .border(1.0, p.line)
-                .radius(2.0)
-                .child(text("rename tag").font(theme::serif(20.0)).color(p.ink));
-            match &state.tag_rename_from {
-                None => {
-                    panel = panel.child(
-                        text("choose a tag from this post")
-                            .font(theme::ui(12.0, 400.0))
-                            .color(p.muted),
-                    );
-                    let mut rows = col().w_full().gap(6.0);
-                    for tag in &tags {
-                        let tag_value = tag.clone();
-                        rows = rows.child(
-                            text(format!("#{tag}"))
-                                .font(theme::mono(12.0))
-                                .color(p.accent)
-                                .on_press(move |state: &mut State| {
-                                    state.tag_rename_from = Some(tag_value.clone());
-                                    state.tag_rename_buffer = TextEdit::new(tag_value.clone());
-                                }),
-                        );
-                    }
-                    if tags.is_empty() {
-                        rows = rows.child(
-                            text("this post has no tags")
-                                .font(theme::ui(12.0, 400.0))
-                                .color(p.muted),
-                        );
-                    }
-                    panel = panel.child(rows);
-                }
-                Some(from) => {
-                    let from = from.clone();
-                    panel = panel
-                        .child(
-                            text(format!("renaming #{from} to"))
-                                .font(theme::mono(11.0))
-                                .color(p.muted),
-                        )
-                        .child(
-                            text_input(&state.tag_rename_buffer, theme::ui(15.0, 400.0))
-                                .key("tag-rename-input")
-                                .w_full()
-                                .h(34.0)
-                                .px(8.0)
-                                .radius(2.0)
-                                .fill(p.band)
-                                .border(1.0, p.line)
-                                .color(p.ink)
-                                .placeholder("new tag name", p.muted)
-                                .single_line()
-                                .on_edit(|state: &mut State| &mut state.tag_rename_buffer)
-                                .on_submit(|state: &mut State, _tx| save_tag_rename(state)),
-                        );
-                    let prefix = state.tag_rename_buffer.text.trim().to_lowercase();
-                    let mut suggestions = row().w_full().gap(10.0).flex_wrap();
-                    let mut shown = 0;
-                    for suggestion in &state.tag_suggestions {
-                        if shown >= 8 {
-                            break;
-                        }
-                        if suggestion.tag.eq_ignore_ascii_case(&from) {
-                            continue;
-                        }
-                        if !prefix.is_empty() && !suggestion.tag.to_lowercase().starts_with(&prefix)
-                        {
-                            continue;
-                        }
-                        let value = suggestion.tag.clone();
-                        suggestions = suggestions.child(
-                            text(format!("#{}", suggestion.tag))
-                                .font(theme::mono(11.0))
-                                .color(p.muted)
-                                .on_press(move |state: &mut State| {
-                                    state.tag_rename_buffer = TextEdit::new(value.clone());
-                                    save_tag_rename(state);
-                                }),
-                        );
-                        shown += 1;
-                    }
-                    panel = panel.child(suggestions);
-                    panel = panel.child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .center_y()
-                            .child(
-                                text("merging into an existing tag folds the two together")
-                                    .font(theme::ui(11.5, 400.0))
-                                    .color(p.muted),
-                            )
-                            .child(
-                                text("rename")
-                                    .font(theme::ui(12.5, 500.0))
-                                    .color(p.accent)
-                                    .on_press(|state: &mut State| save_tag_rename(state)),
-                            ),
-                    );
-                }
-            }
-            el().w_full()
-                .h_full()
-                .absolute(0.0, 0.0)
-                .child(scrim)
-                .child(
-                    row()
-                        .w_full()
-                        .h_full()
-                        .justify_center()
-                        .center_y()
-                        .child(panel),
-                )
-        }
         Overlay::BulkTag => {
             let count = selection_count(state);
             let panel = col()
@@ -8855,22 +8832,53 @@ fn overlay_view(state: &State, p: Palette) -> El {
         }
         Overlay::Tags => {
             let edit = state.tag_edit.as_ref();
+            let renaming = state.tag_rename_from.clone();
             let mut panel = col()
-                .w(460.0)
+                .w(520.0)
                 .gap(14.0)
                 .padding(18.0)
                 .fill(p.bg)
                 .border(1.0, p.line)
                 .radius(2.0)
-                .child(text("tags").font(theme::serif(20.0)).color(p.ink));
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(text("tags").font(theme::serif(20.0)).color(p.ink))
+                        .child(
+                            text(if edit.is_some_and(|edit| !edit.tags.is_empty()) {
+                                "click a tag to rename"
+                            } else {
+                                ""
+                            })
+                            .font(theme::mono(10.5))
+                            .color(p.muted),
+                        ),
+                );
+            // One chip per tag: the name renames that tag everywhere it is used,
+            // the × takes it off this post. Both are the same store requests the
+            // palette rows used to be.
             let mut tags = row().w_full().gap(8.0).flex_wrap();
             if let Some(edit) = edit {
                 for (index, tag) in edit.tags.iter().enumerate() {
+                    let tag_value = tag.clone();
+                    let active = renaming
+                        .as_deref()
+                        .is_some_and(|from| from.eq_ignore_ascii_case(tag));
                     tags = tags.child(
                         row()
                             .center_y()
                             .gap(6.0)
-                            .child(text(format!("#{tag}")).font(theme::mono(11.0)).color(p.ink))
+                            .child(
+                                text(format!("#{tag}"))
+                                    .key(format!("tag-chip-{index}"))
+                                    .font(theme::mono(11.0))
+                                    .color(if active { p.accent } else { p.ink })
+                                    .on_press(move |state: &mut State| {
+                                        begin_tag_rename(state, &tag_value)
+                                    }),
+                            )
                             .child(
                                 text("×")
                                     .font(theme::ui(13.0, 400.0))
@@ -8879,33 +8887,140 @@ fn overlay_view(state: &State, p: Palette) -> El {
                             ),
                     );
                 }
+                if edit.tags.is_empty() {
+                    tags = tags.child(
+                        text("no tags yet")
+                            .font(theme::ui(12.0, 400.0))
+                            .color(p.muted),
+                    );
+                }
             }
             panel = panel.child(tags);
-            panel = panel.child(
-                text_input(&state.tag_buffer, theme::ui(15.0, 400.0))
-                    .key("tag-input")
+            // The sheet shows one editing affordance at a time: the add field
+            // normally, the rename strip while a tag is being renamed.
+            if let Some(from) = renaming.as_deref() {
+                let prefix = state.tag_rename_buffer.text.trim().to_lowercase();
+                let mut strip = col()
                     .w_full()
-                    .h(34.0)
-                    .px(8.0)
+                    .gap(8.0)
+                    .padding(10.0)
                     .radius(2.0)
                     .fill(p.band)
-                    .border(1.0, p.line)
-                    .color(p.ink)
-                    .placeholder("add tag", p.muted)
-                    .single_line()
-                    .on_edit(|state: &mut State| &mut state.tag_buffer)
-                    .on_submit(|state: &mut State, _tx| add_tag(state)),
-            );
+                    .child(
+                        text(format!("rename #{from} everywhere it is used"))
+                            .font(theme::mono(10.5))
+                            .color(p.muted),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(10.0)
+                            .child(
+                                text_input(&state.tag_rename_buffer, theme::ui(15.0, 400.0))
+                                    .key("tag-rename-input")
+                                    .grow(1.0)
+                                    .h(30.0)
+                                    .px(8.0)
+                                    .radius(2.0)
+                                    .fill(p.bg)
+                                    .border(1.0, p.line)
+                                    .color(p.ink)
+                                    .placeholder("new tag name", p.muted)
+                                    .label("new tag name")
+                                    .single_line()
+                                    .on_edit(|state: &mut State| &mut state.tag_rename_buffer)
+                                    .on_submit(|state: &mut State, _tx| save_tag_rename(state)),
+                            )
+                            .child(
+                                text("cancel")
+                                    .key("tag-rename-cancel")
+                                    .font(theme::ui(12.0, 400.0))
+                                    .color(p.muted)
+                                    .on_press(|state: &mut State| cancel_tag_rename(state)),
+                            )
+                            .child(
+                                text("rename")
+                                    .font(theme::ui(12.0, 500.0))
+                                    .color(p.accent)
+                                    .on_press(|state: &mut State| save_tag_rename(state)),
+                            ),
+                    );
+                let mut suggestions = row().w_full().gap(10.0).flex_wrap();
+                let mut shown = 0;
+                for suggestion in &state.tag_suggestions {
+                    if shown >= 6 {
+                        break;
+                    }
+                    if suggestion.tag.eq_ignore_ascii_case(from) {
+                        continue;
+                    }
+                    if !prefix.is_empty() && !suggestion.tag.to_lowercase().starts_with(&prefix) {
+                        continue;
+                    }
+                    let value = suggestion.tag.clone();
+                    suggestions = suggestions.child(
+                        text(format!("#{}", suggestion.tag))
+                            .font(theme::mono(11.0))
+                            .color(p.muted)
+                            .on_press(move |state: &mut State| {
+                                state.tag_rename_buffer = TextEdit::new(value.clone());
+                                save_tag_rename(state);
+                            }),
+                    );
+                    shown += 1;
+                }
+                if shown > 0 {
+                    strip = strip.child(suggestions);
+                }
+                panel = panel.child(strip);
+            } else {
+                panel = panel.child(
+                    text_input(&state.tag_buffer, theme::ui(15.0, 400.0))
+                        .key("tag-input")
+                        .w_full()
+                        .h(34.0)
+                        .px(8.0)
+                        .radius(2.0)
+                        .fill(p.band)
+                        .border(1.0, p.line)
+                        .color(p.ink)
+                        .placeholder("add tag", p.muted)
+                        .label("add tag")
+                        .single_line()
+                        .on_edit(|state: &mut State| &mut state.tag_buffer)
+                        .on_submit(|state: &mut State, _tx| add_tag(state)),
+                );
+            }
+            panel = panel.child(el().w_full().h(1.0).fill(p.line));
+            let prune = if state.unused_tags > 0 {
+                text(format!("prune unused tags ({})", state.unused_tags))
+                    .key("tag-prune")
+                    .font(theme::ui(12.0, 400.0))
+                    .color(p.muted)
+                    .on_press(|state: &mut State| {
+                        if let Some(store) = state.store.as_ref() {
+                            store.prune_tags();
+                            state.pending_views += 1;
+                        }
+                    })
+            } else {
+                text("no unused tags")
+                    .font(theme::ui(12.0, 400.0))
+                    .color(p.muted)
+            };
             panel = panel.child(
-                row().w_full().justify_end().gap(16.0).child(
-                    text("done")
-                        .font(theme::ui(12.5, 500.0))
-                        .color(p.accent)
-                        .on_press(|state: &mut State| {
-                            state.overlay = Overlay::None;
-                            state.tag_edit = None;
-                        }),
-                ),
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(prune)
+                    .child(
+                        text("done")
+                            .font(theme::ui(12.5, 500.0))
+                            .color(p.accent)
+                            .on_press(|state: &mut State| close_tag_sheet(state)),
+                    ),
             );
             el().w_full()
                 .h_full()
