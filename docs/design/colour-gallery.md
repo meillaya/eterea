@@ -86,8 +86,9 @@ with adjacent hues and scrolling walks the spectrum. The first version cut the
 list into one contiguous run per column; that put the whole wheel on one screen
 but every screen became a quilt of five far-apart colours, and the reader could
 not tell what colour they were at. A vertical **spectrum rail** on the right
-edge answers that: it paints the wall's real hue range and its thumb follows the
-scroll; press or drag it to jump anywhere in the stream. The band reads the hue
+edge answers that: it paints the wall's real hue at each height (not a synthetic
+ramp, so the colour under the thumb is the colour of the images beside it), its
+thumb follows the scroll, and press or drag jumps anywhere in the stream. The band reads the hue
 under the thumb (swatch + degrees, or `neutral`).
 
 **Speed.** The wall's geometry (12k tiles) is built once per width, column
@@ -127,7 +128,10 @@ an archive with no analysed media shows `no saved media` and `back to feed`.
 
 **Mounting.** Only tiles within one screen above and below the viewport are
 built, keyed by media id, at their absolute rectangle; the map keeps the full
-height so the scrollbar is stable. Images are requested at twice the column
+height so the scrollbar is stable. Scrolling updates a live value, so the poll
+loop turns real movement into a commit: without that commit the wall keeps the
+tiles it mounted at the previous offset, the reader scrolls into empty space,
+and images only appear when another action forces a repaint. Images are requested at twice the column
 width and go through the ordinary media queue, so the wall never starts a
 second one.
 

@@ -414,6 +414,11 @@ pub(crate) struct State {
     /// The wall was read once in the background after boot, so opening it is
     /// instant instead of paying the 12k-row read on the click.
     gallery_preloaded: bool,
+    /// Scroll offset the wall was last committed for. Scrolling only updates a
+    /// live value, so the poll loop turns real movement into a commit: without
+    /// it the wall keeps the tiles it mounted at the previous offset and the
+    /// reader scrolls into empty space.
+    gallery_scroll_seen: std::cell::Cell<f32>,
     /// The wall's rectangles, rebuilt only when width, columns, order or the
     /// data change; scrolling, selecting and hover reuse it.
     gallery_geometry:
@@ -607,6 +612,7 @@ impl State {
             gallery_read_started: None,
             gallery_first_paint: std::cell::Cell::new(false),
             gallery_preloaded: false,
+            gallery_scroll_seen: std::cell::Cell::new(0.0),
             gallery_geometry: std::cell::RefCell::new(None),
             gallery_width: Live::new(0.0),
             gallery_viewport: Live::new([0.0, 0.0]),
@@ -2565,6 +2571,18 @@ fn poll(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     refresh_media_demand(state);
+
+    // The wall is not a virtual list: the shell mounts its tiles itself, so a
+    // scroll has to reach the view. Turn real movement into a commit here;
+    // without it the reader scrolls past the mounted window into empty space
+    // and images only appear when another action forces a repaint.
+    if state.route == Route::Gallery && !state.gallery.is_empty() {
+        let scroll = state.gallery_scroll.get();
+        if (scroll - state.gallery_scroll_seen.get()).abs() > 0.5 {
+            state.gallery_scroll_seen.set(scroll);
+            changed = true;
+        }
+    }
 
     if let Some(player) = state.video.as_mut() {
         if state
@@ -5940,9 +5958,6 @@ struct GalleryGeometry {
     height: f32,
     /// Tile tops with their hue, sorted by y: the scrubber's readout.
     hues_by_y: Vec<(f32, Option<f32>)>,
-    /// Where the neutral (chroma-less) tail starts, if there is one. The rail
-    /// paints the spectrum above it and a quiet block below.
-    neutral_top: Option<f32>,
 }
 
 /// What the cached geometry was built from. Any of these changing means the
@@ -5992,21 +6007,10 @@ fn build_gallery_geometry(state: &State) -> GalleryGeometry {
             .partial_cmp(&right.0)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let neutral_top = rects
-        .iter()
-        .filter(|rect| {
-            state
-                .gallery
-                .get(rect.index)
-                .is_some_and(|tile| tile.hue.is_none())
-        })
-        .map(|rect| rect.y)
-        .min_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
     GalleryGeometry {
         rects,
         height: bottom + GALLERY_BOTTOM,
         hues_by_y,
-        neutral_top,
     }
 }
 
@@ -6238,32 +6242,27 @@ fn gallery_hue_rail(state: &State, geometry: &std::rc::Rc<GalleryGeometry>, p: P
     } else {
         0.0
     };
-    // One canvas batch draws the whole spectrum and the thumb: 96 strips as
-    // elements would cost a render instance each on every frame.
+    // One canvas paints the spectrum and the thumb; a grid of press/drag cells
+    // on top makes the canvas seekable (a bare canvas is not a hit target).
     let mut shapes = Shape::new();
     let strips = 96;
     let strip_height = height / strips as f32;
-    // The chromatic tail is not the whole wall: neutral tiles sit after it, so
-    // the rail paints the spectrum over that fraction and a quiet band below.
-    let spectrum = geometry
-        .neutral_top
-        .map(|top| (top / geometry.height).clamp(0.0, 1.0))
-        .unwrap_or(1.0);
     let neutral = colour([0x8a, 0x88, 0x80]).alpha(0.55);
     for index in 0..strips {
-        let fraction = (index as f32 + 0.5) / strips as f32;
-        let colour = if fraction < spectrum {
-            colour_of(fraction / spectrum.max(0.001) * 360.0)
-        } else {
-            neutral
+        let band = (index as f32 + 0.5) / strips as f32;
+        // The rail shows the wall's own hue at that height, so the colour under
+        // the thumb is the colour of the images beside it.
+        let y = band * geometry.height;
+        let colour = match hue_at_scroll(geometry, y) {
+            Some(Some(hue)) => colour_of(hue),
+            _ => neutral,
         };
-        let y = index as f32 * strip_height;
         shapes = shapes.fill(
             [
-                [0.0, y],
-                [12.0, y],
-                [12.0, y + strip_height + 0.6],
-                [0.0, y + strip_height + 0.6],
+                [0.0, index as f32 * strip_height],
+                [12.0, index as f32 * strip_height],
+                [12.0, index as f32 * strip_height + strip_height + 0.6],
+                [0.0, index as f32 * strip_height + strip_height + 0.6],
             ],
             colour,
         );
@@ -6279,21 +6278,35 @@ fn gallery_hue_rail(state: &State, geometry: &std::rc::Rc<GalleryGeometry>, p: P
         ],
         p.ink,
     );
-    canvas(shapes)
-        .size(12.0, height)
-        .pin(None, Some(8.0), Some(8.0), Some(8.0))
-        .radius(2.0)
-        .clip_rounded(2.0)
-        .border(1.0, p.line)
+
+    let cells = 24usize;
+    let cell_height = height / cells as f32;
+    let mut rail = el()
+        .pin(None, Some(0.0), Some(8.0), Some(0.0))
+        .w(12.0)
         .role("slider")
         .label("hue position")
-        .on_drag(move |state: &mut State, drag: &mut Drag, tx: &mut Tx| {
-            // Seek live on every phase, release included: dragging the rail
-            // is direct manipulation of the scroll position.
-            let fraction = (drag.y / height).clamp(0.0, 1.0);
-            state.gallery_scroll.set(fraction * max_scroll);
-            tx.scroll_to_y("gallery", fraction * max_scroll);
-        })
+        .child(
+            canvas(shapes)
+                .absolute(0.0, 0.0)
+                .size(12.0, height)
+                .radius(2.0)
+                .clip_rounded(2.0)
+                .border(1.0, p.line),
+        );
+    for cell in 0..cells {
+        let start = cell as f32 * cell_height;
+        rail = rail.child(el().absolute(0.0, start).w(12.0).h(cell_height).on_drag(
+            move |state: &mut State, drag: &mut Drag, tx: &mut Tx| {
+                // Seek live while pressing or dragging; the drag's y is
+                // relative to this cell, so add the cell's own offset.
+                let fraction = ((cell as f32 * cell_height + drag.y) / height).clamp(0.0, 1.0);
+                state.gallery_scroll.set(fraction * max_scroll);
+                tx.scroll_to_y("gallery", fraction * max_scroll);
+            },
+        ));
+    }
+    rail
 }
 
 /// Empty, loading and error states for the wall.
