@@ -120,7 +120,7 @@ data is preloaded, so the route itself does no read.
 | Per-tile worker time, release-fast | **0.63 ms** median with thumbnails (0.08-3.89) vs **13.01 ms** decoding the source rendition |
 | Rapid eight-page scroll, screen ready | 0.1 ms or less with thumbnails; 155.9 ms for the hardest screen without |
 | First screen after the wall read | about 180 ms (layout and GPU upload, not decode) |
-| Warm image-filter query | 89.9 ms, 28 tiles for "a photograph of a city at night"; 12 tiles for "a book cover with a red maze" |
+| Warm image-filter query (installed release) | 75.9 ms, 28 tiles for "a photograph of a city at night"; 12 tiles for "a book cover with a red maze" |
 | First image-filter query in a process | about 1.6 s (one-time SigLIP text-tower load) |
 
 The wall does not claim a 100x on the first paint: layout and GPU upload still

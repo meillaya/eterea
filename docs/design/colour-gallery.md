@@ -129,10 +129,10 @@ hundreds of average tiles while the relative margin keeps the coherent ones.
 Type to filter live (120 ms debounce), `enter` keeps the filter and closes the
 bar, `esc` clears it; the band then shows `image: <query> ×` and the count reads
 `N of M`. The bar owns the keys like the palette, so typing cannot be lost to
-focus. Measured warm queries: 12 tiles for "a book cover with a red maze" in
-89.9 ms, 28 tiles for "a photograph of a city at night"; the first query in a
-process pays the one-time SigLIP text-tower load (about 1.6 s) behind
-`searching images…`.
+focus. Measured warm queries in the installed Nix release: 12 tiles for "a
+book cover with a red maze" in 75.9 ms, 28 tiles for "a photograph of a city at
+night"; the first query in a process pays the one-time SigLIP text-tower load
+(about 1.6 s) behind `searching images…`.
 
 **Arrows.** `↑`/`↓` page the wall by 0.85 viewport (the reader expects Down to
 scroll), while `j`/`k` keep walking the selection tile by tile and `h`/`l` cross
