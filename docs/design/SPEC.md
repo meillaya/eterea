@@ -170,7 +170,7 @@ Same column; 740px when a gallery needs it. Post, media at full size, quote, edi
 
 ### Semantic and image search
 
-A semantic build (the Nix package) adds a `semantic` chip inside the header search field and a `semantic search` palette row over the same toggle; the chip states `semantic on` while active. With it on, a text query is embedded locally and fused with the FTS5 ranking — keyword 1.0, text vectors 2.0, image vectors 1.0, RRF k = 60 — and the results page like any other query; a query that also sets a facet filter keeps the exact keyword path. Image retrieval needs the SigLIP 2 export (~394 MB) under the platform cache directory (Settings' `search model` row states whether it is installed) and an image index built with `eterea-cli media-embed --fetch`; the first query loads the 283 MB text tower, and a missing export or index silently leaves the image list empty rather than failing the feed. Image vectors live in `media_embeddings` (schema v10), keyed by media row; search reads vectors only, never the media cache. A default `cargo build` has none of this.
+A semantic build (the Nix package) adds a `semantic` chip inside the header search field and a `semantic search` palette row over the same toggle; the chip states `semantic on` while active. With it on, a text query is embedded locally and fused with the FTS5 ranking — keyword 1.0, text vectors 2.0, image vectors 1.0, RRF k = 60 — and the results page like any other query; a query that also sets a facet filter keeps the exact keyword path. Image retrieval needs the SigLIP 2 export (~394 MB) under the platform cache directory (Settings' `search model` row states whether it is installed and, when it is not, offers `install`, which runs `eterea-cli model-install`; `scripts/install-semantic-model.sh` is the same install for a terminal, pinned by SHA-256) and an image index built with `eterea-cli media-embed --fetch`; the first query loads the 283 MB text tower, and a missing export or index silently leaves the image list empty rather than failing the feed. Image vectors live in `media_embeddings` (schema v10), keyed by media row; search reads vectors only, never the media cache. A card whose image rank is strictly better than both its text ranks says `matched by image` after the handle (mono 9.5 accent). A default `cargo build` has none of this.
 
 ### Command palette
 
@@ -225,14 +225,25 @@ under the thumb: a swatch and the angle (`212°`, or `neutral`) beside the
 count.
 
 Keys: `j`/`k` down and up a column, `h`/`l` the nearest tile by centre in the
-adjacent column, `g g` first, `G` last, `Enter` opens the post with its media in
-the lightbox, `Esc` leaves, `s` cycles the order, `[`/`]` columns, `/` returns
-to the feed and opens search. Reveal keeps a 24px margin; a tile taller than the viewport aligns its
+adjacent column, `↑`/`↓` scroll the wall by 0.85 viewport, `f` opens the image
+filter bar, `g g` first, `G` last, `Enter` opens the post with its media in
+the lightbox, `Esc` leaves (or clears an active filter first), `s` cycles the
+order, `[`/`]` columns, `/` returns to the feed and opens search. Reveal keeps a 24px margin; a tile taller than the viewport aligns its
 top. The footer's status slot reads the focused tile's post, `@handle · 28 Apr
 2025`; its right side stays `keys`. Only tiles within one screen above and below
-are built; images are requested at twice the column width. States: `no saved
-media` + `back to feed`, `could not read the media index` + `retry`, and
-`loading` in the count past 400 ms.
+are built; images are requested at twice the column width and served from the
+bounded wall-thumbnail store (512px, built lazily or by
+`eterea-cli media-thumbs`). States: `no saved media` + `back to feed`, `could
+not read the media index` + `retry`, and `loading` in the count past 400 ms.
+
+The image filter is a 760px bar under the band: `image` in mono accent, the
+typed query (drawn, caret `|`), the count `N of M`, and a hint line
+(`enter keeps · esc clears`, or `searching images…`). Typing ranks the image
+vectors tile by tile (120ms debounce); a match must be within 0.03 of the best
+score and at least 0.11; `enter` closes and keeps the filter, `esc` clears and
+closes. While a filter is active the band carries `image: <query>  ×` (pressing
+it clears), the count is the filtered count, and an empty wall shows
+`no images match "<query>"` with `clear filter`.
 
 ### Offline media
 

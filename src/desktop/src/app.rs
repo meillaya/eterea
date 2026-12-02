@@ -56,6 +56,10 @@ const GALLERY_BOTTOM: f32 = 24.0;
 const GALLERY_DEFAULT_COLUMNS: usize = 5;
 const GALLERY_MIN_COLUMNS: usize = 3;
 const GALLERY_MAX_COLUMNS: usize = 8;
+/// Images the wall's image filter keeps; the wall is a visual answer, not a
+/// search result page, and 300 tiles is already far more than one screen.
+#[cfg(feature = "semantic")]
+const GALLERY_FILTER_LIMIT: usize = 300;
 /// Estimated feed-row height before the virtual list measures it, in points.
 const FEED_ROW_ESTIMATE: f32 = 420.0;
 /// Directory row heights (including the 4px rhythm) for the virtual lists.
@@ -90,6 +94,7 @@ enum Overlay {
     FilterTag,
     Trash,
     ConfirmRestore,
+    GalleryFilter,
 }
 
 struct TagEdit {
@@ -426,6 +431,8 @@ pub(crate) struct State {
     gallery_read_started: Option<std::time::Instant>,
     /// Set when a read lands; the next view logs the first paint.
     gallery_first_paint: std::cell::Cell<bool>,
+    /// Perf harness: when the current screen of tiles started loading.
+    gallery_visible_started: std::cell::Cell<Option<std::time::Instant>>,
     /// The wall was read once in the background after boot, so opening it is
     /// instant instead of paying the 12k-row read on the click.
     gallery_preloaded: bool,
@@ -453,6 +460,31 @@ pub(crate) struct State {
     /// Bookmark and media URL whose detail is loading, so a tile can open the
     /// post and its image at once.
     gallery_open: Option<(String, String)>,
+    /// The full wall, before an image filter narrows what is shown.
+    gallery_all: Vec<GalleryTile>,
+    /// Text of the wall's image filter while its bar is open.
+    gallery_filter: TextEdit,
+    /// Whether the filter bar owns the keyboard.
+    gallery_filter_open: bool,
+    /// The query the wall is currently filtered by; empty means the whole wall.
+    gallery_filter_query: String,
+    /// Media ids the current filter matched, kept so an order change can
+    /// re-cut a fresh snapshot without ranking again.
+    gallery_filter_ids: Option<Vec<i64>>,
+    /// In-flight image-filter ranking; a stale answer is dropped by id.
+    gallery_filter_request: Option<RequestId>,
+    /// The filter text last sent, so an unchanged field sends nothing.
+    gallery_filter_sent: String,
+    /// Debounce deadline for the next filter request.
+    gallery_filter_due: Option<f64>,
+    /// When the in-flight filter query was sent, for the latency log.
+    gallery_filter_started: Option<std::time::Instant>,
+    /// Running `eterea-cli model-install` child, joined when it exits.
+    #[allow(dead_code)]
+    model_install: Option<std::thread::JoinHandle<()>>,
+    /// True while the model installer child runs, for the Settings row.
+    #[allow(dead_code)]
+    model_install_running: bool,
     /// A command a view asked for (a settings button, the wall's save-view
     /// link). The poll loop runs it with the transaction it has.
     pending_command: Option<CommandItem>,
@@ -639,6 +671,7 @@ impl State {
             gallery_revision: 0,
             gallery_read_started: None,
             gallery_first_paint: std::cell::Cell::new(false),
+            gallery_visible_started: std::cell::Cell::new(None),
             gallery_preloaded: false,
             backup_list_quiet: false,
             gallery_scroll_seen: std::cell::Cell::new(0.0),
@@ -649,6 +682,17 @@ impl State {
             gallery_restore: None,
             gallery_restore_selection: None,
             gallery_open: None,
+            gallery_all: Vec::new(),
+            gallery_filter: TextEdit::new(""),
+            gallery_filter_open: false,
+            gallery_filter_query: String::new(),
+            gallery_filter_ids: None,
+            gallery_filter_request: None,
+            gallery_filter_sent: String::new(),
+            gallery_filter_due: None,
+            gallery_filter_started: None,
+            model_install: None,
+            model_install_running: false,
             pending_command: None,
             graph: None,
             graph_request: None,
@@ -1048,9 +1092,17 @@ impl State {
                 .as_deref()
                 .is_some_and(|text| !text.trim().is_empty())
         {
-            return store.semantic_feed(query);
+            let id = store.semantic_feed(query);
+            if std::env::var_os("ETEREA_SEARCH_DEBUG").is_some() {
+                eprintln!("feed: issued semantic id={id}");
+            }
+            return id;
         }
-        store.feed(query)
+        let id = store.feed(query);
+        if std::env::var_os("ETEREA_SEARCH_DEBUG").is_some() {
+            eprintln!("feed: issued plain id={id}");
+        }
+        id
     }
 
     /// Remember the route being left so the mouse back button can return to it.
@@ -1075,6 +1127,13 @@ impl State {
         let previous = self.route;
         if route != Route::Gallery {
             self.gallery_restore = None;
+            // The filter bar belongs to the wall; leaving the route closes it
+            // but keeps the filter, so returning shows the same narrowed wall.
+            if self.overlay == Overlay::GalleryFilter {
+                self.overlay = Overlay::None;
+            }
+            self.gallery_filter_open = false;
+            self.gallery_filter_due = None;
         }
         stop_video(self);
         self.route = route;
@@ -1755,10 +1814,18 @@ fn setup(state: &mut State, waker: Waker) {
         1.0,
     ));
     state.logo_light = state.logo.clone();
+    // `ETEREA_NO_THUMBS` is a measurement switch only: it makes the same run
+    // decode source renditions, so a capture can compare the two paths.
+    let thumbs = if std::env::var_os("ETEREA_NO_THUMBS").is_some() {
+        None
+    } else {
+        Some(eterea_core::media_thumbs_dir())
+    };
     state.images = ImageStore::with_cache(
         cache,
         Some(&eterea_core::media_cache_dir()),
         Some(&eterea_core::media_vault_dir()),
+        thumbs.as_deref(),
     );
     state.demo = std::env::var_os("ETEREA_DEMO").is_some();
     state.auto_media = std::env::var_os("ETEREA_HIDE_MEDIA").is_none();
@@ -2152,26 +2219,48 @@ fn media_box(width: f32, item: &model::MediaItem, count: usize, offset: usize) -
 /// The largest requested size wins; `None` (the original pixels, used when the
 /// lightbox is zoomed past the fitted size) covers every size.
 fn push_desired(
-    desired: &mut HashMap<String, (ImageKind, Option<u32>)>,
+    desired: &mut HashMap<String, (ImageKind, Option<u32>, bool)>,
     key: &str,
     kind: ImageKind,
     target: Option<u32>,
 ) {
+    push_desired_with(desired, key, kind, target, false);
+}
+
+/// Add a wall tile. The slot keeps the thumbnail request unless the same bytes
+/// are also wanted at a larger size (then the large request wins).
+fn push_wall(
+    desired: &mut HashMap<String, (ImageKind, Option<u32>, bool)>,
+    key: &str,
+    kind: ImageKind,
+    target: Option<u32>,
+) {
+    push_desired_with(desired, key, kind, target, true);
+}
+
+fn push_desired_with(
+    desired: &mut HashMap<String, (ImageKind, Option<u32>, bool)>,
+    key: &str,
+    kind: ImageKind,
+    target: Option<u32>,
+    thumb: bool,
+) {
     desired
         .entry(key.to_string())
-        .and_modify(|(queued_kind, queued_target)| {
+        .and_modify(|(queued_kind, queued_target, queued_thumb)| {
             *queued_kind = kind;
             *queued_target = match (*queued_target, target) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 _ => None,
             };
+            *queued_thumb = *queued_thumb && thumb;
         })
-        .or_insert((kind, target));
+        .or_insert((kind, target, thumb));
 }
 
 /// Add one page of media tiles at their drawn sizes.
 fn push_media_chunk(
-    desired: &mut HashMap<String, (ImageKind, Option<u32>)>,
+    desired: &mut HashMap<String, (ImageKind, Option<u32>, bool)>,
     post: &Post,
     start: usize,
     end: usize,
@@ -2199,7 +2288,7 @@ fn push_media_chunk(
 
 /// The current carousel page plus the one ahead, so paging is a cache hit.
 fn push_page_media(
-    desired: &mut HashMap<String, (ImageKind, Option<u32>)>,
+    desired: &mut HashMap<String, (ImageKind, Option<u32>, bool)>,
     post: &Post,
     width: f32,
     scale: f32,
@@ -2217,6 +2306,53 @@ fn push_page_media(
     }
 }
 
+/// Debounced image-filter request for the wall's filter bar.
+///
+/// Typing only sets the field; the poll loop waits for a short pause so one
+/// query is ranked instead of one per keystroke. `semantic` builds do the work;
+/// a plain build has no model and never opens the bar.
+#[cfg(not(feature = "semantic"))]
+fn poll_gallery_filter(_state: &mut State, _clock: f64, _tx: &mut Tx) -> bool {
+    false
+}
+
+#[cfg(feature = "semantic")]
+fn poll_gallery_filter(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
+    if !state.gallery_filter_open || state.route != Route::Gallery {
+        return false;
+    }
+    let text = state.gallery_filter.text.trim().to_string();
+    if text.is_empty() {
+        if !state.gallery_filter_query.is_empty() {
+            clear_gallery_filter(state);
+            return true;
+        }
+        state.gallery_filter_due = None;
+        return false;
+    }
+    if text == state.gallery_filter_sent {
+        return false;
+    }
+    match state.gallery_filter_due {
+        None => {
+            state.gallery_filter_due = Some(clock + 0.12);
+            tx.wake_after(Duration::from_millis(130));
+            false
+        }
+        Some(due) if clock < due => false,
+        Some(_) => {
+            let Some(store) = state.store.clone() else {
+                return false;
+            };
+            state.gallery_filter_due = None;
+            state.gallery_filter_sent = text.clone();
+            state.gallery_filter_started = Some(std::time::Instant::now());
+            state.gallery_filter_request = Some(store.image_filter(text, GALLERY_FILTER_LIMIT));
+            false
+        }
+    }
+}
+
 /// Recompute what images the visible surfaces need, and enforce the budget.
 ///
 /// This is the only place that asks the media workers for post images, so a
@@ -2224,7 +2360,7 @@ fn push_page_media(
 /// ones the current frame draws; the budget never evicts those.
 fn refresh_media_demand(state: &mut State) {
     let scale = state.scale.get().max(0.25);
-    let mut desired: HashMap<String, (ImageKind, Option<u32>)> = HashMap::new();
+    let mut desired: HashMap<String, (ImageKind, Option<u32>, bool)> = HashMap::new();
     let mut freshly_loaded: Vec<usize> = Vec::new();
     match state.route {
         Route::Gallery => {
@@ -2261,10 +2397,10 @@ fn refresh_media_demand(state: &mut State) {
                     };
                     // A wall tile is a few hundred points wide; the small
                     // rendition is what it needs, not the post's original.
-                    let thumb = eterea_logic::gallery::small_media_url(&tile.display_url);
-                    push_desired(
+                    let thumb_url = eterea_logic::gallery::small_media_url(&tile.display_url);
+                    push_wall(
                         &mut desired,
-                        &thumb,
+                        &thumb_url,
                         kind,
                         Some(round_px(rect.w * 2.0, scale)),
                     );
@@ -2426,10 +2562,14 @@ fn refresh_media_demand(state: &mut State) {
         }
     }
     let mut protected = HashSet::with_capacity(desired.len());
-    for (key, (kind, target)) in desired {
+    for (key, (kind, target, thumb)) in desired {
         protected.insert(key.clone());
         state.images.touch(&key);
-        state.images.request_display(&key, kind, target);
+        if thumb {
+            state.images.request_wall(&key, kind, target);
+        } else {
+            state.images.request_display(&key, kind, target);
+        }
     }
     for index in freshly_loaded {
         if let Some(post) = state.posts.get_mut(index) {
@@ -2623,6 +2763,15 @@ fn poll(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    if poll_gallery_filter(state, clock, tx) {
+        changed = true;
+    }
+    if poll_model_install(state, clock) {
+        changed = true;
+    }
+    if state.model_install_running {
+        tx.wake_after(Duration::from_millis(250));
+    }
     refresh_media_demand(state);
 
     // The wall is not a virtual list: the shell mounts its tiles itself, so a
@@ -2633,6 +2782,9 @@ fn poll(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
         let scroll = state.gallery_scroll.get();
         if (scroll - state.gallery_scroll_seen.get()).abs() > 0.5 {
             state.gallery_scroll_seen.set(scroll);
+            state
+                .gallery_visible_started
+                .set(Some(std::time::Instant::now()));
             changed = true;
         }
     }
@@ -2720,6 +2872,16 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             }
             state.feed_request = None;
             state.feed_pending = false;
+            if std::env::var_os("ETEREA_SEARCH_DEBUG").is_some() {
+                match &result {
+                    Ok(page) => eprintln!(
+                        "feed: id={id} out total={} items={}",
+                        page.total,
+                        page.items.len()
+                    ),
+                    Err(error) => eprintln!("feed: id={id} error={error:?}"),
+                }
+            }
             match result {
                 Ok(page) => {
                     if !state.demo
@@ -2901,8 +3063,16 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                         }
                     }
                     state.gallery_first_paint.set(true);
+                    state
+                        .gallery_visible_started
+                        .set(Some(std::time::Instant::now()));
                     state.gallery_revision = state.gallery_revision.wrapping_add(1);
                     state.gallery = snapshot.tiles;
+                    state.gallery_all = state.gallery.clone();
+                    if !state.gallery_filter_query.is_empty() && state.gallery_filter_ids.is_some()
+                    {
+                        reapply_gallery_filter(state);
+                    }
                     state.gallery_chromatic = snapshot.chromatic.min(state.gallery.len());
                     if let Some(media_id) = state.gallery_restore_selection.take() {
                         if let Some(index) = state
@@ -2919,6 +3089,37 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                 }
                 Err(error) => {
                     state.gallery_error = Some(error.message);
+                }
+            }
+        }
+        #[cfg(feature = "semantic")]
+        Response::ImageFilter { id, result } => {
+            if state.gallery_filter_request != Some(id) {
+                return;
+            }
+            state.gallery_filter_request = None;
+            match result {
+                Ok(ids) => {
+                    // Only apply when the field still holds the query that was
+                    // sent; a keystroke since then will send its own request.
+                    let current = state.gallery_filter.text.trim().to_string();
+                    if current == state.gallery_filter_sent {
+                        let elapsed = state.gallery_filter_started.take();
+                        apply_gallery_filter(state, current, ids);
+                        if std::env::var_os("ETEREA_GALLERY_PERF").is_some() {
+                            if let Some(started) = elapsed {
+                                eprintln!(
+                                    "gallery filter: {} tiles in {:.1} ms",
+                                    state.gallery.len(),
+                                    started.elapsed().as_secs_f64() * 1000.0
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    let now = clock;
+                    state.set_status(error.message, now);
                 }
             }
         }
@@ -4036,6 +4237,21 @@ fn overlay_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Enter if event.mods.primary() => save_note(state),
             _ => {}
         },
+        Overlay::GalleryFilter => match &event.key {
+            Key::Escape => close_gallery_filter(state, true),
+            Key::Enter => close_gallery_filter(state, false),
+            Key::Backspace => {
+                let mut text = state.gallery_filter.text.clone();
+                text.pop();
+                state.gallery_filter.replace_text(text);
+            }
+            Key::Text(t) => {
+                let mut text = state.gallery_filter.text.clone();
+                text.push_str(t.as_str());
+                state.gallery_filter.replace_text(text);
+            }
+            _ => {}
+        },
         Overlay::GraphSearch => match &event.key {
             Key::Escape => {
                 state.overlay = Overlay::None;
@@ -4251,12 +4467,22 @@ fn gallery_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             state.set_gallery_columns(state.gallery_columns + 1);
             true
         }
-        Key::Text(t) if t.as_str() == "j" || matches!(event.key, Key::Down) => {
+        Key::Text(t) if t.as_str() == "j" => {
             gallery_step(state, tx, GalleryStep::Down);
             true
         }
-        Key::Text(t) if t.as_str() == "k" || matches!(event.key, Key::Up) => {
+        Key::Text(t) if t.as_str() == "k" => {
             gallery_step(state, tx, GalleryStep::Up);
+            true
+        }
+        // Arrows page the wall: the reader asked for Down to scroll the page,
+        // and j/k already walk the selection tile by tile.
+        Key::Down => {
+            gallery_scroll_by(state, tx, 1.0);
+            true
+        }
+        Key::Up => {
+            gallery_scroll_by(state, tx, -1.0);
             true
         }
         Key::Text(t) if t.as_str() == "h" || matches!(event.key, Key::Left) => {
@@ -4295,8 +4521,100 @@ fn gallery_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             enter_search(state);
             true
         }
+        Key::Text(t) if t.as_str() == "f" => {
+            open_gallery_filter(state);
+            true
+        }
+        Key::Escape if !state.gallery_filter_query.is_empty() => {
+            clear_gallery_filter(state);
+            true
+        }
         _ => false,
     }
+}
+
+/// Open the wall's image filter bar, seeded with the filter in force.
+fn open_gallery_filter(state: &mut State) {
+    state.gallery_filter = TextEdit::new(state.gallery_filter_query.clone());
+    state.gallery_filter_sent = state.gallery_filter.text.trim().to_string();
+    state.gallery_filter_due = None;
+    state.gallery_filter_open = true;
+    state.overlay = Overlay::GalleryFilter;
+}
+
+/// Close the filter bar, keeping whatever filter it produced.
+fn close_gallery_filter(state: &mut State, clear: bool) {
+    if clear {
+        clear_gallery_filter(state);
+    }
+    state.gallery_filter_open = false;
+    state.gallery_filter_due = None;
+    state.overlay = Overlay::None;
+}
+
+/// Forget the image filter and show the whole wall again.
+fn clear_gallery_filter(state: &mut State) {
+    state.gallery_filter_query.clear();
+    state.gallery_filter_ids = None;
+    state.gallery_filter = TextEdit::new("");
+    state.gallery_filter_sent.clear();
+    state.gallery_filter_due = None;
+    state.gallery_filter_request = None;
+    state.gallery_filter_started = None;
+    state.gallery = state.gallery_all.clone();
+    state.gallery_selected = 0;
+    state.gallery_revision = state.gallery_revision.wrapping_add(1);
+    state.gallery_scroll.set(0.0);
+    state.gallery_scroll_seen.set(0.0);
+    state.gallery_restore = Some(0.0);
+}
+
+/// Narrow the shown wall to the images the image index matched.
+#[cfg(feature = "semantic")]
+fn apply_gallery_filter(state: &mut State, query: String, ids: Vec<i64>) {
+    let allowed: std::collections::HashSet<i64> = ids.iter().cloned().collect();
+    state.gallery = state
+        .gallery_all
+        .iter()
+        .filter(|tile| allowed.contains(&tile.media_id))
+        .cloned()
+        .collect();
+    state.gallery_filter_query = query;
+    state.gallery_filter_ids = Some(ids);
+    state.gallery_selected = 0;
+    state.gallery_revision = state.gallery_revision.wrapping_add(1);
+    state.gallery_scroll.set(0.0);
+    state.gallery_scroll_seen.set(0.0);
+    state.gallery_restore = Some(0.0);
+}
+
+/// Re-cut a fresh wall snapshot through the filter already in force.
+fn reapply_gallery_filter(state: &mut State) {
+    let Some(ids) = state.gallery_filter_ids.clone() else {
+        state.gallery.clone_from(&state.gallery_all);
+        return;
+    };
+    let allowed: std::collections::HashSet<i64> = ids.into_iter().collect();
+    state.gallery = state
+        .gallery_all
+        .iter()
+        .filter(|tile| allowed.contains(&tile.media_id))
+        .cloned()
+        .collect();
+    state.gallery_revision = state.gallery_revision.wrapping_add(1);
+}
+
+/// Scroll the wall by most of one viewport, the way a page down should.
+fn gallery_scroll_by(state: &mut State, tx: &mut Tx, direction: f32) {
+    if state.gallery.is_empty() {
+        return;
+    }
+    let geometry = gallery_geometry(state);
+    let viewport = state.gallery_viewport.get()[1].max(1.0);
+    let max_scroll = (geometry.height - viewport).max(0.0);
+    let target = (state.gallery_scroll.get() + direction * viewport * 0.85).clamp(0.0, max_scroll);
+    state.gallery_scroll.set(target);
+    tx.scroll_to_y("gallery", target);
 }
 
 fn gallery_step(state: &mut State, tx: &mut Tx, step: GalleryStep) {
@@ -6423,6 +6741,17 @@ fn thousands(value: usize) -> String {
 /// spectrum rail.
 fn gallery_view(state: &State, p: Palette) -> El {
     let started = std::time::Instant::now();
+    if std::env::var_os("ETEREA_GALLERY_PERF").is_some() {
+        if let Some(start) = state.gallery_visible_started.get() {
+            if let Some(ready) = gallery_visible_ready(state) {
+                state.gallery_visible_started.set(None);
+                eprintln!(
+                    "gallery visible ready: {ready} tiles in {:.1} ms",
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+    }
     let view = gallery_view_inner(state, p);
     if std::env::var_os("ETEREA_GALLERY_PERF").is_some() {
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
@@ -6434,6 +6763,27 @@ fn gallery_view(state: &State, p: Palette) -> El {
         }
     }
     view
+}
+
+/// How many tiles the reader can actually see right now, when every one of
+/// their images is resident (the perf harness's end-to-end ready signal).
+fn gallery_visible_ready(state: &State) -> Option<usize> {
+    let geometry = gallery_geometry(state);
+    let scroll = state.gallery_scroll.get();
+    let viewport = state.gallery_viewport.get()[1].max(1.0);
+    let mut count = 0usize;
+    for rect in &geometry.rects {
+        if !rect.intersects(scroll, scroll + viewport) {
+            continue;
+        }
+        let Some(tile) = state.gallery.get(rect.index) else {
+            continue;
+        };
+        let key = eterea_logic::gallery::small_media_url(&tile.display_url);
+        state.images.resolve(&key)?;
+        count += 1;
+    }
+    (count > 0).then_some(count)
 }
 
 fn gallery_view_inner(state: &State, p: Palette) -> El {
@@ -6449,8 +6799,10 @@ fn gallery_view_inner(state: &State, p: Palette) -> El {
     } else {
         thousands(state.gallery.len())
     };
+    let filter =
+        (!state.gallery_filter_query.is_empty()).then(|| state.gallery_filter_query.clone());
     if state.gallery.is_empty() {
-        let band = gallery_band(count, None, state.gallery_order, columns, p);
+        let band = gallery_band(count, None, filter, state.gallery_order, columns, p);
         return col()
             .w_full()
             .grow(1.0)
@@ -6462,7 +6814,7 @@ fn gallery_view_inner(state: &State, p: Palette) -> El {
     let geometry = gallery_geometry(state);
     let scroll = state.gallery_scroll.get();
     let current_hue = hue_at_scroll(&geometry, scroll);
-    let band = gallery_band(count, current_hue, state.gallery_order, columns, p);
+    let band = gallery_band(count, current_hue, filter, state.gallery_order, columns, p);
 
     let viewport_height = state.gallery_viewport.get()[1].max(1.0);
     let window_top = (scroll - viewport_height).max(0.0);
@@ -6534,10 +6886,12 @@ fn colour_of(hue: f32) -> Color {
     colour(eterea_logic::palette::hue_rgb(hue))
 }
 
-/// The route band: media count, the current hue, the order and the columns.
+/// The route band: media count, the current hue, the active image filter, the
+/// order and the columns.
 fn gallery_band(
     count: String,
     hue: Option<Option<f32>>,
+    filter: Option<String>,
     order: GalleryOrder,
     columns: usize,
     p: Palette,
@@ -6556,6 +6910,16 @@ fn gallery_band(
             .child(el().size(8.0, 8.0).radius(1.0).fill(colour(swatch)))
             .child(text(label).font(theme::mono(10.5)).color(p.muted));
     }
+    if let Some(query) = filter {
+        left = left.child(
+            text(format!("image: {query}  ×"))
+                .font(theme::mono(10.5))
+                .color(p.accent)
+                .role("button")
+                .label("clear image filter")
+                .on_press(|state: &mut State| clear_gallery_filter(state)),
+        );
+    }
     row()
         .w_full()
         .h(40.0)
@@ -6568,6 +6932,14 @@ fn gallery_band(
                 .h(24.0)
                 .gap(18.0)
                 .center_y()
+                .child(
+                    text("filter")
+                        .font(theme::mono(10.5))
+                        .color(p.muted)
+                        .role("button")
+                        .label("filter by image")
+                        .on_press(|state: &mut State| open_gallery_filter(state)),
+                )
                 .child(gallery_order_control(p, order))
                 .child(gallery_column_control(p, columns)),
         )
@@ -6654,6 +7026,32 @@ fn gallery_hue_rail(state: &State, geometry: &std::rc::Rc<GalleryGeometry>, p: P
 
 /// Empty, loading and error states for the wall.
 fn gallery_placeholder(state: &State, p: Palette) -> El {
+    if !state.gallery_filter_query.is_empty() {
+        return col()
+            .w_full()
+            .grow(1.0)
+            .justify_center()
+            .items_center()
+            .gap(10.0)
+            .child(
+                text(format!("no images match “{}”", state.gallery_filter_query))
+                    .font(theme::serif(24.0))
+                    .color(p.ink),
+            )
+            .child(
+                text("clear filter")
+                    .font(theme::ui(13.0, 400.0))
+                    .color(p.accent)
+                    .role("button")
+                    .label("clear image filter")
+                    .on_press(|state: &mut State| clear_gallery_filter(state)),
+            )
+            .child(
+                text("f describes something else")
+                    .font(theme::mono(10.5))
+                    .color(p.muted),
+            );
+    }
     if let Some(message) = state.gallery_error.clone() {
         return col()
             .w_full()
@@ -7964,6 +8362,8 @@ fn overlay_view(state: &State, p: Palette) -> El {
                 "[ ] gallery columns",
                 "h l across columns",
                 "s order",
+                "↑ ↓ scroll wall",
+                "f filter by image",
             ];
             let mut panel = col()
                 .w(320.0)
@@ -8309,6 +8709,79 @@ fn overlay_view(state: &State, p: Palette) -> El {
                         .justify_center()
                         .center_y()
                         .child(panel),
+                )
+        }
+        Overlay::GalleryFilter => {
+            let searching = state.gallery_filter_request.is_some();
+            let panel = col()
+                .w(760.0)
+                .gap(8.0)
+                .padding(14.0)
+                .fill(p.bg)
+                .border(1.0, p.line)
+                .radius(2.0)
+                .role("dialog")
+                .label("image filter")
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(text("image").font(theme::mono(10.5)).color(p.accent))
+                        .child({
+                            // Drawn, not a text widget: the wall owns the keys in
+                            // this bar, exactly like the palette and the header
+                            // search field, so typing cannot be lost to focus.
+                            let draft = state.gallery_filter.text.clone();
+                            let (shown, colour) = if draft.is_empty() {
+                                ("describe the images to keep".to_string(), p.muted)
+                            } else {
+                                (format!("{draft}|"), p.ink)
+                            };
+                            el().grow(1.0)
+                                .h(34.0)
+                                .px(8.0)
+                                .radius(2.0)
+                                .fill(p.band)
+                                .border(1.0, p.line)
+                                .center_y()
+                                .child(text(shown).font(theme::ui(15.0, 400.0)).color(colour))
+                        })
+                        .child(
+                            text(format!(
+                                "{} of {}",
+                                thousands(state.gallery.len()),
+                                thousands(state.gallery_all.len())
+                            ))
+                            .font(theme::mono(10.5))
+                            .color(p.muted),
+                        ),
+                )
+                .child(
+                    text(if cfg!(feature = "semantic") {
+                        if searching {
+                            "searching images…"
+                        } else {
+                            "enter keeps · esc clears"
+                        }
+                    } else {
+                        "image search is not in this build"
+                    })
+                    .font(theme::mono(10.5))
+                    .color(p.muted),
+                );
+            el().w_full()
+                .h_full()
+                .absolute(0.0, 0.0)
+                .on_press(|state: &mut State| close_gallery_filter(state, false))
+                .child(
+                    row()
+                        .w_full()
+                        .h_full()
+                        .items_start()
+                        .justify_center()
+                        .pt(92.0)
+                        .child(panel.on_press(|_state: &mut State| {})),
                 )
         }
         Overlay::GraphSearch => {
@@ -10088,17 +10561,57 @@ fn settings_view(state: &State, p: Palette) -> El {
         );
     }
     rows = rows.child(offline);
-    rows = rows.child(
-        row()
-            .gap(22.0)
-            .center_y()
-            .child(settings_label("search model", p))
-            .child(
-                text(image_model_status())
+    // Derived wall thumbnails: they are rebuildable from the vault, so the row
+    // only reports occupancy; it never offers a destructive clear.
+    if let Some(thumbs) = state.images.thumbs_stats() {
+        rows = rows.child(
+            row()
+                .gap(22.0)
+                .center_y()
+                .child(settings_label("wall thumbnails", p))
+                .child(
+                    text(format!(
+                        "{} images · {}",
+                        thumbs.entries,
+                        format_bytes(thumbs.bytes)
+                    ))
                     .font(theme::mono(10.5))
                     .color(p.muted),
-            ),
-    );
+                ),
+        );
+    }
+    #[allow(unused_mut)]
+    let mut model_row = row()
+        .gap(22.0)
+        .center_y()
+        .child(settings_label("search model", p))
+        .child(
+            text(image_model_status())
+                .font(theme::mono(10.5))
+                .color(p.muted),
+        );
+    #[cfg(feature = "semantic")]
+    {
+        if state.model_install_running {
+            model_row = model_row.child(
+                text("installing…")
+                    .font(theme::ui(12.0, 400.0))
+                    .color(p.muted),
+            );
+        } else if !image_model_installed() && !state.demo {
+            // The row links to the installer the docs and the script use, so a
+            // fresh machine does not need a terminal to turn image search on.
+            model_row = model_row.child(
+                text("install")
+                    .font(theme::ui(12.0, 400.0))
+                    .color(p.accent)
+                    .role("button")
+                    .label("install the search model")
+                    .on_press(|state: &mut State| start_model_install(state)),
+            );
+        }
+    }
+    rows = rows.child(model_row);
     rows = rows.child(
         row()
             .gap(22.0)
@@ -10377,6 +10890,68 @@ fn image_model_status() -> String {
 #[cfg(not(feature = "semantic"))]
 fn image_model_status() -> String {
     "not in this build".to_string()
+}
+
+/// Whether every file the image-search path needs is present.
+#[cfg(feature = "semantic")]
+fn image_model_installed() -> bool {
+    let dir = eterea_core::siglip_model::default_model_dir();
+    [
+        "text_model_int8.onnx",
+        "vision_model_int8.onnx",
+        "tokenizer.json",
+    ]
+    .iter()
+    .all(|name| dir.join(name).is_file())
+}
+
+/// Spawn the installer beside this binary (or on PATH) and let poll join it.
+#[cfg(feature = "semantic")]
+fn start_model_install(state: &mut State) {
+    if state.model_install_running {
+        return;
+    }
+    let cli = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("eterea-cli")))
+        .filter(|path| path.is_file())
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "eterea-cli".to_string());
+    state.model_install = Some(std::thread::spawn(move || {
+        let _ = std::process::Command::new(cli)
+            .arg("model-install")
+            .status();
+    }));
+    state.model_install_running = true;
+}
+
+/// Join the installer once its child exits and report the result once.
+#[cfg(feature = "semantic")]
+fn poll_model_install(state: &mut State, clock: f64) -> bool {
+    let Some(handle) = state.model_install.as_ref() else {
+        return false;
+    };
+    if !handle.is_finished() {
+        return false;
+    }
+    let handle = state.model_install.take().expect("checked above");
+    let ok = handle.join().is_ok();
+    state.model_install_running = false;
+    let installed = ok && image_model_installed();
+    state.set_status(
+        if installed {
+            "search model installed · image search is on".to_string()
+        } else {
+            "search model install failed; run eterea-cli model-install".to_string()
+        },
+        clock,
+    );
+    true
+}
+
+#[cfg(not(feature = "semantic"))]
+fn poll_model_install(_state: &mut State, _clock: f64) -> bool {
+    false
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -10869,6 +11444,16 @@ fn post_view(
                 .ml(7.0)
                 .font(theme::ui(12.0, 400.0))
                 .color(p.muted),
+        );
+    }
+    if post.matched_by_image {
+        // The quiet label the semantic design promised: this card is here
+        // because its media matched, not because its words did.
+        byline = byline.child(
+            text("matched by image")
+                .ml(9.0)
+                .font(theme::mono(9.5))
+                .color(p.accent),
         );
     }
     content = content.child(byline);
@@ -11664,10 +12249,13 @@ mod media_demand_tests {
         let mut desired = HashMap::new();
         push_desired(&mut desired, "media", ImageKind::Image, Some(720));
         push_desired(&mut desired, "media", ImageKind::Image, Some(1440));
-        assert_eq!(desired.get("media"), Some(&(ImageKind::Image, Some(1440))));
+        assert_eq!(
+            desired.get("media"),
+            Some(&(ImageKind::Image, Some(1440), false))
+        );
         // The original (None) covers every size: a zoomed lightbox keeps it.
         push_desired(&mut desired, "media", ImageKind::Image, None);
-        assert_eq!(desired.get("media"), Some(&(ImageKind::Image, None)));
+        assert_eq!(desired.get("media"), Some(&(ImageKind::Image, None, false)));
     }
 
     #[test]
@@ -11679,7 +12267,10 @@ mod media_demand_tests {
             ImageKind::Image,
             Some(round_px(LIGHTBOX_FIT, 1.0)),
         );
-        assert_eq!(desired.get("media"), Some(&(ImageKind::Image, Some(1100))));
+        assert_eq!(
+            desired.get("media"),
+            Some(&(ImageKind::Image, Some(1100), false))
+        );
     }
 
     #[test]

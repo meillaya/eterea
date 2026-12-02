@@ -43,6 +43,8 @@ struct PendingRequest {
     key: String,
     kind: ImageKind,
     target: u32,
+    /// Serve the wall thumbnail for this slot instead of the source decode.
+    thumb: bool,
 }
 
 /// A key the bounded worker queue refused; retried from `poll` when room frees.
@@ -50,6 +52,7 @@ struct DeferredRequest {
     key: String,
     kind: ImageKind,
     target: u32,
+    thumb: bool,
 }
 
 /// Which requested size a decoded slot serves.
@@ -159,7 +162,7 @@ impl ImageStore {
 
     #[allow(dead_code)]
     pub fn new(cache: ImageCache) -> Self {
-        Self::with_cache(cache, None, None)
+        Self::with_cache(cache, None, None, None)
     }
 
     /// Build the store with an optional bounded cache and optional durable
@@ -168,6 +171,7 @@ impl ImageStore {
         cache: ImageCache,
         cache_dir: Option<&Path>,
         vault_dir: Option<&Path>,
+        thumbs_dir: Option<&Path>,
     ) -> Self {
         let mut config = MediaManagerConfig::default();
         if let Some(dir) = cache_dir {
@@ -175,6 +179,9 @@ impl ImageStore {
         }
         if let Some(dir) = vault_dir {
             config = config.with_vault(dir);
+        }
+        if let Some(dir) = thumbs_dir {
+            config = config.with_thumbs(dir);
         }
         let manager = MediaManager::new(config).ok();
         Self {
@@ -270,6 +277,13 @@ impl ImageStore {
             .and_then(|manager| manager.vault_stats())
     }
 
+    /// Wall-thumbnail occupancy, `None` when the store is disabled.
+    pub fn thumbs_stats(&self) -> Option<eterea_media::ThumbStats> {
+        self.manager
+            .as_ref()
+            .and_then(|manager| manager.thumbs_stats())
+    }
+
     /// Empty the durable offline vault. The bounded cache is untouched.
     pub fn clear_vault(&mut self) -> bool {
         self.manager
@@ -313,6 +327,16 @@ impl ImageStore {
     /// that needs a larger size than a pending or resident one replaces it;
     /// a smaller one is ignored.
     pub fn request_display(&mut self, key: &str, kind: ImageKind, target: Option<u32>) {
+        self.request_slot(key, kind, target, false);
+    }
+
+    /// Ask for a wall tile: the same image, served from the bounded thumbnail
+    /// store so a grid does not decode full-size renditions.
+    pub fn request_wall(&mut self, key: &str, kind: ImageKind, target: Option<u32>) {
+        self.request_slot(key, kind, target, true);
+    }
+
+    fn request_slot(&mut self, key: &str, kind: ImageKind, target: Option<u32>, thumb: bool) {
         let wanted = target.unwrap_or(0);
         // A resident image already at a sufficient size needs no request; this
         // is also how preloaded local demo assets are served.
@@ -333,6 +357,7 @@ impl ImageStore {
                 deferred.target = wanted;
                 deferred.kind = kind;
             }
+            deferred.thumb |= thumb;
             return;
         }
         if let Some((&id, pending)) = self.pending.iter().find(|(_, queued)| queued.key == key) {
@@ -346,7 +371,7 @@ impl ImageStore {
             }
             self.pending.remove(&id);
         }
-        self.enqueue_or_defer(key, kind, wanted);
+        self.enqueue_or_defer(key, kind, wanted, thumb);
     }
 
     /// Mark `key` as needed by the current view without requesting it.
@@ -432,6 +457,7 @@ impl ImageStore {
                             key: queued.key,
                             kind: queued.kind,
                             target: queued.target,
+                            thumb: queued.thumb,
                         });
                     } else {
                         self.mark_failed(&queued.key);
@@ -447,18 +473,29 @@ impl ImageStore {
             let key = deferred.key.clone();
             let kind = deferred.kind;
             let target = deferred.target;
+            let thumb = deferred.thumb;
             let Some(manager) = self.manager.as_ref() else {
                 break;
             };
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
-            let request = eterea_media::ImageRequest::new(id, key.clone(), kind)
+            let mut request = eterea_media::ImageRequest::new(id, key.clone(), kind)
                 .with_optional_target((target != 0).then_some(target));
+            if thumb {
+                request = request.with_thumb();
+            }
             match manager.enqueue_image(request) {
                 Ok(()) => {
                     self.deferred.remove(0);
-                    self.pending
-                        .insert(id, PendingRequest { key, kind, target });
+                    self.pending.insert(
+                        id,
+                        PendingRequest {
+                            key,
+                            kind,
+                            target,
+                            thumb,
+                        },
+                    );
                 }
                 Err(MediaError::QueueFull) => break,
                 Err(_) => {
@@ -471,15 +508,18 @@ impl ImageStore {
         changed
     }
 
-    fn enqueue_or_defer(&mut self, key: &str, kind: ImageKind, target: u32) {
+    fn enqueue_or_defer(&mut self, key: &str, kind: ImageKind, target: u32, thumb: bool) {
         let Some(manager) = self.manager.as_ref() else {
             self.mark_failed(key);
             return;
         };
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        let request = eterea_media::ImageRequest::new(id, key.to_string(), kind)
+        let mut request = eterea_media::ImageRequest::new(id, key.to_string(), kind)
             .with_optional_target((target != 0).then_some(target));
+        if thumb {
+            request = request.with_thumb();
+        }
         match manager.enqueue_image(request) {
             Ok(()) => {
                 self.pending.insert(
@@ -488,6 +528,7 @@ impl ImageStore {
                         key: key.to_string(),
                         kind,
                         target,
+                        thumb,
                     },
                 );
             }
@@ -497,6 +538,7 @@ impl ImageStore {
                 key: key.to_string(),
                 kind,
                 target,
+                thumb,
             }),
             Err(_) => self.mark_failed(key),
         }

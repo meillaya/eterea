@@ -82,7 +82,7 @@
           # crate that appears both on crates.io and from a git source
           # (`tiny-skia-path` 0.11.4 comes from the Rune patch), so building its
           # vendored-deps derivation fails with a symlink permission error.
-          cargoHash = "sha256-BihxrdknSrXs2v6d8gdLSM5uWIyu43q+3o9OZz3C110=";
+          cargoHash = "sha256-PF1zxQW5DM0tSocbk8cr6gi2HVhXEAootp6S2D6MUgc=";
           nativeBuildInputs = with pkgs; [ pkg-config makeWrapper autoAddDriverRunpath ];
           buildInputs = with pkgs; [ sqlite ffmpeg openssl oniguruma ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxBuildInputs;

@@ -60,6 +60,10 @@ fn onnx(error: impl std::fmt::Display) -> Error {
 }
 
 fn session(model: &Path) -> Result<Session> {
+    let debug = std::env::var_os("ETEREA_SEARCH_DEBUG").is_some();
+    if debug {
+        eprintln!("siglip: session open {}", model.display());
+    }
     let environment = environment()?;
     let session = Session::builder(environment)
         .map_err(onnx)?
@@ -67,6 +71,9 @@ fn session(model: &Path) -> Result<Session> {
         .map_err(onnx)?
         .commit_from_file(model)
         .map_err(onnx)?;
+    if debug {
+        eprintln!("siglip: session ready");
+    }
     Ok(session)
 }
 
@@ -78,8 +85,15 @@ pub struct SiglipText {
 
 impl SiglipText {
     pub fn load(model: &Path, tokenizer: &Path) -> Result<Self> {
+        let debug = std::env::var_os("ETEREA_SEARCH_DEBUG").is_some();
+        if debug {
+            eprintln!("siglip: tokenizer load");
+        }
         let tokenizer = Tokenizer::from_file(tokenizer)
             .map_err(|error| Error::Other(format!("tokenizer: {error}")))?;
+        if debug {
+            eprintln!("siglip: tokenizer ready");
+        }
         Ok(Self {
             session: Mutex::new(session(model)?),
             tokenizer,
@@ -272,5 +286,33 @@ mod tests {
             red_score > blue_score,
             "red {red_score} should beat blue {blue_score} for {SIGLIP_MODEL_NAME}"
         );
+    }
+}
+
+#[cfg(test)]
+mod coexistence_tests {
+    use super::{default_model_dir, SiglipText};
+    use crate::semantic_model::{default_model_paths, Embedder};
+
+    /// Ignored by default: needs both installed models. Proves the app can hold
+    /// the text embedder and the SigLIP text tower in one process.
+    #[test]
+    #[ignore = "needs the EmbeddingGemma and SigLIP models"]
+    fn the_text_embedder_and_siglip_tower_load_in_one_process() {
+        let (model, tokenizer) = default_model_paths();
+        let embedder = Embedder::load(&model, &tokenizer).expect("embedder");
+        let _ = embedder.embed_query("hello").expect("embed");
+        let dir = default_model_dir();
+        let started = std::time::Instant::now();
+        let siglip = SiglipText::load(
+            &dir.join("text_model_int8.onnx"),
+            &dir.join("tokenizer.json"),
+        )
+        .expect("siglip text tower");
+        eprintln!(
+            "siglip load after embedder: {:.1} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        let _ = siglip.embed_query("a red square").expect("siglip embed");
     }
 }

@@ -36,6 +36,21 @@ pub fn media_vault_dir() -> std::path::PathBuf {
         .join("media-vault")
 }
 
+/// Directory of the derived wall thumbnails.
+///
+/// Precedence: `ETEREA_THUMBS_DIR`, then a `media-thumbs` directory beside the
+/// vault. Thumbnails are regenerable from the vault, so deleting the directory
+/// only costs one decode per image; it is never the only copy of anything.
+pub fn media_thumbs_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("ETEREA_THUMBS_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
+    media_vault_dir()
+        .parent()
+        .map(|parent| parent.join("media-thumbs"))
+        .unwrap_or_else(|| media_vault_dir().join("thumbs"))
+}
+
 /// Directory of the bounded image cache.
 ///
 /// Precedence: `ETEREA_CACHE_DIR`, then the platform cache directory. The

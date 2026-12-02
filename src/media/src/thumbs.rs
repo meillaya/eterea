@@ -1,0 +1,247 @@
+//! Wall thumbnails: one small JPEG per picture, decoded once.
+//!
+//! The colour wall shows thousands of pictures at a few hundred points. The
+//! original renditions are suited to a post detail view, not to a grid: a
+//! single 2000 px JPEG can cost tens of milliseconds to decode, and the wall
+//! needs a screenful of them at once. This store keeps the wall's working set
+//! small: the first request decodes the source, writes a bounded thumbnail,
+//! and every later request reads that file instead.
+//!
+//! Entries are derived data, not user data: a missing or corrupt thumbnail is
+//! regenerated from the source bytes (the vault usually has them), and the
+//! directory can be deleted at any time. Files are plain JPEGs keyed by a
+//! digest of the requested URL, written atomically, never evicted.
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use image::codecs::jpeg::{JpegEncoder, PixelDensity};
+use image::imageops::FilterType;
+use image::{ImageFormat, ImageReader};
+
+use crate::digest::hex_encode;
+
+/// Stable identity tag for thumbnail file names.
+const THUMB_TAG: &[u8] = b"eterea-media-thumbs-v1\0";
+/// Longest edge of a stored wall thumbnail in pixels.
+pub const THUMB_SIDE: u32 = 512;
+/// JPEG quality of a stored thumbnail.
+pub const THUMB_QUALITY: u8 = 82;
+/// File extension of one stored thumbnail.
+const THUMB_EXTENSION: &str = "jpg";
+
+/// Occupancy of one thumbnail directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThumbStats {
+    /// Stored thumbnails.
+    pub entries: usize,
+    /// Bytes on disk.
+    pub bytes: u64,
+}
+
+/// A durable, derived thumbnail store beside the archive.
+#[derive(Debug)]
+pub struct MediaThumbs {
+    root: PathBuf,
+}
+
+impl MediaThumbs {
+    /// Open (or create) the thumbnail directory.
+    pub fn open(dir: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let root = dir.into();
+        std::fs::create_dir_all(&root)?;
+        Ok(Self { root })
+    }
+
+    /// Directory this store owns.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// File of the thumbnail for one requested image URL.
+    pub fn path_for(&self, url: &str) -> PathBuf {
+        let mut hasher = crate::digest::Sha256::new();
+        hasher.update(THUMB_TAG);
+        hasher.update(url.as_bytes());
+        self.root.join(format!(
+            "{}.{THUMB_EXTENSION}",
+            hex_encode(&hasher.finish())
+        ))
+    }
+
+    /// Thumbnail bytes for `url`: read the stored file, or make and store one.
+    ///
+    /// Returns `None` when the source cannot be decoded (an animated format, a
+    /// corrupt payload) or the file cannot be written; callers then fall back to
+    /// the source bytes and nothing breaks.
+    pub fn ensure(&self, url: &str, source: &[u8]) -> Option<Vec<u8>> {
+        let path = self.path_for(url);
+        if let Ok(bytes) = std::fs::read(&path) {
+            if is_jpeg(&bytes) {
+                return Some(bytes);
+            }
+            // A truncated or foreign file is derived data: drop and rebuild.
+            let _ = std::fs::remove_file(&path);
+        }
+        let thumbnail = make_thumbnail(source)?;
+        write_atomically(&path, &thumbnail);
+        Some(thumbnail)
+    }
+
+    /// Read an existing thumbnail without generating one (for index passes).
+    pub fn get(&self, url: &str) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(self.path_for(url)).ok()?;
+        is_jpeg(&bytes).then_some(bytes)
+    }
+
+    /// Make and store one thumbnail from source bytes.
+    pub fn insert(&self, url: &str, source: &[u8]) -> Option<usize> {
+        let thumbnail = make_thumbnail(source)?;
+        let length = thumbnail.len();
+        write_atomically(&self.path_for(url), &thumbnail);
+        Some(length)
+    }
+
+    /// Occupancy, recomputed from the owned directory.
+    pub fn stats(&self) -> ThumbStats {
+        let mut stats = ThumbStats::default();
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return stats;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_file()
+                && entry.path().extension().and_then(|value| value.to_str())
+                    == Some(THUMB_EXTENSION)
+            {
+                stats.entries += 1;
+                stats.bytes = stats.bytes.saturating_add(metadata.len());
+            }
+        }
+        stats
+    }
+}
+
+/// Whether these bytes are a JPEG (a thumbnail we can serve).
+fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.len() > 4 && bytes.starts_with(&[0xff, 0xd8, 0xff])
+}
+
+/// Decode a source image and encode a bounded JPEG thumbnail.
+///
+/// Only the first frame of an animated source is used, and alpha is discarded:
+/// the wall draws pictures, not transparency. An image already smaller than
+/// [`THUMB_SIDE`] is kept at its own size rather than enlarged.
+pub fn make_thumbnail(source: &[u8]) -> Option<Vec<u8>> {
+    let reader = ImageReader::new(Cursor::new(source))
+        .with_guessed_format()
+        .ok()?;
+    let format = reader.format()?;
+    if !matches!(
+        format,
+        ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif
+    ) {
+        return None;
+    }
+    let decoded = reader.decode().ok()?;
+    let (width, height) = (decoded.width().max(1), decoded.height().max(1));
+    let scaled = if width.max(height) > THUMB_SIDE {
+        let ratio = THUMB_SIDE as f32 / width.max(height) as f32;
+        let w = ((width as f32 * ratio).round() as u32).max(1);
+        let h = ((height as f32 * ratio).round() as u32).max(1);
+        decoded.resize_exact(w, h, FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let rgb = scaled.to_rgb8();
+    let mut out = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, THUMB_QUALITY);
+    encoder.set_pixel_density(PixelDensity::default());
+    encoder
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    Some(out)
+}
+
+/// Write `bytes` to `path` through a temp file and a rename, so a concurrent
+/// reader never sees a half-written thumbnail.
+fn write_atomically(path: &Path, bytes: &[u8]) {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(
+        ".tmp-{}-{sequence}.{}",
+        std::process::id(),
+        THUMB_EXTENSION
+    ));
+    if std::fs::write(&temp, bytes).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return;
+    }
+    if std::fs::rename(&temp, path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_jpeg, make_thumbnail, MediaThumbs, THUMB_SIDE};
+
+    fn png(width: u32, height: u32, colour: [u8; 3]) -> Vec<u8> {
+        let mut image = image::RgbImage::new(width, height);
+        for pixel in image.pixels_mut() {
+            *pixel = image::Rgb(colour);
+        }
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    use crate::test_support::ScratchDir;
+    use std::io::Cursor;
+
+    #[test]
+    fn a_thumbnail_is_bounded_and_a_jpeg() {
+        let source = png(2000, 1000, [200, 30, 30]);
+        let thumb = make_thumbnail(&source).expect("thumbnail");
+        assert!(is_jpeg(&thumb));
+        let decoded = image::load_from_memory(&thumb).unwrap();
+        assert_eq!(decoded.width().max(decoded.height()), THUMB_SIDE);
+        assert!(thumb.len() < source.len() / 4);
+    }
+
+    #[test]
+    fn a_small_image_is_not_enlarged() {
+        let thumb = make_thumbnail(&png(40, 20, [10, 90, 200])).expect("thumbnail");
+        let decoded = image::load_from_memory(&thumb).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (40, 20));
+    }
+
+    #[test]
+    fn an_unreadable_source_has_no_thumbnail() {
+        assert!(make_thumbnail(b"not an image").is_none());
+    }
+
+    #[test]
+    fn ensure_reads_back_what_it_stored() {
+        let scratch = ScratchDir::new("thumbs-readback");
+        let thumbs = MediaThumbs::open(scratch.path()).unwrap();
+        let url = "https://pbs.twimg.com/media/a.jpg?name=small";
+        let first = thumbs.ensure(url, &png(800, 600, [30, 160, 90])).unwrap();
+        let second = thumbs.ensure(url, b"garbage now").unwrap();
+        assert_eq!(first, second, "the stored file wins over new source bytes");
+        assert_eq!(thumbs.stats().entries, 1);
+    }
+}

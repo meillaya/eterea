@@ -99,6 +99,45 @@ The visible screen's images are queued before the margin's prefetch, and wall
 tiles fetch the `name=small` rendition (about 22 KB against 60 KB for the
 original; the lightbox still opens the full-size image).
 
+**Thumbnails.** A grid decode should never touch a post-sized rendition. Each
+wall tile is served from a derived store beside the vault (`media-thumbs/`):
+the first request decodes the source, writes a bounded JPEG (512 px long edge,
+quality 82) and every later request reads that file. `eterea-cli media-thumbs`
+prebuilds the archive from vaulted bytes and is resumable (`--dry-run` reports
+the plan); a missing thumbnail is also generated lazily on first view, so new
+media needs no pass. Settings → media shows `wall thumbnails N images · size`.
+The store is derived data: deleting it costs one decode per image and nothing
+else.
+
+Measured on the reference archive in the `release-fast` build (30-tile window,
+two media workers): per-image worker time fell from a **13.01 ms median**
+(source decode) to **0.63 ms** (thumbnail read + decode), a 20x per-image
+speedup; a rapid eight-page scroll had every screen ready in **0.1 ms or less**
+with thumbnails, against **155.9 ms** for the hardest screen without them (the
+no-thumbnail run also failed to finish some screens before the next commit, so
+its timer reset — the visible lag). The first screen still costs about 180 ms
+after the wall read leaves layout and GPU upload: that part is not decoding.
+Building the whole wall took 12,241 thumbnails in 25.6 s (477/s, 16 cores) and
+439.1 MiB on disk (12,234 distinct files; a few URLs are shared).
+
+**Image filter.** `f` opens a bar over the wall: the text is ranked against the
+**image vectors only**, tile by tile, so a matching post cannot drag its other
+pictures in. A tile joins when its score is within 0.03 of the best tile and at
+least 0.11 (the feed's 0.10 floor plus one point): SigLIP's scores are compressed
+(related tops 0.13-0.16, unrelated 0.10-0.12), so an absolute floor alone keeps
+hundreds of average tiles while the relative margin keeps the coherent ones.
+Type to filter live (120 ms debounce), `enter` keeps the filter and closes the
+bar, `esc` clears it; the band then shows `image: <query> ×` and the count reads
+`N of M`. The bar owns the keys like the palette, so typing cannot be lost to
+focus. Measured warm queries: 12 tiles for "a book cover with a red maze" in
+89.9 ms, 28 tiles for "a photograph of a city at night"; the first query in a
+process pays the one-time SigLIP text-tower load (about 1.6 s) behind
+`searching images…`.
+
+**Arrows.** `↑`/`↓` page the wall by 0.85 viewport (the reader expects Down to
+scroll), while `j`/`k` keep walking the selection tile by tile and `h`/`l` cross
+columns.
+
 **Order.** Hue ↑ (default), hue ↓ or lightness, cycled by pressing the band's
 `order` value or `s`, persisted in `settings.json` as `gallery_order`. The hue
 orders keep the neutral section; the lightness order reads the whole archive
@@ -111,7 +150,8 @@ click a stop; `[`/`]` step). The count persists in `settings.json` as
 same screen height.
 
 **Selection.** One tile is always selected. `j`/`k` move down and up a column;
-`h`/`l` pick the nearest tile by centre in the adjacent column; `g g` first,
+`h`/`l` pick the nearest tile by centre in the adjacent column; `↑`/`↓` page the
+wall instead of moving the ring; `f` opens the image filter; `g g` first,
 `G` last; the tile is revealed with a 24 pt margin, or its top when it is taller
 than the viewport. The ring is a 2 pt accent wrapper two points outside the
 tile, drawn under it (Rune has no outline on images). The footer's status slot
@@ -133,7 +173,10 @@ loop turns real movement into a commit: without that commit the wall keeps the
 tiles it mounted at the previous offset, the reader scrolls into empty space,
 and images only appear when another action forces a repaint. Images are requested at twice the column
 width and go through the ordinary media queue, so the wall never starts a
-second one.
+second one; those requests carry the wall flag, so the worker serves the
+bounded thumbnail instead of decoding the source rendition (see
+**Thumbnails**). The stored image then draws from memory, so scrolling back over
+a screen costs no decode.
 
 The unmeasured section from the design (a `not measured` marker with a
 `measure` action that runs the pass in-app) is not implemented yet: the CLI's

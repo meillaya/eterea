@@ -214,6 +214,7 @@ impl Database {
             links,
             conversation_id: row.get("conversation_id")?,
             unavailable: row.get::<_, i32>("unavailable")? != 0,
+            matched_by_image: false,
         };
 
         // Note: tags and media are loaded separately for performance

@@ -87,6 +87,13 @@ pub struct ImageRequest {
     /// bytes: the shell's own decoder renders them at full resolution, which is
     /// what the caller wants when it will zoom past the display size.
     pub target: Option<u32>,
+    /// Serve the wall thumbnail when one is available.
+    ///
+    /// Only grid callers set this: a thumbnail is bounded to
+    /// [`crate::THUMB_SIDE`] pixels, which is right for a tile and wrong for a
+    /// post's full-size media. A thumbnail miss is generated from the source
+    /// bytes and stored, so the flag is safe on every request.
+    pub thumb: bool,
 }
 
 impl ImageRequest {
@@ -97,6 +104,7 @@ impl ImageRequest {
             url: url.into(),
             kind,
             target: None,
+            thumb: false,
         }
     }
 
@@ -110,6 +118,12 @@ impl ImageRequest {
     /// Set the display target explicitly; [`None`] keeps the original bytes.
     pub fn with_optional_target(mut self, target: Option<u32>) -> Self {
         self.target = target.map(|target| target.max(1));
+        self
+    }
+
+    /// Ask for the bounded wall thumbnail instead of the full-size bytes.
+    pub fn with_thumb(mut self) -> Self {
+        self.thumb = true;
         self
     }
 }

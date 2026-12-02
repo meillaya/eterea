@@ -89,6 +89,7 @@ mod manager;
 mod player;
 mod request;
 mod syndication;
+mod thumbs;
 mod tools;
 mod url;
 mod vault;
@@ -115,6 +116,7 @@ pub use syndication::{
     SyndicatedLink, SyndicatedMedia, SyndicatedMediaKind, SyndicatedQuote, SyndicatedTweet,
     SyndicatedVariant, SyndicationClient, SyndicationOutcome, MAX_SYNDICATION_BYTES,
 };
+pub use thumbs::{make_thumbnail, MediaThumbs, ThumbStats, THUMB_QUALITY, THUMB_SIDE};
 pub use tools::{MediaTools, ToolStatus};
 pub use url::is_allowed_media_url;
 pub use vault::{AdoptStats, MediaVault, VaultStats, VaultVerify};
@@ -122,6 +124,23 @@ pub use video::{VideoDownload, VideoJob, DEFAULT_VIDEO_BYTES};
 pub use video_cache::{
     CachedVideo, VideoCache, VideoCacheConfig, VideoCacheStats, DEFAULT_VIDEO_CACHE_BYTES,
 };
+
+/// SHA-256 of a file as lowercase hex, streamed so a large model download
+/// never has to sit in memory.
+pub fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = digest::Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(digest::hex_encode(&hasher.finish()))
+}
 
 /// Maximum bytes accepted for a single image response: 32 MiB.
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;

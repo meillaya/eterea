@@ -38,6 +38,7 @@
     "authors",
     "topics",
     "graph",
+    "gallery",
     "calendar",
     "import",
     "settings",
@@ -211,14 +212,14 @@
         "Twenty frames from one walk",
         "Carousel frame 1",
         "Carousel frame 4",
-        "‹",
+        "\u2039",
         "1/5",
-        "›"
+        "\u203a"
       ],
       "visible_expect": [
-        "‹",
+        "\u2039",
         "1/5",
-        "›"
+        "\u203a"
       ],
       "min_texts": 18,
       "nav": true
@@ -241,9 +242,9 @@
         "2/5"
       ],
       "visible_expect": [
-        "‹",
+        "\u2039",
         "2/5",
-        "›"
+        "\u203a"
       ],
       "min_texts": 18,
       "nav": true
@@ -264,13 +265,13 @@
         "j k move",
         "mouse back back",
         "mouse forward forward",
-        "u unread · r read",
+        "u unread \u00b7 r read",
         "esc"
       ],
       "visible_expect": [
         "keys",
         "mouse back back",
-        "u unread · r read"
+        "u unread \u00b7 r read"
       ],
       "min_texts": 20
     },
@@ -478,7 +479,7 @@
         "#rust",
         "#systems",
         "no unused tags",
-        "merged tag · 1 post"
+        "merged tag \u00b7 1 post"
       ],
       "visible_expect": [
         "click a tag to rename",
@@ -653,7 +654,7 @@
       ],
       "trash": [
         "2 deleted posts recoverable",
-        "› @noorhaddad",
+        "\u203a @noorhaddad",
         "restore",
         "empty",
         "enter restores, e empties, esc closes"
@@ -728,6 +729,12 @@
         "Spent the morning",
         "edit tags",
         "delete"
+      ],
+      "gallery": [
+        "no saved media",
+        "back to feed",
+        "order",
+        "columns"
       ]
     },
     "route_min_texts": {
@@ -738,7 +745,8 @@
       "calendar": 60,
       "import": 9,
       "settings": 30,
-      "detail": 18
+      "detail": 18,
+      "gallery": 12
     },
     "route_absent": {
       "feed": [

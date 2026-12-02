@@ -54,6 +54,15 @@ its own two-step clear.
   are skipped); `--adopt-cache` moves the old bounded cache in without a
   download; `--verify` re-reads and verifies every entry; `--dry-run` reports
   the plan.
+- **Wall thumbnails are derived from the vault.** `eterea-cli media-thumbs`
+  decodes each analysed media row's vaulted bytes once and writes a bounded
+  JPEG (512 px, quality 82) into `media-thumbs/` beside the vault; the wall
+  then reads those instead of post-sized sources. The pass is resumable, runs
+  on every core (12,241 thumbnails in 25.6 s, 477/s, 439.1 MiB on this
+  archive), and reports a plan with `--dry-run`. Missing thumbnails are also
+  made lazily on first view, so new media needs no pass. Settings → media
+  shows `wall thumbnails N images · size`; the directory is derived and can be
+  deleted at any time.
 
 ## Measurements
 
@@ -102,3 +111,8 @@ network is opened on a vault hit.
   very large archive can outgrow the disk, and the app then falls back to
   cache-only writes for new images rather than failing.
 - Videos, HLS and streamed audio are not in the vault.
+- Wall thumbnails are a second copy of every picture, smaller (439 MiB on this
+  archive against 3.3 GiB of sources). They are derived, not user data: no
+  import, no migration and no backup. A thumbnail of an image the vault never
+  received is impossible; the wall falls back to the ordinary fetch path and
+  makes the thumbnail on the next successful request.

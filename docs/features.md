@@ -79,10 +79,15 @@ same actions.
   and reads out the hue under the pointer. Tiles keep their real aspect ratio (recorded from the decode
   when the import carried none); five columns by default, 3-8 from the band's
   ruler or `[`/`]`, and three orders (hue up, hue down, lightness) from the
-  band or `s`, both persisted. `j k h l` move, Enter opens the post with its
+  band or `s`, both persisted. `j k h l` move, `↑ ↓` scroll by a page, `f`
+  opens an image filter that ranks the wall's own pictures (type, enter keeps,
+  esc clears; a chip shows the active query), Enter opens the post with its
   media in the lightbox, and back returns to the same scroll and selection.
+  Tiles are served from a bounded wall-thumbnail store, so a screen is ready in
+  about a millisecond instead of decoding post-sized sources.
   `eterea-cli media-index` fills the palettes from already-cached images;
-  `--fetch` opts into downloading the rest.
+  `--fetch` opts into downloading the rest, and `media-thumbs` prebuilds the
+  wall thumbnails from the vault.
 - Shows a filter bar above the feed: all, favorites, unread, media and each
   saved search as a chip, with `save view` when anything is filtered; the
   active filter is underlined and pressing it again clears it. Compose query,
@@ -114,10 +119,13 @@ same actions.
   existing names case-insensitively and rebuilding the search document.
 - Searches images by description in semantic builds: the query is embedded with
   SigLIP 2 and fused with the keyword and text-vector rankings, so a post can
-  surface by what its image shows even when no word matches. The ~394 MB export
-  is a one-time local install (the image index is built with `eterea-cli
-  media-embed --fetch`; Settings → media states whether it is installed); a
-  missing export silently skips the image list instead of breaking the feed.
+  surface by what its image shows even when no word matches, and a card whose
+  image rank beats both text ranks says `matched by image`. The ~394 MB export
+  is a one-time install: `eterea-cli model-install` (or
+  `scripts/install-semantic-model.sh`) downloads the three pinned files, and
+  Settings → `search model` offers the same install when it is missing. The
+  image index is built with `eterea-cli media-embed --fetch`; a missing export
+  silently skips the image list instead of breaking the feed.
 - Keeps images offline: every image the app fetches is stored permanently in a
   vault beside the archive, never evicted, so the feed, detail and wall still
   render without a network. The bounded cache stays a fast layer and its `clear`

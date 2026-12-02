@@ -272,6 +272,7 @@ fn bookmark_from_payload(
         quoted: payload.quoted.as_ref().and_then(map_quote),
         is_favorite: false,
         is_read: false,
+        matched_by_image: false,
         links: payload
             .links
             .iter()

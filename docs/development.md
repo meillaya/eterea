@@ -107,6 +107,12 @@ curl -L -o "$dir/onnx/model_q4.onnx_data" "$base/onnx/model_q4.onnx_data"
 curl -L -o "$dir/tokenizer.json" "$base/tokenizer.json"
 ```
 
+The image-search (SigLIP 2) export is a one-command install: `eterea-cli
+model-install` (or `bash scripts/install-semantic-model.sh`) downloads the
+three pinned files into `<cache dir>/eterea/models/siglip2-base-patch16-224-int8/`
+and verifies each SHA-256 before moving it into place. Settings → `search
+model` offers the same install when the export is missing.
+
 Fill the queue (about 25 minutes for 11.8k posts on the reference host) and
 search. `ETEREA_DB` points the CLI at a copy, matching the rest of the CLI:
 

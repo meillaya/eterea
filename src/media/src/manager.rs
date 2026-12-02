@@ -13,6 +13,7 @@ use crate::error::MediaError;
 use crate::http::HttpClient;
 use crate::image_decode;
 use crate::request::{ImageKind, ImagePayload, ImageRequest, ImageSource, MediaEvent, RequestId};
+use crate::thumbs::{MediaThumbs, ThumbStats};
 use crate::url::is_allowed_media_url;
 use crate::vault::{MediaVault, VaultStats};
 use crate::{
@@ -41,6 +42,9 @@ pub struct MediaManagerConfig {
     pub cache: Option<DiskCacheConfig>,
     /// Optional durable vault directory. `None` disables permanent storage.
     pub vault: Option<std::path::PathBuf>,
+    /// Optional wall-thumbnail directory. `None` disables thumbnails and every
+    /// request decodes its source bytes as before.
+    pub thumbs: Option<std::path::PathBuf>,
 }
 
 impl Default for MediaManagerConfig {
@@ -53,6 +57,7 @@ impl Default for MediaManagerConfig {
             timeout: HTTP_TIMEOUT,
             cache: None,
             vault: None,
+            thumbs: None,
         }
     }
 }
@@ -72,6 +77,12 @@ impl MediaManagerConfig {
     /// Keep every fetched image permanently under `dir` (the offline vault).
     pub fn with_vault(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.vault = Some(dir.into());
+        self
+    }
+
+    /// Keep bounded wall thumbnails under `dir`.
+    pub fn with_thumbs(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.thumbs = Some(dir.into());
         self
     }
 
@@ -104,6 +115,7 @@ pub struct MediaManager {
     shared: Arc<Shared>,
     cache: Option<Arc<DiskCache>>,
     vault: Option<Arc<MediaVault>>,
+    thumbs: Option<Arc<MediaThumbs>>,
     config: MediaManagerConfig,
     workers: Vec<JoinHandle<()>>,
 }
@@ -115,6 +127,7 @@ impl std::fmt::Debug for MediaManager {
             .field("pending", &self.shared.pending_count())
             .field("cache", &self.cache)
             .field("vault", &self.vault)
+            .field("thumbs", &self.thumbs)
             .finish_non_exhaustive()
     }
 }
@@ -149,6 +162,12 @@ impl MediaManager {
             Some(dir) => MediaVault::open(dir.clone()).ok().map(Arc::new),
             None => None,
         };
+        // Thumbnails are derived data: a directory that cannot be created
+        // disables them without touching image loading.
+        let thumbs = match &config.thumbs {
+            Some(dir) => MediaThumbs::open(dir.clone()).ok().map(Arc::new),
+            None => None,
+        };
         let (jobs, job_receiver) = bounded::<Job>(config.queue_bound);
         let (event_sender, events) = bounded::<MediaEvent>(config.event_bound);
         let shared = Arc::new(Shared::default());
@@ -158,8 +177,11 @@ impl MediaManager {
             let event_sender = event_sender.clone();
             let shared = Arc::clone(&shared);
             let fetcher = Arc::clone(&fetcher);
-            let cache = cache.clone();
-            let vault = vault.clone();
+            let stores = Stores {
+                cache: cache.clone(),
+                vault: vault.clone(),
+                thumbs: thumbs.clone(),
+            };
             let max_response_bytes = config.max_response_bytes;
             let handle = std::thread::Builder::new()
                 .name(format!("eterea-media-{index}"))
@@ -169,8 +191,7 @@ impl MediaManager {
                         event_sender,
                         shared,
                         fetcher,
-                        cache,
-                        vault,
+                        stores,
                         max_response_bytes,
                     );
                 })
@@ -183,6 +204,7 @@ impl MediaManager {
             shared,
             cache,
             vault,
+            thumbs,
             config,
             workers,
         })
@@ -290,6 +312,11 @@ impl MediaManager {
     /// Offline vault occupancy, or `None` when the vault is disabled (default).
     pub fn vault_stats(&self) -> Option<VaultStats> {
         self.vault.as_ref().map(|vault| vault.stats())
+    }
+
+    /// Wall-thumbnail occupancy, or `None` when thumbnails are disabled.
+    pub fn thumbs_stats(&self) -> Option<ThumbStats> {
+        self.thumbs.as_ref().map(|thumbs| thumbs.stats())
     }
 
     /// Empty the durable offline vault.
@@ -423,13 +450,19 @@ impl Fetcher for HttpsFetcher {
     }
 }
 
+/// The optional byte stores a worker reads from and writes to.
+struct Stores {
+    cache: Option<Arc<DiskCache>>,
+    vault: Option<Arc<MediaVault>>,
+    thumbs: Option<Arc<MediaThumbs>>,
+}
+
 fn worker_loop(
     jobs: Receiver<Job>,
     events: Sender<MediaEvent>,
     shared: Arc<Shared>,
     fetcher: Arc<dyn Fetcher>,
-    cache: Option<Arc<DiskCache>>,
-    vault: Option<Arc<MediaVault>>,
+    stores: Stores,
     max_response_bytes: usize,
 ) {
     while let Ok(job) = jobs.recv() {
@@ -441,13 +474,7 @@ fn worker_loop(
             shared.unregister_if_current(id, &job.cancel);
             continue;
         }
-        let outcome = load(
-            &job,
-            fetcher.as_ref(),
-            cache.as_deref(),
-            vault.as_deref(),
-            max_response_bytes,
-        );
+        let outcome = load(&job, fetcher.as_ref(), &stores, max_response_bytes);
         // Remove the id before emitting: if `cancel` won the race, the entry is
         // already gone and the late result is dropped.
         if !shared.unregister_if_current(id, &job.cancel) {
@@ -472,10 +499,10 @@ fn worker_loop(
 fn load(
     job: &Job,
     fetcher: &dyn Fetcher,
-    cache: Option<&DiskCache>,
-    vault: Option<&MediaVault>,
+    stores: &Stores,
     max_response_bytes: usize,
 ) -> Result<(ImagePayload, ImageSource), MediaError> {
+    let started = std::time::Instant::now();
     // Defense in depth: the URL was validated at enqueue, but the policy is
     // cheap and the worker is the last place before a socket is opened.
     if !is_allowed_media_url(&job.request.url) {
@@ -489,35 +516,67 @@ fn load(
     // permanent on its next view. Network bytes are written to the vault first;
     // the cache is only used when there is no vault, because keeping a second
     // copy of bytes the vault already owns wastes disk without a read win.
-    let (bytes, source) = if let Some(bytes) = vault.and_then(|vault| vault.get(&key)) {
-        (bytes, ImageSource::Vault)
-    } else if let Some(bytes) = cache.and_then(|cache| cache.get(&key)) {
-        if let Some(vault) = vault {
-            // Best effort: a failed promotion still serves the bytes.
-            vault.insert(&key, &bytes);
-        }
-        (bytes, ImageSource::DiskCache)
-    } else {
-        let bytes = fetcher.fetch(&job.request, &job.cancel, max_response_bytes)?;
-        if bytes.is_empty() {
-            return Err(MediaError::EmptyResponse);
-        }
-        let stored = vault.is_some_and(|vault| vault.insert(&key, &bytes));
-        if !stored {
-            if let Some(cache) = cache {
-                // Best effort: a cache write failure never fails a fetch.
-                cache.insert(&key, &bytes);
+    let (bytes, source) =
+        if let Some(bytes) = stores.vault.as_ref().and_then(|vault| vault.get(&key)) {
+            (bytes, ImageSource::Vault)
+        } else if let Some(bytes) = stores.cache.as_ref().and_then(|cache| cache.get(&key)) {
+            if let Some(vault) = stores.vault.as_ref() {
+                // Best effort: a failed promotion still serves the bytes.
+                vault.insert(&key, &bytes);
             }
-        }
-        (bytes, ImageSource::Network)
-    };
+            (bytes, ImageSource::DiskCache)
+        } else {
+            let bytes = fetcher.fetch(&job.request, &job.cancel, max_response_bytes)?;
+            if bytes.is_empty() {
+                return Err(MediaError::EmptyResponse);
+            }
+            let stored = stores
+                .vault
+                .as_ref()
+                .is_some_and(|vault| vault.insert(&key, &bytes));
+            if !stored {
+                if let Some(cache) = stores.cache.as_ref() {
+                    // Best effort: a cache write failure never fails a fetch.
+                    cache.insert(&key, &bytes);
+                }
+            }
+            (bytes, ImageSource::Network)
+        };
     // Decoding is the expensive part: skip it when the request was cancelled
     // while fetching, and let the resized-or-encoded decision never fail the
     // request.
     if job.cancel.load(Ordering::SeqCst) {
         return Err(MediaError::Cancelled);
     }
+    let fetched = started.elapsed();
+    // A wall request gets the bounded thumbnail: first time it is decoded from
+    // these source bytes and stored, after that it is a small file read. A
+    // failure here keeps the source and behaves exactly as before.
+    let bytes = if job.request.thumb {
+        match stores
+            .thumbs
+            .as_ref()
+            .and_then(|thumbs| thumbs.ensure(&job.request.url, &bytes))
+        {
+            Some(thumbnail) => thumbnail,
+            None => bytes,
+        }
+    } else {
+        bytes
+    };
     let payload = image_decode::payload_for_display(bytes, job.request.target);
+    if std::env::var_os("ETEREA_MEDIA_PERF").is_some() {
+        eprintln!(
+            "media: {:?} {:?} target={:?} fetch={:.2} ms total={:.2} ms bytes={} url={}",
+            source,
+            job.request.kind,
+            job.request.target,
+            fetched.as_secs_f64() * 1000.0,
+            started.elapsed().as_secs_f64() * 1000.0,
+            payload.estimated_decoded_bytes(),
+            job.request.url
+        );
+    }
     Ok((payload, source))
 }
 
@@ -1048,6 +1107,37 @@ mod tests {
         })
         .expect("manager");
         assert_eq!(manager.worker_count(), MAX_WORKERS);
+    }
+
+    #[test]
+    fn a_wall_request_serves_and_stores_a_bounded_thumbnail() {
+        let scratch = ScratchDir::new("thumbs");
+        let thumbs_dir = scratch.path().join("thumbs");
+        let source = png_bytes(1400, 700, [200, 30, 30, 255]);
+        let fetcher = FakeFetcher::new(Box::new(move |_| Ok(source.clone())));
+        let manager = manager_with(Arc::clone(&fetcher), test_config().with_thumbs(&thumbs_dir));
+        manager
+            .enqueue_image(
+                ImageRequest::new(
+                    3_u64,
+                    "https://pbs.twimg.com/media/thumbs.jpg",
+                    ImageKind::Image,
+                )
+                .with_target(96)
+                .with_thumb(),
+            )
+            .expect("enqueue wall request");
+        let ready = expect_ready(next_event(&manager));
+        match ready.payload {
+            ImagePayload::Rgba { width, height, .. } => {
+                let ratio: f32 = 1400.0 / 700.0;
+                assert_eq!(width, 96);
+                assert_eq!(height, (96.0 / ratio).round() as u32);
+            }
+            other => panic!("expected decoded RGBA for a wall tile, got {other:?}"),
+        }
+        assert_eq!(manager.thumbs_stats().expect("thumbs enabled").entries, 1);
+        assert_eq!(fetcher.calls(), 1);
     }
 
     #[test]

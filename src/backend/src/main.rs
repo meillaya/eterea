@@ -74,6 +74,9 @@ fn main() -> Result<()> {
         "media-vault" => {
             media_vault(args[2..].iter().cloned())?;
         }
+        "media-thumbs" => {
+            media_thumbs(args[2..].iter().cloned())?;
+        }
         #[cfg(feature = "semantic")]
         "embedding-index" => {
             embedding_index(args[2..].iter().cloned())?;
@@ -97,6 +100,10 @@ fn main() -> Result<()> {
         #[cfg(feature = "semantic")]
         "image-search" => {
             image_search(args[2..].iter().cloned())?;
+        }
+        #[cfg(feature = "semantic")]
+        "model-install" => {
+            model_install(args[2..].iter().cloned())?;
         }
         _ => {
             print_usage();
@@ -128,6 +135,10 @@ fn print_usage() {
     println!(
         "                                 - Durable offline image store: status, fill, verify"
     );
+    println!("  eterea-cli media-thumbs [--limit N] [--dry-run]");
+    println!(
+        "                                 - Build the wall's bounded thumbnails from the vault"
+    );
     #[cfg(feature = "semantic")]
     {
         println!("  eterea-cli embedding-index [--model PATH] [--tokenizer PATH]");
@@ -143,6 +154,8 @@ fn print_usage() {
         println!("      - Fill the image-embedding queue with SigLIP 2");
         println!("  eterea-cli image-search [--limit N] [--model-dir DIR] <text...>");
         println!("      - Rank the archive's images against a text query");
+        println!("  eterea-cli model-install [--dry-run] [--force]");
+        println!("      - Download the SigLIP 2 int8 export (394 MB) into the model cache");
     }
 }
 
@@ -439,6 +452,344 @@ fn media_vault(mut args: impl Iterator<Item = String>) -> Result<()> {
             println!("  {url}");
         }
     }
+    Ok(())
+}
+
+/// Build the colour wall's bounded thumbnails from vaulted source bytes.
+///
+/// Thumbnails are derived data: the wall can also build one lazily on first
+/// view, but a full pass makes the whole wall instant from the first frame.
+/// The pass is CPU-bound (decode, resize, encode), so it runs on every core.
+#[allow(clippy::while_let_on_iterator)] // `--limit` consumes the next value
+fn media_thumbs(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use eterea_media::{CacheKey, ImageKind, MediaThumbs, MediaVault};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let mut dry_run = false;
+    let mut limit: Option<usize> = None;
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--dry-run" => dry_run = true,
+            "--limit" => {
+                limit = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--limit needs a number"))?
+                        .parse()?,
+                )
+            }
+            other => anyhow::bail!("unknown media-thumbs argument {other}"),
+        }
+    }
+
+    let vault_dir = eterea_core::media_vault_dir();
+    let thumbs_dir = eterea_core::media_thumbs_dir();
+    let vault = MediaVault::open(&vault_dir).map_err(|error| {
+        anyhow!(
+            "failed to open the vault at {}: {error}",
+            vault_dir.display()
+        )
+    })?;
+    let thumbs = MediaThumbs::open(&thumbs_dir).map_err(|error| {
+        anyhow!(
+            "failed to open the thumbnail store at {}: {error}",
+            thumbs_dir.display()
+        )
+    })?;
+
+    let db = open_database()?;
+    let (tiles, _) = db.gallery_snapshot(eterea_core::GalleryOrder::HueAscending)?;
+    let mut wanted: Vec<(ImageKind, String)> = Vec::with_capacity(tiles.len());
+    for tile in &tiles {
+        let url = eterea_logic::gallery::small_media_url(&tile.display_url);
+        let kind = if tile.media_type == "image" {
+            ImageKind::Image
+        } else {
+            ImageKind::Poster
+        };
+        wanted.push((kind, url));
+    }
+    let wanted = match limit {
+        Some(limit) => wanted.into_iter().take(limit).collect(),
+        None => wanted,
+    };
+
+    let mut pending: Vec<(ImageKind, String)> = Vec::new();
+    let mut already = 0usize;
+    let mut no_source = 0usize;
+    for (kind, url) in &wanted {
+        if thumbs.get(url).is_some() {
+            already += 1;
+            continue;
+        }
+        if vault.get(&CacheKey::for_request(*kind, url)).is_some() {
+            pending.push((*kind, url.clone()));
+        } else {
+            no_source += 1;
+        }
+    }
+    if dry_run {
+        println!(
+            "thumbnail plan: {} to build, {} already stored, {} without vaulted source",
+            pending.len(),
+            already,
+            no_source
+        );
+        return Ok(());
+    }
+    if pending.is_empty() {
+        let stats = thumbs.stats();
+        println!(
+            "wall thumbnails are complete: {} images, {} at {}",
+            stats.entries,
+            format_bytes(stats.bytes),
+            thumbs_dir.display()
+        );
+        return Ok(());
+    }
+
+    let started = std::time::Instant::now();
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(4)
+        .clamp(1, 16);
+    let next = AtomicUsize::new(0);
+    let built = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    let built_bytes = AtomicU64::new(0);
+    let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(pending.len()) {
+            let pending = &pending;
+            let vault = &vault;
+            let thumbs = &thumbs;
+            let next = &next;
+            let built = &built;
+            let failed = &failed;
+            let built_bytes = &built_bytes;
+            let failures = &failures;
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some((kind, url)) = pending.get(index) else {
+                    break;
+                };
+                let Some(bytes) = vault.get(&CacheKey::for_request(*kind, url)) else {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                match thumbs.insert(url, &bytes) {
+                    Some(length) => {
+                        let done = built.fetch_add(1, Ordering::Relaxed) + 1;
+                        built_bytes.fetch_add(length as u64, Ordering::Relaxed);
+                        if done.is_multiple_of(500) {
+                            println!(
+                                "thumbnails {done}/{} ({:.1}/s)",
+                                pending.len(),
+                                done as f64 / started.elapsed().as_secs_f64().max(0.001)
+                            );
+                        }
+                    }
+                    None => {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut failures) = failures.lock() {
+                            if failures.len() < 5 {
+                                failures.push(url.clone());
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let built = built.into_inner();
+    let failed = failed.into_inner();
+    let stats = thumbs.stats();
+    println!(
+        "thumbnail pass: built {built} in {:.1}s ({:.1}/s, {} new), failed {failed}, skipped {already}, no vaulted source {no_source}; store now {} images, {} at {}",
+        started.elapsed().as_secs_f64(),
+        built as f64 / started.elapsed().as_secs_f64().max(0.001),
+        format_bytes(built_bytes.into_inner()),
+        stats.entries,
+        format_bytes(stats.bytes),
+        thumbs_dir.display()
+    );
+    if let Ok(failures) = failures.into_inner() {
+        if !failures.is_empty() {
+            println!("failed examples:");
+            for url in failures {
+                println!("  {url}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Files of the SigLIP 2 int8 export: name, path in the public repository,
+/// size and SHA-256, pinned from the published quantised export.
+///
+/// The repository is the same one the app was developed against; requiring the
+/// digest means a mirror or a changed upstream cannot silently install a
+/// different model under the shipped model name.
+#[cfg(feature = "semantic")]
+const SIGLIP_FILES: [(&str, &str, u64, &str); 3] = [
+    (
+        "text_model_int8.onnx",
+        "onnx/text_model_int8.onnx",
+        283_438_275,
+        "3a0603d3a00c05a80a6ded4743c16aaac7b1e62cdcc7e362e7ce418659b96400",
+    ),
+    (
+        "vision_model_int8.onnx",
+        "onnx/vision_model_int8.onnx",
+        94_553_333,
+        "0dd31785a2713f1113ef2272472165c69d580473dae38d7b47568ac587795e70",
+    ),
+    (
+        "tokenizer.json",
+        "tokenizer.json",
+        34_363_039,
+        "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
+    ),
+];
+
+#[cfg(feature = "semantic")]
+const SIGLIP_BASE_URL: &str =
+    "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/";
+
+/// Download and verify the local image-search model.
+///
+/// This is the one-command install a fresh machine needs; the app never
+/// downloads a model on its own. Files are pinned by size and SHA-256 and are
+/// only renamed into place after the digest matches.
+#[cfg(feature = "semantic")]
+fn model_install(args: impl Iterator<Item = String>) -> Result<()> {
+    use std::io::Read;
+
+    let mut dry_run = false;
+    let mut force = false;
+    for argument in args {
+        match argument.as_str() {
+            "--dry-run" => dry_run = true,
+            "--force" => force = true,
+            other => anyhow::bail!("unknown model-install argument {other}"),
+        }
+    }
+
+    let dir = std::env::var_os("ETEREA_SIGLIP_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(eterea_core::siglip_model::default_model_dir);
+
+    let mut missing = Vec::new();
+    let mut present = 0usize;
+    for (name, _, size, digest) in SIGLIP_FILES {
+        let path = dir.join(name);
+        let ok = !force
+            && std::fs::metadata(&path)
+                .map(|metadata| metadata.len() == size)
+                .unwrap_or(false)
+            && eterea_media::sha256_file(&path)
+                .map(|found| found == digest)
+                .unwrap_or(false);
+        if ok {
+            present += 1;
+        } else {
+            missing.push((name, size));
+        }
+    }
+    if missing.is_empty() {
+        println!(
+            "search model is installed: {} at {}",
+            format_bytes(SIGLIP_FILES.iter().map(|(_, _, size, _)| size).sum()),
+            dir.display()
+        );
+        return Ok(());
+    }
+    if dry_run {
+        println!(
+            "model plan: {} to download, {} already installed, at {}",
+            format_bytes(missing.iter().map(|(_, size)| *size).sum::<u64>()),
+            present,
+            dir.display()
+        );
+        for (name, size) in &missing {
+            println!("  {name} ({})", format_bytes(*size));
+        }
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| anyhow!("failed to create {}: {error}", dir.display()))?;
+    // A whole-file timeout would be wrong for a 270 MB download; the body read
+    // limit is what bounds it.
+    let agent =
+        ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(None).build());
+    let started = std::time::Instant::now();
+    let mut downloaded = 0usize;
+    for (name, relative, size, digest) in SIGLIP_FILES {
+        let path = dir.join(name);
+        if !missing.iter().any(|(missing, _)| *missing == name) {
+            continue;
+        }
+        print!("downloading {name} ({}) ... ", format_bytes(size));
+        use std::io::Write;
+        std::io::stdout().flush().ok();
+        let url = format!("{SIGLIP_BASE_URL}{relative}");
+        let response = agent
+            .get(&url)
+            .call()
+            .map_err(|error| anyhow!("failed to download {url}: {error}"))?;
+        if !(200..=299).contains(&response.status().as_u16()) {
+            anyhow::bail!("download of {name} returned HTTP {}", response.status());
+        }
+        let mut reader = response
+            .into_body()
+            .into_with_config()
+            .limit(size + 1)
+            .reader();
+        let part = dir.join(format!("{name}.part"));
+        let mut file = std::fs::File::create(&part)
+            .map_err(|error| anyhow!("failed to create {}: {error}", part.display()))?;
+        let mut written = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|error| anyhow!("failed reading {name}: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            written += read as u64;
+            if written > size {
+                let _ = std::fs::remove_file(&part);
+                anyhow::bail!("{name} is larger than the pinned size");
+            }
+            file.write_all(&buffer[..read])
+                .map_err(|error| anyhow!("failed writing {name}: {error}"))?;
+        }
+        file.sync_all().ok();
+        drop(file);
+        if written != size {
+            let _ = std::fs::remove_file(&part);
+            anyhow::bail!("{name} was {} bytes, expected {size}", written);
+        }
+        let found = eterea_media::sha256_file(&part)?;
+        if found != digest {
+            let _ = std::fs::remove_file(&part);
+            anyhow::bail!("{name} failed its SHA-256 check (got {found})");
+        }
+        std::fs::rename(&part, &path)
+            .map_err(|error| anyhow!("failed to install {name}: {error}"))?;
+        println!("ok");
+        downloaded += 1;
+    }
+    let total: u64 = SIGLIP_FILES.iter().map(|(_, _, size, _)| size).sum();
+    println!(
+        "installed search model: {} files, {} in {:.1}s at {}",
+        downloaded,
+        format_bytes(total),
+        started.elapsed().as_secs_f64(),
+        dir.display()
+    );
     Ok(())
 }
 

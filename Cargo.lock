@@ -1130,6 +1130,7 @@ dependencies = [
  "tokenizers",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "uuid",
  "zip",
 ]

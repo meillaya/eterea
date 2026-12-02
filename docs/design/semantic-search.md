@@ -256,6 +256,43 @@ floor trims the tail (3 of 72 plausible top-9 hits and 9 of 36 unrelated ones)
 without cutting a good top result; the 1.0 RRF weight, not the floor, is what
 keeps image-only evidence below text matches.
 
+### Matched by image
+
+A card says `matched by image` (mono 9.5, accent, after the handle) when the
+image ranking puts the post **ahead of both text rankings**: its image rank is
+strictly better than its text-vector rank and its keyword rank, or those lists
+do not contain it at all. A post the text sides also place higher stays a text
+match even when the image list contains it, and a post the image list does not
+rank gets no label. The header-byline position keeps it quiet: it is provenance,
+not a badge.
+
+Measured on the live archive: "a book cover with a red maze" labels 3 of its
+48-item page (image rank 7 vs text rank 124, image 43 vs text 141, …) and
+"a painting of a woman in blue" labels 6 (image rank 2 vs text 16 first); the
+screenshot proof is the @mazaratus "Daily artwork" card, a blue portrait the
+text did not rank. Queries where the text towers are strong ("a photograph of a
+city at night", "a typography poster") label nothing, which is the honest
+answer: those cards are text matches too. The rule lives in `semantic_page`
+next to the fusion, and the `image_only_scan` ignored test prints the page's
+ranks for a real archive.
+
+### Installing the export
+
+`eterea-cli model-install` downloads the three pinned files from the public
+ONNX export (`onnx-community/siglip2-base-patch16-224-ONNX`), checks each
+against its SHA-256 and size, and only then renames it into the model cache.
+`scripts/install-semantic-model.sh` is the thin wrapper for a fresh machine
+(`eterea-cli` from PATH or the repo build; `--dry-run` shows the plan,
+`--force` re-downloads). Settings → `search model` grows a pressable `install`
+when the export is missing and `installing…` while the child runs; completion
+reports `search model installed · image search is on`. The app never downloads
+a model on its own.
+
+Measured: a fresh directory installed 3 files, 393.3 MiB, in 32.6 s (the
+network, not the CPU, is the bound); every digest matched the installed copy.
+`ETEREA_SIGLIP_DIR` overrides the destination for both the installer and the
+app.
+
 ### Tag suggestions and the hashtag bridge
 
 The tag sheet asks the archive for suggestions for the post it edits: body
@@ -285,9 +322,11 @@ deterministic and additive: it never removes a tag.
 - int4 text quality on this archive is measured only qualitatively (ten probe
   queries); the archive's own recall should be checked before the quantization is
   treated as final.
-- Image retrieval now has a measured 0.10 floor, but the feed does not yet say
-  when a card matched only by its image: add a quiet "matched by image" label
-  (and a similarity readout behind a debug setting) next.
+- The `matched by image` rule is dominance, not the older "only in the image
+  list" test: on this archive the text towers place nearly every strong image
+  hit somewhere in their top 200, so the strict test labelled almost nothing.
+  The wall filter uses the image list alone and is calibrated on a handful of
+  queries; a wider query set should confirm its relative 0.03 margin.
 - The tag-suggestion window is calibrated on 65 sampled posts (relative 0.05,
   absolute 0.70); a few hundred samples should confirm it, and a post with a
   tight cluster should suggest more tags than one with none.

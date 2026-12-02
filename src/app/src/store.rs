@@ -165,6 +165,13 @@ pub enum Command {
     AuthorPage(DirectoryPageRequest),
     TopicPage(DirectoryPageRequest),
     Gallery(GalleryOrder),
+    /// Image-only ranking for the wall's filter bar. Only compiled with the
+    /// `semantic` feature, like the model it needs.
+    #[cfg(feature = "semantic")]
+    ImageFilter {
+        text: String,
+        limit: usize,
+    },
     HistoryList(HistoryListRequest),
     HistoryDetail(i64),
     UndoLatest,
@@ -357,6 +364,12 @@ pub enum Response {
         id: RequestId,
         result: Result<GallerySnapshot, StoreError>,
     },
+    /// Media ids whose pictures matched the wall filter, best first.
+    #[cfg(feature = "semantic")]
+    ImageFilter {
+        id: RequestId,
+        result: Result<Vec<i64>, StoreError>,
+    },
     HistoryList {
         id: RequestId,
         result: Result<HistoryPage, StoreError>,
@@ -435,6 +448,8 @@ impl Response {
             | Self::Export { id, .. }
             | Self::TagColors { id, .. }
             | Self::SetTagColor { id, .. } => *id,
+            #[cfg(feature = "semantic")]
+            Self::ImageFilter { id, .. } => *id,
         }
     }
 }
@@ -781,6 +796,15 @@ impl StoreHandle {
         self.issue(Command::Gallery(order))
     }
 
+    /// Rank posts by their images for the wall filter (semantic builds).
+    #[cfg(feature = "semantic")]
+    pub fn image_filter(&self, text: impl Into<String>, limit: usize) -> RequestId {
+        self.issue(Command::ImageFilter {
+            text: text.into(),
+            limit,
+        })
+    }
+
     pub fn history_list(&self, request: HistoryListRequest) -> RequestId {
         self.issue(Command::HistoryList(request))
     }
@@ -853,10 +877,23 @@ fn dispatch(services: &mut AppServices, request: Request) -> Response {
             result: services.query_bookmarks(&query).map_err(StoreError::from),
         },
         #[cfg(feature = "semantic")]
-        Command::SemanticFeed(query) => Response::Feed {
-            id,
-            result: services.semantic_page(&query).map_err(StoreError::from),
-        },
+        Command::SemanticFeed(query) => {
+            let debug = std::env::var_os("ETEREA_SEARCH_DEBUG").is_some();
+            if debug {
+                eprintln!("store: semantic start id={id}");
+            }
+            let started = std::time::Instant::now();
+            let result = services.semantic_page(&query).map_err(StoreError::from);
+            if debug {
+                eprintln!(
+                    "store: semantic done id={id} in {:.1} ms ok={} total={:?}",
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    result.is_ok(),
+                    result.as_ref().map(|page| page.total).ok()
+                );
+            }
+            Response::Feed { id, result }
+        }
         Command::Thread(bookmark_id) => Response::Thread {
             id,
             result: services
@@ -1097,6 +1134,13 @@ fn dispatch(services: &mut AppServices, request: Request) -> Response {
         Command::Gallery(order) => Response::Gallery {
             id,
             result: services.gallery(order).map_err(StoreError::from),
+        },
+        #[cfg(feature = "semantic")]
+        Command::ImageFilter { text, limit } => Response::ImageFilter {
+            id,
+            result: services
+                .image_filter_ids(&text, limit)
+                .map_err(StoreError::from),
         },
         Command::HistoryList(request) => Response::HistoryList {
             id,

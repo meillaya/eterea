@@ -116,11 +116,19 @@ data is preloaded, so the route itself does no read.
 | Frame CPU, headless release-fast | p50 7.7 ms, p95 10.6 ms at 60 fps |
 | Wall image bytes | `name=small` rendition, 22.6 KB vs 60.5 KB original (2.7x) |
 | Visible-screen image queueing | visible-screen tiles requested before the margin's prefetch |
+| Wall thumbnail pass (12,241 tiles, 16 cores) | 25.6 s (477 tiles/s), 439.1 MiB on disk |
+| Per-tile worker time, release-fast | **0.63 ms** median with thumbnails (0.08-3.89) vs **13.01 ms** decoding the source rendition |
+| Rapid eight-page scroll, screen ready | 0.1 ms or less with thumbnails; 155.9 ms for the hardest screen without |
+| First screen after the wall read | about 180 ms (layout and GPU upload, not decode) |
+| Warm image-filter query | 89.9 ms, 28 tiles for "a photograph of a city at night"; 12 tiles for "a book cover with a red maze" |
+| First image-filter query in a process | about 1.6 s (one-time SigLIP text-tower load) |
 
-The wall does not claim a 100x. The costs that were structural are gone: no
-per-commit 12k-tile layout, no read on the click, and no full-size downloads
-for tiles a few hundred points wide. What remains is network-bound image
-loading, bounded by the media cache and the small rendition.
+The wall does not claim a 100x on the first paint: layout and GPU upload still
+cost about 180 ms for the first screen. The structural costs are gone, though:
+no per-commit 12k-tile layout, no read on the click, no post-sized decode for a
+tile a few hundred points wide, and a fast scroll no longer outruns the
+decoder. The wall thumbnails are the trade: 439 MiB of derived JPEG on this
+archive, rebuildable from the vault and listed in Settings.
 
 ## Cargo build space
 

@@ -69,6 +69,13 @@ pub struct Bookmark {
     /// True when a network check reported the post (or its author) gone.
     #[serde(default)]
     pub unavailable: bool,
+
+    /// Transient search provenance: the post was found only by its image
+    /// vectors, not by a keyword or text-vector match. Never stored and never
+    /// exported; the semantic search path sets it on the page it returns so
+    /// the card can say why it is there.
+    #[serde(skip)]
+    pub matched_by_image: bool,
 }
 
 /// Author information (denormalized for speed)
@@ -109,6 +116,7 @@ impl Bookmark {
             links: Vec::new(),
             conversation_id: None,
             unavailable: false,
+            matched_by_image: false,
         }
     }
 

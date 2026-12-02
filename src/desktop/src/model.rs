@@ -48,6 +48,8 @@ pub struct Post {
     pub favorite: bool,
     /// Network check reported the tweet or its author gone.
     pub unavailable: bool,
+    /// This row was ranked from the image vectors alone (semantic search).
+    pub matched_by_image: bool,
     pub media_loaded: bool,
     pub media_page: usize,
 }
@@ -80,6 +82,7 @@ impl Post {
             media: bookmark.media.iter().filter_map(media_item).collect(),
             favorite: bookmark.is_favorite,
             unavailable: bookmark.unavailable,
+            matched_by_image: bookmark.matched_by_image,
             media_loaded: false,
             media_page: 0,
         }
@@ -240,6 +243,7 @@ pub fn demo_posts() -> Vec<Post> {
             media,
             favorite: spec.favorite,
             unavailable: false,
+            matched_by_image: false,
             media_loaded: spec.loaded,
             media_page: 0,
         });

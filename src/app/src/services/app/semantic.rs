@@ -48,6 +48,8 @@ pub(super) struct VectorCache {
 /// it. A scan ranks media first and then collapses to one entry per post.
 pub(super) struct MediaVectorCache {
     fingerprint: (i64, i64),
+    /// Media row each vector belongs to, for tile-level filtering.
+    media_ids: Vec<i64>,
     bookmarks: Vec<String>,
     data: Vec<f32>,
     dim: usize,
@@ -141,17 +143,20 @@ impl AppServices {
                 .load_media_embeddings(SIGLIP_MODEL_NAME)
                 .context("failed to load image vectors")?;
             let dim = loaded.first().map_or(0, |row| row.vector.len());
+            let mut media_ids = Vec::with_capacity(loaded.len());
             let mut bookmarks = Vec::with_capacity(loaded.len());
             let mut data = Vec::with_capacity(loaded.len() * dim);
             for row in loaded {
                 if row.vector.len() != dim {
                     continue;
                 }
+                media_ids.push(row.media_id);
                 bookmarks.push(row.bookmark_id);
                 data.extend_from_slice(&row.vector);
             }
             *guard = Some(MediaVectorCache {
                 fingerprint,
+                media_ids,
                 bookmarks,
                 data,
                 dim,
@@ -197,6 +202,63 @@ impl AppServices {
             if !cache.bookmarks[index].is_empty() && seen.insert(cache.bookmarks[index].clone()) {
                 ids.push(cache.bookmarks[index].clone());
                 if ids.len() >= HYBRID_CANDIDATES {
+                    break;
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Media rows whose pictures match `text`, for the wall filter.
+    ///
+    /// Tile-level on purpose: the wall is a wall of images, so a matching post
+    /// must not drag its other pictures in. The cutoff is relative to the top
+    /// match, because SigLIP's scores are compressed on this corpus (related
+    /// tops land at 0.13-0.16 and unrelated ones at 0.10-0.12): an absolute
+    /// floor alone would keep hundreds of merely average tiles. The margin
+    /// keeps a tight set around the best picture while still letting a broad
+    /// query return everything in its score band.
+    pub(crate) fn image_filter_ids(&self, text: &str, limit: usize) -> Result<Vec<i64>> {
+        const FILTER_MARGIN: f32 = 0.03;
+        let text = text.trim();
+        if text.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let vector = {
+            let Some(guard) = self.siglip()? else {
+                return Ok(Vec::new());
+            };
+            let Some(model) = guard.as_ref() else {
+                return Ok(Vec::new());
+            };
+            model.embed_query(text)?
+        };
+        let cache = self.media_vector_cache()?;
+        let Some(cache) = cache.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if cache.dim == 0 || cache.data.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ranked = rank_rows(
+            &cache.data,
+            cache.dim,
+            &vector,
+            HYBRID_CANDIDATES.saturating_mul(4),
+        );
+        let Some((_, top)) = ranked.first() else {
+            return Ok(Vec::new());
+        };
+        let cutoff = (top - FILTER_MARGIN).max(IMAGE_MIN_SIMILARITY + 0.01);
+        let mut ids = Vec::new();
+        for (index, score) in ranked {
+            if score < cutoff {
+                break;
+            }
+            let media_id = cache.media_ids[index];
+            if media_id > 0 {
+                ids.push(media_id);
+                if ids.len() >= limit {
                     break;
                 }
             }
@@ -334,13 +396,23 @@ impl AppServices {
             return self.query_bookmarks(query);
         }
 
+        let debug = std::env::var_os("ETEREA_SEARCH_DEBUG").is_some();
+        if debug {
+            eprintln!("semantic: embedder load");
+        }
         let vector = {
             let guard = self.embedder()?;
+            if debug {
+                eprintln!("semantic: embedder ready");
+            }
             let embedder = guard
                 .as_ref()
                 .ok_or_else(|| anyhow!("semantic embedder unavailable"))?;
             embedder.embed_query(text)?
         };
+        if debug {
+            eprintln!("semantic: query embedded");
+        }
 
         let (keyword, semantic) = {
             let cache = self.vector_cache()?;
@@ -361,7 +433,13 @@ impl AppServices {
         // The image ranking is the third list: a post whose media matches the
         // query joins the same fusion. A missing model or an unindexed archive
         // contributes nothing and leaves the two-sided ranking intact.
+        if debug {
+            eprintln!("semantic: ranking images");
+        }
         let images = self.image_ids(text).unwrap_or_default();
+        if debug {
+            eprintln!("semantic: images ranked {}", images.len());
+        }
         let wanted = query.offset.saturating_add(query.limit);
         let fused = reciprocal_rank_fusion_many(
             &[
@@ -379,10 +457,22 @@ impl AppServices {
             .take(query.limit)
             .map(|(id, _)| id)
             .collect();
-        let items = self
+        let mut items = self
             .db
             .bookmarks_by_ids(&page_ids)
             .context("failed to load hybrid results")?;
+        // Which page entries rank ahead of both text lists: the image list is
+        // the strongest evidence the card has, so it says so. A post the text
+        // lists also place higher is a text match, not an image one, even when
+        // the image list contains it somewhere.
+        let rank = |list: &[String], id: &str| list.iter().position(|candidate| candidate == id);
+        for item in &mut items {
+            if let Some(image) = rank(&images, &item.id) {
+                let ahead_of = |other: Option<usize>| other.is_none_or(|other| image < other);
+                item.matched_by_image =
+                    ahead_of(rank(&keyword, &item.id)) && ahead_of(rank(&semantic, &item.id));
+            }
+        }
         Ok(BookmarkPage::new(items, total, query.offset, query.limit))
     }
 }
@@ -561,6 +651,10 @@ mod cache_tests {
             .unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.items[0].id, image_post.id);
+        assert!(
+            page.items[0].matched_by_image,
+            "the card must know its only evidence was the picture"
+        );
     }
 
     /// Ignored by default: needs the model and a copy of an archive that
@@ -658,5 +752,98 @@ mod cache_tests {
         summarize("rank 1", &mut first);
         summarize("rank 8", &mut eighth);
         summarize(&format!("rank {NEIGHBOURS_TAKEN}"), &mut thirty_second);
+    }
+}
+
+#[cfg(test)]
+mod image_only_scan {
+    use super::*;
+
+    /// Ignored by default: shows, on a real archive, where the page's top
+    /// results come from. Run with
+    /// `ETEREA_SCAN_DB=path/to/bookmarks.db cargo test -p eterea-app
+    /// --features semantic report_image_only_queries -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a real archive and both installed models"]
+    fn report_image_only_queries() {
+        let Some(path) = std::env::var_os("ETEREA_SCAN_DB") else {
+            return;
+        };
+        let services = AppServices::open(std::path::Path::new(&path)).expect("archive");
+        let queries = [
+            "a photograph of a city at night",
+            "a book cover with a red maze",
+            "a mushroom",
+            "a typography poster",
+            "a screenshot of code with green text",
+            "a photo of a mushroom on the forest floor",
+            "a poster with big red letters",
+            "a painting of a woman in blue",
+            "a photograph of a cat",
+            "a diagram",
+        ];
+        for query in queries {
+            let images = services.image_ids(query).unwrap_or_default();
+            let keyword = services
+                .db
+                .keyword_ids(query, HYBRID_CANDIDATES)
+                .unwrap_or_default();
+            let vector = {
+                let guard = services.embedder().expect("embedder guard");
+                guard
+                    .as_ref()
+                    .expect("embedder")
+                    .embed_query(query)
+                    .expect("query embedding")
+            };
+            let semantic: Vec<String> = {
+                let cache = services.vector_cache().expect("vector cache");
+                let cache = cache.as_ref().expect("vectors");
+                rank_rows(&cache.data, cache.dim, &vector, HYBRID_CANDIDATES)
+                    .into_iter()
+                    .map(|(index, _)| cache.ids[index].clone())
+                    .collect()
+            };
+            let page = services
+                .semantic_page(&BookmarkQuery {
+                    query: Some(query.to_string()),
+                    limit: 48,
+                    ..BookmarkQuery::default()
+                })
+                .expect("page");
+            let rank =
+                |list: &[String], id: &str| list.iter().position(|candidate| candidate == id);
+            let mut dominant = 0usize;
+            let mut examples = Vec::new();
+            for item in &page.items {
+                let image = rank(&images, &item.id);
+                let text = rank(&semantic, &item.id);
+                let keyword_rank = rank(&keyword, &item.id);
+                let Some(image) = image else {
+                    continue;
+                };
+                let ahead = |other: Option<usize>| other.is_none_or(|other| image < other);
+                if ahead(text) && ahead(keyword_rank) {
+                    dominant += 1;
+                    if examples.len() < 3 {
+                        examples.push(format!(
+                            "i{} t{} k{} {} {}",
+                            image + 1,
+                            text.map(|v| v as i64 + 1).unwrap_or(0),
+                            keyword_rank.map(|v| v as i64 + 1).unwrap_or(0),
+                            item.author_handle,
+                            item.content.chars().take(30).collect::<String>()
+                        ));
+                    }
+                }
+            }
+            eprintln!(
+                "{query}: keyword={} text={} images={} page={} image-ahead={dominant} {examples:?}",
+                keyword.len(),
+                semantic.len(),
+                images.len(),
+                page.items.len()
+            );
+        }
     }
 }
