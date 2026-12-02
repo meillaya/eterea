@@ -83,9 +83,16 @@ same actions.
   media in the lightbox, and back returns to the same scroll and selection.
   `eterea-cli media-index` fills the palettes from already-cached images;
   `--fetch` opts into downloading the rest.
-- Keeps filters as reusable saved searches: compose query, tags, author, date,
-  read/favorite and media facets into one predicate, save it under a name, and
-  remove facets from the chip line; `add tag filter` composes tags.
+- Shows a filter bar above the feed: all, favorites, unread, media and each
+  saved search as a chip, with `save view` when anything is filtered; the
+  active filter is underlined and pressing it again clears it. Compose query,
+  tags, author, date, read/favorite and media facets into one predicate, save
+  it under a name, and remove individual facets from the chip line.
+- Groups settings into appearance, archive, maintenance, media and about:
+  backup now/list/restore, export, trash (open, restore last deleted, empty),
+  integrity check, reload, cache, repair media and availability check are all
+  mouse-reachable buttons, with the palette as a shortcut over the same
+  commands.
 - Flags posts that X reports as gone: a quiet “no longer available on x” line in
   the feed and detail (with an explanation that the tweet was deleted, protected
   or its account no longer exists). The opt-in `check availability` pass fills

@@ -137,6 +137,13 @@ No visual/multi-select mode. One selected post at a time.
 
 ### Feed
 
+Filter bar: one row above the list, centered on the 720px column — `all`,
+`favorites`, `unread`, `media`, then each saved search by name, then `edit`
+when any exist. The active filter is ink with a 1px accent underline; pressing
+an active preset clears it, pressing another applies it. A filtered view adds
+`save view` at the end, which opens the save-search overlay. The palette's
+favorites/unread/saved-search commands are shortcuts to the same requests.
+
 Post: rail (date, time, favorite pin, actions), byline (30px avatar, name, handle), text, media, quote. No card, no border, no shadow. Links are accent text underlined on hover. Hashtags and mentions are links to filtered views. Emoji render in color. CJK and RTL follow the font fallback.
 
 Threads: when the source carried a conversation id (X API v2 `conversation_id`), detail lists every saved post of that conversation oldest first — the opened post renders fully, the rest as compact byline+text rows — under a mono `thread · n posts` label. Without thread ids the detail stays a single post. Existing archives imported from text-only CSVs carry no conversation ids, so threads appear only for X API v2/archive JSON imports that included `conversation_id`; backfilling ids for older archives needs the official API with a user token (not implemented) — the local-first embed endpoint does not expose reply/conversation ids.
@@ -267,13 +274,21 @@ Route, not a modal. 720px column. Source band with `drop files or choose them`, 
 
 ### Settings
 
-Reachable by `,`, `Ctrl/Cmd-,`, palette, or the header's settings item. 720px column, grouped rows with 1px `line` separators only between groups:
-- appearance: theme (system, light, dark), text size (regular, larger, largest)
-- motion: system, reduced
-- media: avatars, automatic/on-demand post media, image and video cache stats and clear
-- motion: system or reduced
-- library: database path (read-only), post count, author count, tag count
-- about: version, source link
+Reachable by `,`, `Ctrl/Cmd-,`, palette, or the header's settings item. 720px
+column, scrolling, grouped into labelled sections with a 1px `line` running to
+the right edge:
+- appearance: theme (system, light, dark), avatars, automatic/on-demand post
+  media, motion (system, reduced), text size (regular, larger, largest)
+- archive: post/author/tag counts, database path (read-only), backups (count,
+  `backup now`, `list`, `restore`), `export`, `trash` (`open`, `restore last
+  deleted`, `empty`)
+- maintenance: `integrity` (`check`), `reload the view`
+- media: cache stats and `clear`, repair (`missing media`, `check availability`,
+  `cancel` while running), tools (ffmpeg/ffplay status)
+- about: source link, version
+
+Every action here is the same command the palette exposes; the palette is an
+accelerator, not the only entrance.
 
 Settings persist in `settings.json`, not SQLite. No paragraphs explaining obvious controls.
 

@@ -414,6 +414,9 @@ pub(crate) struct State {
     /// The wall was read once in the background after boot, so opening it is
     /// instant instead of paying the 12k-row read on the click.
     gallery_preloaded: bool,
+    /// The next backup list answers a quiet settings read rather than an
+    /// explicit action, so it does not put a timestamped line in the status.
+    backup_list_quiet: bool,
     /// Scroll offset the wall was last committed for. Scrolling only updates a
     /// live value, so the poll loop turns real movement into a commit: without
     /// it the wall keeps the tiles it mounted at the previous offset and the
@@ -435,6 +438,9 @@ pub(crate) struct State {
     /// Bookmark and media URL whose detail is loading, so a tile can open the
     /// post and its image at once.
     gallery_open: Option<(String, String)>,
+    /// A command a view asked for (a settings button, the wall's save-view
+    /// link). The poll loop runs it with the transaction it has.
+    pending_command: Option<CommandItem>,
     graph: Option<GraphData>,
     /// In-flight graph fetch, so a superseded response cannot overwrite the
     /// snapshot rebuilt after a delete or tag edit.
@@ -612,6 +618,7 @@ impl State {
             gallery_read_started: None,
             gallery_first_paint: std::cell::Cell::new(false),
             gallery_preloaded: false,
+            backup_list_quiet: false,
             gallery_scroll_seen: std::cell::Cell::new(0.0),
             gallery_geometry: std::cell::RefCell::new(None),
             gallery_width: Live::new(0.0),
@@ -620,6 +627,7 @@ impl State {
             gallery_restore: None,
             gallery_restore_selection: None,
             gallery_open: None,
+            pending_command: None,
             graph: None,
             graph_request: None,
             calendar: None,
@@ -1099,12 +1107,19 @@ impl State {
             }
             Route::History => self.request_history(),
             Route::Settings => {
-                // The backup count is filled by an explicit action rather than
-                // on open, so the screen renders the same state every time.
+                // The screen's counts are refreshed when it opens, not on a
+                // timer, so it never shows a number that has gone stale.
                 if self.stats.is_none() {
                     if let Some(store) = self.store.as_ref() {
                         store.stats();
                         self.pending_views += 1;
+                    }
+                }
+                if self.backup_count.is_none() {
+                    if let Some(store) = self.store.as_ref() {
+                        store.backup_list();
+                        self.pending_views += 1;
+                        self.backup_list_quiet = true;
                     }
                 }
             }
@@ -1805,6 +1820,8 @@ fn install_store(state: &mut State, store: StoreHandle) {
         ..BookmarkQuery::default()
     });
     state.feed_request = Some(request);
+    store.saved_searches();
+    state.pending_views += 1;
     state.store = Some(store.clone());
     state.feed_pending = true;
     if state.route == Route::Feed {
@@ -2481,6 +2498,11 @@ fn poll(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
+    if let Some(item) = state.pending_command.take() {
+        state.run_command(item, tx);
+        changed = true;
+    }
+
     if let Some(store) = state.store.as_ref() {
         let responses = store.drain();
         if !responses.is_empty() {
@@ -3043,9 +3065,14 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
         }
         Response::BackupList { result, .. } => {
             state.pending_views = state.pending_views.saturating_sub(1);
+            let quiet = state.backup_list_quiet;
+            state.backup_list_quiet = false;
             let now = clock;
             if let Ok(backups) = &result {
                 state.backup_count = Some(backups.len());
+                if quiet {
+                    return;
+                }
             }
             match result {
                 Ok(backups) if backups.is_empty() => state.set_status("no backups yet", now),
@@ -5752,6 +5779,124 @@ fn feed_filter_label(filter: &Filter) -> String {
     }
 }
 
+/// One preset or saved search, underlined when it is the active filter.
+fn filter_chip(
+    label: String,
+    accessible: &'static str,
+    active: bool,
+    accent: rune::Color,
+    muted: rune::Color,
+    ink: rune::Color,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut chip = col()
+        .gap(3.0)
+        .child(
+            text(label)
+                .font(theme::mono(10.5))
+                .color(if active { ink } else { muted }),
+        );
+    if active {
+        chip = chip.child(el().h(1.0).w_full().fill(accent));
+    }
+    chip.role("button").label(accessible).on_press(on_press)
+}
+
+/// The feed's filter bar: presets and saved searches, always visible, with
+/// `save view` when something is filtered. This is the feed's filter surface;
+/// the palette commands are shortcuts to the same requests.
+fn feed_filter_bar(state: &State, p: Palette) -> El {
+    let spec = state.filter.as_ref().map(filter_spec).unwrap_or_default();
+    let preset = |set: fn(&mut FilterSpec)| {
+        let mut target = FilterSpec::default();
+        set(&mut target);
+        target
+    };
+    let favorites = preset(|spec| spec.favorites_only = true);
+    let unread = preset(|spec| spec.unread_only = true);
+    let media = preset(|spec| spec.has_media = Some(true));
+
+    let mut chips = row().center_y().flex_wrap().gap(18.0);
+    let all_active = spec.is_empty();
+    chips = chips.child(filter_chip(
+        "all".to_string(),
+        "clear all filters",
+        all_active,
+        p.accent,
+        p.muted,
+        p.ink,
+        |state: &mut State| state.request_feed(None),
+    ));
+    for (label, target) in [
+        ("favorites", favorites),
+        ("unread", unread),
+        ("media", media),
+    ] {
+        let active = spec == target;
+        let next = if active { None } else { Some(target) };
+        chips = chips.child(filter_chip(
+            label.to_string(),
+            "filter by this",
+            active,
+            p.accent,
+            p.muted,
+            p.ink,
+            move |state: &mut State| {
+                state.request_feed(next.clone().map(Filter::Composed));
+            },
+        ));
+    }
+    for saved in &state.saved_searches {
+        let active = spec == saved.spec;
+        let next = if active {
+            None
+        } else {
+            Some(saved.spec.clone())
+        };
+        chips = chips.child(filter_chip(
+            saved.name.clone(),
+            "apply this saved search",
+            active,
+            p.accent,
+            p.muted,
+            p.ink,
+            move |state: &mut State| {
+                state.request_feed(next.clone().map(Filter::Composed));
+            },
+        ));
+    }
+    if !state.saved_searches.is_empty() {
+        chips = chips.child(
+            text("edit")
+                .font(theme::mono(10.5))
+                .color(p.muted)
+                .role("button")
+                .label("edit saved searches")
+                .on_press(|state: &mut State| {
+                    state.pending_command = Some(CommandItem::SavedSearches);
+                }),
+        );
+    }
+    if !spec.is_empty() {
+        chips = chips.child(
+            text("save view")
+                .font(theme::mono(10.5))
+                .color(p.accent)
+                .role("button")
+                .label("save this view")
+                .on_press(|state: &mut State| {
+                    state.pending_command = Some(CommandItem::SaveSearch);
+                }),
+        );
+    }
+    row()
+        .w_full()
+        .justify_center()
+        .pt(20.0)
+        .pb(4.0)
+        .child(chips)
+}
+
 fn feed_filter_line(state: &State, p: Palette) -> Option<El> {
     let filter = state.filter.as_ref()?;
     let spec = filter_spec(filter);
@@ -5774,26 +5919,15 @@ fn feed_filter_line(state: &State, p: Palette) -> Option<El> {
         cleared.author = None;
         chips.push((format!("@{handle}"), cleared));
     }
-    if spec.favorites_only {
-        let mut cleared = spec.clone();
-        cleared.favorites_only = false;
-        chips.push(("favorites".to_string(), cleared));
-    }
-    if spec.unread_only {
-        let mut cleared = spec.clone();
-        cleared.unread_only = false;
-        chips.push(("unread".to_string(), cleared));
-    }
     if spec.from_date.is_some() || spec.to_date.is_some() {
         let mut cleared = spec.clone();
         cleared.from_date = None;
         cleared.to_date = None;
         chips.push(("date range".to_string(), cleared));
     }
-    if spec.has_media.is_some() {
-        let mut cleared = spec.clone();
-        cleared.has_media = None;
-        chips.push(("media".to_string(), cleared));
+    if chips.is_empty() {
+        // Presets live in the filter bar; an empty line would only repeat it.
+        return None;
     }
     let mut row_view = row()
         .w_full()
@@ -5818,20 +5952,13 @@ fn feed_filter_line(state: &State, p: Palette) -> Option<El> {
                 ),
         );
     }
-    chip_row = chip_row.child(
-        text("clear filters")
-            .font(theme::mono(10.5))
-            .color(p.muted)
-            .role("button")
-            .label("clear all filters")
-            .on_press(|state: &mut State| state.request_feed(None)),
-    );
     row_view = row_view.child(chip_row);
     Some(row_view)
 }
 
 fn feed_view(state: &State, p: Palette) -> El {
     let mut column = col().w_full().h_full();
+    column = column.child(feed_filter_bar(state, p));
     if let Some(line) = feed_filter_line(state, p) {
         column = column.child(line);
     }
@@ -9501,6 +9628,124 @@ fn settings_view(state: &State, p: Palette) -> El {
             .gap(22.0)
             .center_y()
             .child(
+                text("text")
+                    .w(140.0)
+                    .font(theme::ui(12.0, 400.0))
+                    .color(p.muted),
+            )
+            .child(setting_choice(
+                "regular",
+                state.text_size == 0,
+                p,
+                text_regular,
+            ))
+            .child(setting_choice(
+                "larger",
+                state.text_size == 1,
+                p,
+                text_larger,
+            ))
+            .child(setting_choice(
+                "largest",
+                state.text_size == 2,
+                p,
+                text_largest,
+            )),
+    );
+    let database = std::env::var_os("ETEREA_DB")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(eterea_core::Database::default_path);
+
+    // Archive: what the archive holds and how it is kept.
+    rows = rows.child(settings_section("archive", p));
+    if let Some(stats) = &state.stats {
+        rows = rows
+            .child(settings_value(
+                "posts",
+                stats.total_bookmarks.to_string(),
+                p,
+            ))
+            .child(settings_value(
+                "authors",
+                stats.unique_authors.to_string(),
+                p,
+            ))
+            .child(settings_value("tags", stats.unique_tags.to_string(), p));
+    }
+    rows = rows.child(settings_value(
+        "database",
+        database.display().to_string(),
+        p,
+    ));
+    rows = rows.child(
+        row()
+            .gap(22.0)
+            .center_y()
+            .child(settings_label("backups", p))
+            .child(
+                text(match state.backup_count {
+                    Some(0) => "none yet".to_string(),
+                    Some(count) => format!("{count} copies"),
+                    None => "unknown".to_string(),
+                })
+                .font(theme::mono(10.5))
+                .color(p.muted),
+            )
+            .child(settings_action("backup now", CommandItem::BackupNow, p))
+            .child(settings_action("list", CommandItem::BackupList, p))
+            .child(settings_action("restore", CommandItem::RestoreBackup, p)),
+    );
+    rows = rows.child(
+        row()
+            .gap(22.0)
+            .center_y()
+            .child(settings_label("export", p))
+            .child(settings_action("csv or json", CommandItem::Export, p)),
+    );
+    rows = rows.child(
+        row()
+            .gap(22.0)
+            .center_y()
+            .child(settings_label("trash", p))
+            .child(settings_action("open", CommandItem::Trash, p))
+            .child(settings_action(
+                "restore last deleted",
+                CommandItem::RestoreDeleted,
+                p,
+            ))
+            .child(
+                text("empty")
+                    .font(theme::ui(12.0, 400.0))
+                    .color(p.accent)
+                    .role("button")
+                    .label("empty the trash")
+                    .on_press(|state: &mut State| {
+                        if let Some(store) = state.store.as_ref() {
+                            store.empty_trash();
+                            state.pending_views += 1;
+                        }
+                    }),
+            ),
+    );
+
+    // Maintenance: checks that touch the whole database.
+    rows = rows.child(settings_section("maintenance", p));
+    rows = rows.child(
+        row()
+            .gap(22.0)
+            .center_y()
+            .child(settings_label("integrity", p))
+            .child(settings_action("check", CommandItem::IntegrityCheck, p))
+            .child(settings_action("reload the view", CommandItem::Reload, p)),
+    );
+
+    // Media: cache, repair and the tools that back playback.
+    rows = rows.child(settings_section("media", p));
+    rows = rows.child(
+        row()
+            .gap(22.0)
+            .center_y()
+            .child(
                 text("cache")
                     .w(140.0)
                     .font(theme::ui(12.0, 400.0))
@@ -9542,159 +9787,28 @@ fn settings_view(state: &State, p: Palette) -> El {
         row()
             .gap(22.0)
             .center_y()
-            .child(
-                text("text")
-                    .w(140.0)
-                    .font(theme::ui(12.0, 400.0))
-                    .color(p.muted),
-            )
-            .child(setting_choice(
-                "regular",
-                state.text_size == 0,
+            .child(settings_label("repair", p))
+            .child(settings_action(
+                "missing media",
+                CommandItem::RepairMedia,
                 p,
-                text_regular,
             ))
-            .child(setting_choice(
-                "larger",
-                state.text_size == 1,
+            .child(settings_action(
+                "check availability",
+                CommandItem::CheckAvailability,
                 p,
-                text_larger,
             ))
-            .child(setting_choice(
-                "largest",
-                state.text_size == 2,
-                p,
-                text_largest,
-            )),
-    );
-    if let Some(stats) = &state.stats {
-        rows = rows
-            .child(
-                row()
-                    .gap(22.0)
-                    .center_y()
-                    .child(
-                        text("posts")
-                            .w(140.0)
-                            .font(theme::ui(12.0, 400.0))
-                            .color(p.muted),
-                    )
-                    .child(
-                        text(stats.total_bookmarks.to_string())
-                            .font(theme::mono(10.5))
-                            .color(p.muted),
-                    ),
-            )
-            .child(
-                row()
-                    .gap(22.0)
-                    .center_y()
-                    .child(
-                        text("authors")
-                            .w(140.0)
-                            .font(theme::ui(12.0, 400.0))
-                            .color(p.muted),
-                    )
-                    .child(
-                        text(stats.unique_authors.to_string())
-                            .font(theme::mono(10.5))
-                            .color(p.muted),
-                    ),
-            )
-            .child(
-                row()
-                    .gap(22.0)
-                    .center_y()
-                    .child(
-                        text("tags")
-                            .w(140.0)
-                            .font(theme::ui(12.0, 400.0))
-                            .color(p.muted),
-                    )
-                    .child(
-                        text(stats.unique_tags.to_string())
-                            .font(theme::mono(10.5))
-                            .color(p.muted),
-                    ),
-            );
-    }
-    let database = std::env::var_os("ETEREA_DB")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(eterea_core::Database::default_path);
-    rows = rows.child(
-        row()
-            .gap(22.0)
-            .center_y()
-            .child(
-                text("database")
-                    .w(140.0)
-                    .font(theme::ui(12.0, 400.0))
-                    .color(p.muted),
-            )
-            .child(
-                text(database.display().to_string())
-                    .font(theme::mono(10.5))
-                    .color(p.muted),
-            ),
+            .child(if state.repair_active {
+                settings_action("cancel", CommandItem::CancelRepair, p)
+            } else {
+                el()
+            }),
     );
     rows = rows.child(
         row()
             .gap(22.0)
             .center_y()
-            .child(
-                text("backups")
-                    .w(140.0)
-                    .font(theme::ui(12.0, 400.0))
-                    .color(p.muted),
-            )
-            .child(
-                text(match state.backup_count {
-                    Some(0) => "none yet".to_string(),
-                    Some(count) => format!("{count} copies"),
-                    None => "unknown".to_string(),
-                })
-                .font(theme::mono(10.5))
-                .color(p.muted),
-            )
-            .child(
-                text("backup now")
-                    .font(theme::ui(12.0, 400.0))
-                    .color(p.accent)
-                    .on_press_tx(|state: &mut State, _tx: &mut Tx| {
-                        if let Some(store) = state.store.as_ref() {
-                            store.backup_now();
-                            state.pending_views += 1;
-                        }
-                    }),
-            )
-            .child(
-                text("check integrity")
-                    .font(theme::ui(12.0, 400.0))
-                    .color(p.accent)
-                    .on_press_tx(|state: &mut State, _tx: &mut Tx| {
-                        if let Some(store) = state.store.as_ref() {
-                            store.integrity_check();
-                            state.pending_views += 1;
-                        }
-                    }),
-            )
-            .child(
-                text("restore")
-                    .font(theme::ui(12.0, 400.0))
-                    .color(p.accent)
-                    .on_press(|state: &mut State| state.choose_restore_backup()),
-            ),
-    );
-    rows = rows.child(
-        row()
-            .gap(22.0)
-            .center_y()
-            .child(
-                text("tools")
-                    .w(140.0)
-                    .font(theme::ui(12.0, 400.0))
-                    .color(p.muted),
-            )
+            .child(settings_label("tools", p))
             .child(
                 text(tool_status("ffmpeg"))
                     .font(theme::mono(10.5))
@@ -9706,16 +9820,14 @@ fn settings_view(state: &State, p: Palette) -> El {
                     .color(p.muted),
             ),
     );
+
+    // About.
+    rows = rows.child(settings_section("about", p));
     rows = rows.child(
         row()
             .gap(22.0)
             .center_y()
-            .child(
-                text("source")
-                    .w(140.0)
-                    .font(theme::ui(12.0, 400.0))
-                    .color(p.muted),
-            )
+            .child(settings_label("source", p))
             .child(
                 text("github.com/meillaya/eterea")
                     .font(theme::ui(12.0, 400.0))
@@ -9725,23 +9837,59 @@ fn settings_view(state: &State, p: Palette) -> El {
                     }),
             ),
     );
-    rows = rows.child(
-        row()
-            .gap(22.0)
-            .center_y()
-            .child(
-                text("version")
-                    .w(140.0)
-                    .font(theme::ui(12.0, 400.0))
-                    .color(p.muted),
-            )
-            .child(text("0.1.0").font(theme::mono(10.5)).color(p.muted)),
-    );
+    rows = rows.child(settings_value("version", "0.1.0".to_string(), p));
+    // The screen grows with the archive's sections, so it scrolls like the
+    // other pages instead of clipping the last section.
     col()
         .w_full()
         .h_full()
-        .pt(120.0)
-        .child(row().w_full().justify_center().child(rows))
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .grow(1.0)
+        .min_h(0.0)
+        .child(
+            col()
+                .w_full()
+                .pt(120.0)
+                .pb(120.0)
+                .child(row().w_full().justify_center().child(rows)),
+        )
+}
+
+/// A quiet section label with a hairline running to the right edge.
+fn settings_section(label: &str, p: Palette) -> El {
+    row()
+        .w_full()
+        .pt(16.0)
+        .gap(12.0)
+        .center_y()
+        .child(text(label).font(theme::mono(10.5)).color(p.muted))
+        .child(el().h(1.0).grow(1.0).fill(p.line))
+}
+
+fn settings_label(label: &str, p: Palette) -> El {
+    text(label)
+        .w(140.0)
+        .font(theme::ui(12.0, 400.0))
+        .color(p.muted)
+}
+
+fn settings_value(label: &str, value: String, p: Palette) -> El {
+    row()
+        .gap(22.0)
+        .center_y()
+        .child(settings_label(label, p))
+        .child(text(value).font(theme::mono(10.5)).color(p.muted))
+}
+
+fn settings_action(label: &str, item: CommandItem, p: Palette) -> El {
+    text(label.to_string())
+        .font(theme::ui(12.0, 400.0))
+        .color(p.accent)
+        .role("button")
+        .label(label.to_string())
+        .on_press(move |state: &mut State| state.pending_command = Some(item))
 }
 
 fn theme_system(state: &mut State) {

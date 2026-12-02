@@ -1,6 +1,6 @@
 # Cohesion: one app, every feature with a visible home
 
-Status: first slice shipped (2026-12-01); the inventory below is the agreed
+Status: slices 1 and 2 shipped (2026-12-01); the inventory below is the agreed
 order of work. The rule for every change in this pass:
 
 > A feature that only exists behind `:` is not a feature yet. Every capability
@@ -10,6 +10,18 @@ order of work. The rule for every change in this pass:
 
 Nothing new is added in this pass. The work is moving what already exists into
 one surface, and removing the places where two surfaces disagree.
+
+## Shipped so far
+
+* **Feed filter bar** (slice 2): `all`, `favorites`, `unread`, `media`, saved
+  searches, `edit` and `save view` as visible chips above the list; the palette
+  commands remain shortcuts. The per-facet removable chips stay for query, tag,
+  author and date.
+* **Settings split** (slice 2): appearance / archive / maintenance / media /
+  about sections, scrolling, with the archive and maintenance commands as
+  buttons and the cache under media. Palette entries stay as accelerators —
+  the earlier plan to delete them was wrong: both surfaces run the same
+  requests, and the `actions` list stays a complete index.
 
 ## Shipped in the first slice
 
