@@ -24,7 +24,13 @@ pub const EMBEDDING_DIM: usize = 768;
 pub const DEFAULT_MAX_TOKENS: usize = 256;
 
 /// Where the desktop app and CLI look for the model by default.
+///
+/// `ETEREA_GEMMA_DIR` overrides it (the installer and the app share the
+/// variable, like `ETEREA_SIGLIP_DIR` for the image towers).
 pub fn default_model_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("ETEREA_GEMMA_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
     dirs::cache_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("eterea")

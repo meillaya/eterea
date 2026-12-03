@@ -102,6 +102,14 @@ struct TagEdit {
     tags: Vec<String>,
 }
 
+/// Which search model a Settings install press is fetching.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelInstallKind {
+    Image,
+    Text,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommandItem {
     Feed,
@@ -482,9 +490,12 @@ pub(crate) struct State {
     /// Running `eterea-cli model-install` child, joined when it exits.
     #[allow(dead_code)]
     model_install: Option<std::thread::JoinHandle<()>>,
-    /// True while the model installer child runs, for the Settings row.
+    /// True while the model installer child runs, for the Settings rows.
     #[allow(dead_code)]
     model_install_running: bool,
+    /// Which model that child is fetching.
+    #[allow(dead_code)]
+    model_install_kind: Option<ModelInstallKind>,
     /// A command a view asked for (a settings button, the wall's save-view
     /// link). The poll loop runs it with the transaction it has.
     pending_command: Option<CommandItem>,
@@ -693,6 +704,7 @@ impl State {
             gallery_filter_started: None,
             model_install: None,
             model_install_running: false,
+            model_install_kind: None,
             pending_command: None,
             graph: None,
             graph_request: None,
@@ -10592,13 +10604,14 @@ fn settings_view(state: &State, p: Palette) -> El {
         );
     #[cfg(feature = "semantic")]
     {
-        if state.model_install_running {
+        if state.model_install_running && state.model_install_kind == Some(ModelInstallKind::Image)
+        {
             model_row = model_row.child(
                 text("installing…")
                     .font(theme::ui(12.0, 400.0))
                     .color(p.muted),
             );
-        } else if !image_model_installed() && !state.demo {
+        } else if !image_model_installed() && !state.model_install_running && !state.demo {
             // The row links to the installer the docs and the script use, so a
             // fresh machine does not need a terminal to turn image search on.
             model_row = model_row.child(
@@ -10606,12 +10619,50 @@ fn settings_view(state: &State, p: Palette) -> El {
                     .font(theme::ui(12.0, 400.0))
                     .color(p.accent)
                     .role("button")
-                    .label("install the search model")
-                    .on_press(|state: &mut State| start_model_install(state)),
+                    .label("install the image search model")
+                    .on_press(|state: &mut State| {
+                        start_model_install(state, ModelInstallKind::Image)
+                    }),
             );
         }
     }
     rows = rows.child(model_row);
+
+    // The text-vector tower is a separate download with its own state: image
+    // search needs SigLIP, text search needs this one, and either can be
+    // absent without breaking the other.
+    #[allow(unused_mut)]
+    let mut text_model_row = row()
+        .gap(22.0)
+        .center_y()
+        .child(settings_label("text model", p))
+        .child(
+            text(text_model_status())
+                .font(theme::mono(10.5))
+                .color(p.muted),
+        );
+    #[cfg(feature = "semantic")]
+    {
+        if state.model_install_running && state.model_install_kind == Some(ModelInstallKind::Text) {
+            text_model_row = text_model_row.child(
+                text("installing…")
+                    .font(theme::ui(12.0, 400.0))
+                    .color(p.muted),
+            );
+        } else if !text_model_installed() && !state.model_install_running && !state.demo {
+            text_model_row = text_model_row.child(
+                text("install")
+                    .font(theme::ui(12.0, 400.0))
+                    .color(p.accent)
+                    .role("button")
+                    .label("install the text search model")
+                    .on_press(|state: &mut State| {
+                        start_model_install(state, ModelInstallKind::Text)
+                    }),
+            );
+        }
+    }
+    rows = rows.child(text_model_row);
     rows = rows.child(
         row()
             .gap(22.0)
@@ -10905,9 +10956,45 @@ fn image_model_installed() -> bool {
     .all(|name| dir.join(name).is_file())
 }
 
+/// Install state of the EmbeddingGemma text tower.
+#[cfg(feature = "semantic")]
+fn text_model_status() -> String {
+    let dir = eterea_core::semantic_model::default_model_dir();
+    let mut bytes = 0_u64;
+    for name in [
+        "onnx/model_q4.onnx",
+        "onnx/model_q4.onnx_data",
+        "tokenizer.json",
+    ] {
+        match std::fs::metadata(dir.join(name)) {
+            Ok(metadata) if metadata.is_file() => bytes += metadata.len(),
+            _ => return "not installed".to_string(),
+        }
+    }
+    format!("installed · {}", format_bytes(bytes))
+}
+
+#[cfg(not(feature = "semantic"))]
+fn text_model_status() -> String {
+    "not in this build".to_string()
+}
+
+/// Whether every file the text-vector path needs is present.
+#[cfg(feature = "semantic")]
+fn text_model_installed() -> bool {
+    let dir = eterea_core::semantic_model::default_model_dir();
+    [
+        "onnx/model_q4.onnx",
+        "onnx/model_q4.onnx_data",
+        "tokenizer.json",
+    ]
+    .iter()
+    .all(|name| dir.join(name).is_file())
+}
+
 /// Spawn the installer beside this binary (or on PATH) and let poll join it.
 #[cfg(feature = "semantic")]
-fn start_model_install(state: &mut State) {
+fn start_model_install(state: &mut State, kind: ModelInstallKind) {
     if state.model_install_running {
         return;
     }
@@ -10917,12 +11004,17 @@ fn start_model_install(state: &mut State) {
         .filter(|path| path.is_file())
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "eterea-cli".to_string());
+    let flag = match kind {
+        ModelInstallKind::Image => "--siglip",
+        ModelInstallKind::Text => "--text",
+    };
     state.model_install = Some(std::thread::spawn(move || {
         let _ = std::process::Command::new(cli)
-            .arg("model-install")
+            .args(["model-install", flag])
             .status();
     }));
     state.model_install_running = true;
+    state.model_install_kind = Some(kind);
 }
 
 /// Join the installer once its child exits and report the result once.
@@ -10936,13 +11028,33 @@ fn poll_model_install(state: &mut State, clock: f64) -> bool {
     }
     let handle = state.model_install.take().expect("checked above");
     let ok = handle.join().is_ok();
+    let kind = state.model_install_kind.take();
     state.model_install_running = false;
-    let installed = ok && image_model_installed();
+    let installed = ok
+        && match kind {
+            Some(ModelInstallKind::Image) => image_model_installed(),
+            Some(ModelInstallKind::Text) => text_model_installed(),
+            None => false,
+        };
     state.set_status(
         if installed {
-            "search model installed · image search is on".to_string()
+            match kind {
+                Some(ModelInstallKind::Image) => "image model installed · image search is on",
+                Some(ModelInstallKind::Text) => "text model installed · text search is on",
+                None => "search model installed",
+            }
+            .to_string()
         } else {
-            "search model install failed; run eterea-cli model-install".to_string()
+            match kind {
+                Some(ModelInstallKind::Image) => {
+                    "image model install failed; run eterea-cli model-install --siglip"
+                }
+                Some(ModelInstallKind::Text) => {
+                    "text model install failed; run eterea-cli model-install --text"
+                }
+                None => "model install failed; run eterea-cli model-install",
+            }
+            .to_string()
         },
         clock,
     );

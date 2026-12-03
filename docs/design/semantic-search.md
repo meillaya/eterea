@@ -276,22 +276,33 @@ answer: those cards are text matches too. The rule lives in `semantic_page`
 next to the fusion, and the `image_only_scan` ignored test prints the page's
 ranks for a real archive.
 
-### Installing the export
+### Installing the models
 
-`eterea-cli model-install` downloads the three pinned files from the public
-ONNX export (`onnx-community/siglip2-base-patch16-224-ONNX`), checks each
-against its SHA-256 and size, and only then renames it into the model cache.
-`scripts/install-semantic-model.sh` is the thin wrapper for a fresh machine
-(`eterea-cli` from PATH or the repo build; `--dry-run` shows the plan,
-`--force` re-downloads). Settings → `search model` grows a pressable `install`
-when the export is missing and `installing…` while the child runs; completion
-reports `search model installed · image search is on`. The app never downloads
-a model on its own.
+`eterea-cli model-install` fetches both local search models, three pinned files
+each, from their public ONNX exports:
 
-Measured: a fresh directory installed 3 files, 393.3 MiB, in 32.6 s (the
-network, not the CPU, is the bound); every digest matched the installed copy.
-`ETEREA_SIGLIP_DIR` overrides the destination for both the installer and the
-app.
+| Model | Repository | Files | Size |
+|:---|:---|:---|--:|
+| image: SigLIP 2 int8 | `onnx-community/siglip2-base-patch16-224-ONNX` | text tower, vision tower, tokenizer | 393.3 MiB |
+| text: EmbeddingGemma 2 int4 | `onnx-community/embeddinggemma-2-ONNX` | `onnx/model_q4.onnx`, `onnx/model_q4.onnx_data`, tokenizer | 197.1 MiB |
+
+Each file is checked against its pinned size and SHA-256 and only then renamed
+into the model cache; a changed upstream or a truncated download is refused
+instead of being installed under the shipped model name. `--siglip` / `--text`
+narrow the install (no flag installs both), `--dry-run` prints the plan and
+`--force` re-downloads. `scripts/install-semantic-model.sh` is the thin wrapper
+for a fresh machine. Settings has a row per model: `search model` (`install`
+when missing) and `text model`, each with its own install action and
+`installing…` while its child runs; completion reports
+`image model installed · image search is on` or
+`text model installed · text search is on`. The app never downloads a model on
+its own.
+
+Measured: a fresh directory installed the 3 SigLIP files (393.3 MiB) in 32.6 s
+(debug CLI) and the 3 EmbeddingGemma files (197.1 MiB) in 6.5 s with the
+release CLI (15.8 s debug); every digest matched the installed copy. `ETEREA_SIGLIP_DIR` and `ETEREA_GEMMA_DIR` override the
+destinations for both the installer and the app; the text path also honours
+`ETEREA_EMBED_MODEL` / `ETEREA_EMBED_TOKENIZER` for file-level overrides.
 
 ### Tag suggestions and the hashtag bridge
 
@@ -368,9 +379,11 @@ is about 166 ms, which is why the CLI is not the interface). Each JSONL line is
 
 The shipped app reads the SigLIP export from
 `~/.cache/eterea/models/siglip2-base-patch16-224-int8/` (the two ONNX files and
-the tokenizer); copy the export there once — Settings → media will then read
-`search model  installed · 394 MiB` — or point the environment variables below
-at it. The command pipeline on the live archive (or a copy via `ETEREA_DB`):
+the tokenizer) and the EmbeddingGemma export from
+`~/.cache/eterea/models/embeddinggemma-2-onnx/`; install both with
+`eterea-cli model-install` — Settings → media then reads `search model
+installed · 393.3 MiB` and `text model installed · 197.1 MiB` — or point the
+environment variables below at them. The command pipeline on the live archive (or a copy via `ETEREA_DB`):
 
 ```bash
 eterea-cli embedding-index                  # fill the text queue

@@ -93,7 +93,8 @@ avatars, quote thumbnails and full-size post images, and the wall rendered
 release binary is byte-identical to the debug one, so the shipped build is what
 was proven. (`--snap`, 1440×900.) The same run
 shows the settings rows: `offline  29767 images · 3331.2 MiB`,
-`search model  installed · 393.3 MiB`, and `cache  0 B`.
+`search model  installed · 393.3 MiB`, `text model  installed · 197.1 MiB`,
+and `cache  0 B`.
 
 The vault is a plain read of one verified file on a hit: the same cost as the
 bounded cache lookup, plus the SHA-256 check (which the cache also does). No

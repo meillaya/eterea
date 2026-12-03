@@ -154,8 +154,9 @@ fn print_usage() {
         println!("      - Fill the image-embedding queue with SigLIP 2");
         println!("  eterea-cli image-search [--limit N] [--model-dir DIR] <text...>");
         println!("      - Rank the archive's images against a text query");
-        println!("  eterea-cli model-install [--dry-run] [--force]");
-        println!("      - Download the SigLIP 2 int8 export (394 MB) into the model cache");
+        println!("  eterea-cli model-install [--siglip|--text] [--dry-run] [--force]");
+        println!("      - Download and verify the search models (SigLIP 2 ~394 MB,");
+        println!("        EmbeddingGemma ~197 MB; both unless narrowed)");
     }
 }
 
@@ -624,172 +625,299 @@ fn media_thumbs(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
-/// Files of the SigLIP 2 int8 export: name, path in the public repository,
-/// size and SHA-256, pinned from the published quantised export.
-///
-/// The repository is the same one the app was developed against; requiring the
-/// digest means a mirror or a changed upstream cannot silently install a
-/// different model under the shipped model name.
+/// One pinned model file: path in the model directory, path in the public
+/// repository, size and SHA-256.
 #[cfg(feature = "semantic")]
-const SIGLIP_FILES: [(&str, &str, u64, &str); 3] = [
-    (
-        "text_model_int8.onnx",
-        "onnx/text_model_int8.onnx",
-        283_438_275,
-        "3a0603d3a00c05a80a6ded4743c16aaac7b1e62cdcc7e362e7ce418659b96400",
-    ),
-    (
-        "vision_model_int8.onnx",
-        "onnx/vision_model_int8.onnx",
-        94_553_333,
-        "0dd31785a2713f1113ef2272472165c69d580473dae38d7b47568ac587795e70",
-    ),
-    (
-        "tokenizer.json",
-        "tokenizer.json",
-        34_363_039,
-        "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
-    ),
+#[derive(Debug, Clone, Copy)]
+struct ModelFile {
+    name: &'static str,
+    relative: &'static str,
+    size: u64,
+    sha256: &'static str,
+}
+
+/// The image-search towers (SigLIP 2 int8), pinned from the published export.
+#[cfg(feature = "semantic")]
+const SIGLIP_FILES: [ModelFile; 3] = [
+    ModelFile {
+        name: "text_model_int8.onnx",
+        relative: "onnx/text_model_int8.onnx",
+        size: 283_438_275,
+        sha256: "3a0603d3a00c05a80a6ded4743c16aaac7b1e62cdcc7e362e7ce418659b96400",
+    },
+    ModelFile {
+        name: "vision_model_int8.onnx",
+        relative: "onnx/vision_model_int8.onnx",
+        size: 94_553_333,
+        sha256: "0dd31785a2713f1113ef2272472165c69d580473dae38d7b47568ac587795e70",
+    },
+    ModelFile {
+        name: "tokenizer.json",
+        relative: "tokenizer.json",
+        size: 34_363_039,
+        sha256: "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
+    },
+];
+
+/// The text-vector model (EmbeddingGemma 2 int4), the same contribution as
+/// SigLIP to the semantic index: text queries and the keyphrase index.
+#[cfg(feature = "semantic")]
+const GEMMA_FILES: [ModelFile; 3] = [
+    ModelFile {
+        name: "onnx/model_q4.onnx",
+        relative: "onnx/model_q4.onnx",
+        size: 490_742,
+        sha256: "f9eeba97acddf139b8ee2ddf04bc30dceafa88de93fadf74d7644e0d61a477a9",
+    },
+    ModelFile {
+        name: "onnx/model_q4.onnx_data",
+        relative: "onnx/model_q4.onnx_data",
+        size: 174_028_800,
+        sha256: "c3975f2d1ab7a1878ae31a7d7a9b7804a827aff3800b60dfceafce21cac3df49",
+    },
+    ModelFile {
+        name: "tokenizer.json",
+        relative: "tokenizer.json",
+        size: 32_170_510,
+        sha256: "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
+    },
 ];
 
 #[cfg(feature = "semantic")]
 const SIGLIP_BASE_URL: &str =
     "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/";
+#[cfg(feature = "semantic")]
+const GEMMA_BASE_URL: &str =
+    "https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/main/";
 
-/// Download and verify the local image-search model.
+/// One model the installer can fetch.
+#[cfg(feature = "semantic")]
+struct ModelTarget {
+    label: &'static str,
+    files: &'static [ModelFile],
+    base_url: &'static str,
+    dir: std::path::PathBuf,
+}
+
+/// Download and verify the local search models (SigLIP 2 image towers and the
+/// EmbeddingGemma text tower).
 ///
 /// This is the one-command install a fresh machine needs; the app never
 /// downloads a model on its own. Files are pinned by size and SHA-256 and are
-/// only renamed into place after the digest matches.
+/// only renamed into place after the digest matches. With no selection flag
+/// both models are installed; `--siglip` or `--text` narrow it.
 #[cfg(feature = "semantic")]
 fn model_install(args: impl Iterator<Item = String>) -> Result<()> {
-    use std::io::Read;
-
     let mut dry_run = false;
     let mut force = false;
+    let mut want_image = false;
+    let mut want_text = false;
+    let mut selected = false;
     for argument in args {
         match argument.as_str() {
             "--dry-run" => dry_run = true,
             "--force" => force = true,
+            "--all" => {
+                selected = true;
+                want_image = true;
+                want_text = true;
+            }
+            "--siglip" | "--image" => {
+                selected = true;
+                want_image = true;
+            }
+            "--text" | "--gemma" => {
+                selected = true;
+                want_text = true;
+            }
             other => anyhow::bail!("unknown model-install argument {other}"),
         }
     }
+    if !selected {
+        want_image = true;
+        want_text = true;
+    }
 
-    let dir = std::env::var_os("ETEREA_SIGLIP_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(eterea_core::siglip_model::default_model_dir);
+    let mut targets = Vec::new();
+    if want_image {
+        targets.push(ModelTarget {
+            label: "image model",
+            files: &SIGLIP_FILES,
+            base_url: SIGLIP_BASE_URL,
+            dir: std::env::var_os("ETEREA_SIGLIP_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(eterea_core::siglip_model::default_model_dir),
+        });
+    }
+    if want_text {
+        targets.push(ModelTarget {
+            label: "text model",
+            files: &GEMMA_FILES,
+            base_url: GEMMA_BASE_URL,
+            dir: std::env::var_os("ETEREA_GEMMA_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(eterea_core::semantic_model::default_model_dir),
+        });
+    }
 
+    // Whole-file timeouts would be wrong for a 270 MB download; the body read
+    // limit is what bounds a file.
+    let agent =
+        ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(None).build());
+    let started = std::time::Instant::now();
+    let mut installed_any = false;
+
+    for target in &targets {
+        let (missing, present) = model_missing(target, force)?;
+        let total: u64 = target.files.iter().map(|file| file.size).sum();
+        if missing.is_empty() {
+            println!(
+                "{} is installed: {} at {}",
+                target.label,
+                format_bytes(total),
+                target.dir.display()
+            );
+            continue;
+        }
+        if dry_run {
+            println!(
+                "{} plan: {} to download ({} already installed), at {}",
+                target.label,
+                format_bytes(missing.iter().map(|file| file.size).sum::<u64>()),
+                present,
+                target.dir.display()
+            );
+            for file in &missing {
+                println!("  {} ({})", file.name, format_bytes(file.size));
+            }
+            continue;
+        }
+
+        std::fs::create_dir_all(&target.dir)
+            .map_err(|error| anyhow!("failed to create {}: {error}", target.dir.display()))?;
+        let mut downloaded = 0usize;
+        for file in &missing {
+            download_model_file(&agent, target, file)?;
+            downloaded += 1;
+        }
+        installed_any = true;
+        println!(
+            "installed {}: {} files, {} at {}",
+            target.label,
+            downloaded,
+            format_bytes(total),
+            target.dir.display()
+        );
+    }
+
+    if !dry_run && !installed_any {
+        println!("search models are installed ({} checked)", targets.len());
+    }
+    if !dry_run {
+        println!("done in {:.1}s", started.elapsed().as_secs_f64());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "semantic")]
+fn model_missing(target: &ModelTarget, force: bool) -> Result<(Vec<ModelFile>, usize)> {
     let mut missing = Vec::new();
     let mut present = 0usize;
-    for (name, _, size, digest) in SIGLIP_FILES {
-        let path = dir.join(name);
+    for file in target.files {
+        let path = target.dir.join(file.name);
         let ok = !force
             && std::fs::metadata(&path)
-                .map(|metadata| metadata.len() == size)
+                .map(|metadata| metadata.len() == file.size)
                 .unwrap_or(false)
             && eterea_media::sha256_file(&path)
-                .map(|found| found == digest)
+                .map(|found| found == file.sha256)
                 .unwrap_or(false);
         if ok {
             present += 1;
         } else {
-            missing.push((name, size));
+            missing.push(*file);
         }
     }
-    if missing.is_empty() {
-        println!(
-            "search model is installed: {} at {}",
-            format_bytes(SIGLIP_FILES.iter().map(|(_, _, size, _)| size).sum()),
-            dir.display()
-        );
-        return Ok(());
-    }
-    if dry_run {
-        println!(
-            "model plan: {} to download, {} already installed, at {}",
-            format_bytes(missing.iter().map(|(_, size)| *size).sum::<u64>()),
-            present,
-            dir.display()
-        );
-        for (name, size) in &missing {
-            println!("  {name} ({})", format_bytes(*size));
-        }
-        return Ok(());
-    }
+    Ok((missing, present))
+}
 
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| anyhow!("failed to create {}: {error}", dir.display()))?;
-    // A whole-file timeout would be wrong for a 270 MB download; the body read
-    // limit is what bounds it.
-    let agent =
-        ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(None).build());
-    let started = std::time::Instant::now();
-    let mut downloaded = 0usize;
-    for (name, relative, size, digest) in SIGLIP_FILES {
-        let path = dir.join(name);
-        if !missing.iter().any(|(missing, _)| *missing == name) {
-            continue;
-        }
-        print!("downloading {name} ({}) ... ", format_bytes(size));
-        use std::io::Write;
-        std::io::stdout().flush().ok();
-        let url = format!("{SIGLIP_BASE_URL}{relative}");
-        let response = agent
-            .get(&url)
-            .call()
-            .map_err(|error| anyhow!("failed to download {url}: {error}"))?;
-        if !(200..=299).contains(&response.status().as_u16()) {
-            anyhow::bail!("download of {name} returned HTTP {}", response.status());
-        }
-        let mut reader = response
-            .into_body()
-            .into_with_config()
-            .limit(size + 1)
-            .reader();
-        let part = dir.join(format!("{name}.part"));
-        let mut file = std::fs::File::create(&part)
-            .map_err(|error| anyhow!("failed to create {}: {error}", part.display()))?;
-        let mut written = 0u64;
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let read = reader
-                .read(&mut buffer)
-                .map_err(|error| anyhow!("failed reading {name}: {error}"))?;
-            if read == 0 {
-                break;
-            }
-            written += read as u64;
-            if written > size {
-                let _ = std::fs::remove_file(&part);
-                anyhow::bail!("{name} is larger than the pinned size");
-            }
-            file.write_all(&buffer[..read])
-                .map_err(|error| anyhow!("failed writing {name}: {error}"))?;
-        }
-        file.sync_all().ok();
-        drop(file);
-        if written != size {
-            let _ = std::fs::remove_file(&part);
-            anyhow::bail!("{name} was {} bytes, expected {size}", written);
-        }
-        let found = eterea_media::sha256_file(&part)?;
-        if found != digest {
-            let _ = std::fs::remove_file(&part);
-            anyhow::bail!("{name} failed its SHA-256 check (got {found})");
-        }
-        std::fs::rename(&part, &path)
-            .map_err(|error| anyhow!("failed to install {name}: {error}"))?;
-        println!("ok");
-        downloaded += 1;
+#[cfg(feature = "semantic")]
+fn download_model_file(agent: &ureq::Agent, target: &ModelTarget, file: &ModelFile) -> Result<()> {
+    use std::io::{Read, Write};
+
+    let path = target.dir.join(file.name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| anyhow!("failed to create {}: {error}", parent.display()))?;
     }
-    let total: u64 = SIGLIP_FILES.iter().map(|(_, _, size, _)| size).sum();
-    println!(
-        "installed search model: {} files, {} in {:.1}s at {}",
-        downloaded,
-        format_bytes(total),
-        started.elapsed().as_secs_f64(),
-        dir.display()
+    print!(
+        "downloading {} ({}) ... ",
+        file.name,
+        format_bytes(file.size)
     );
+    std::io::stdout().flush().ok();
+    let url = format!("{}{}", target.base_url, file.relative);
+    let response = agent
+        .get(&url)
+        .call()
+        .map_err(|error| anyhow!("failed to download {url}: {error}"))?;
+    if !(200..=299).contains(&response.status().as_u16()) {
+        anyhow::bail!(
+            "download of {} returned HTTP {}",
+            file.name,
+            response.status()
+        );
+    }
+    let mut reader = response
+        .into_body()
+        .into_with_config()
+        .limit(file.size + 1)
+        .reader();
+    let part = path.with_extension(format!(
+        "{}.part",
+        path.extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+    ));
+    let mut file_out = std::fs::File::create(&part)
+        .map_err(|error| anyhow!("failed to create {}: {error}", part.display()))?;
+    let mut written = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| anyhow!("failed reading {}: {error}", file.name))?;
+        if read == 0 {
+            break;
+        }
+        written += read as u64;
+        if written > file.size {
+            let _ = std::fs::remove_file(&part);
+            anyhow::bail!("{} is larger than the pinned size", file.name);
+        }
+        file_out
+            .write_all(&buffer[..read])
+            .map_err(|error| anyhow!("failed writing {}: {error}", file.name))?;
+    }
+    file_out.sync_all().ok();
+    drop(file_out);
+    if written != file.size {
+        let _ = std::fs::remove_file(&part);
+        anyhow::bail!(
+            "{} was {} bytes, expected {}",
+            file.name,
+            written,
+            file.size
+        );
+    }
+    let found = eterea_media::sha256_file(&part)?;
+    if found != file.sha256 {
+        let _ = std::fs::remove_file(&part);
+        anyhow::bail!("{} failed its SHA-256 check (got {found})", file.name);
+    }
+    std::fs::rename(&part, &path)
+        .map_err(|error| anyhow!("failed to install {}: {error}", file.name))?;
+    println!("ok");
     Ok(())
 }
 

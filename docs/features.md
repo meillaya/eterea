@@ -122,10 +122,12 @@ same actions.
   surface by what its image shows even when no word matches, and a card whose
   image rank beats both text ranks says `matched by image`. The ~394 MB export
   is a one-time install: `eterea-cli model-install` (or
-  `scripts/install-semantic-model.sh`) downloads the three pinned files, and
-  Settings → `search model` offers the same install when it is missing. The
-  image index is built with `eterea-cli media-embed --fetch`; a missing export
-  silently skips the image list instead of breaking the feed.
+  `scripts/install-semantic-model.sh`) downloads the three pinned SigLIP files
+  and the three EmbeddingGemma text-tower files with SHA-256 checks, and
+  Settings offers the same install per model (`search model`, `text model`)
+  when one is missing. The image index is built with `eterea-cli media-embed
+  --fetch`; a missing export silently skips its ranking instead of breaking
+  the feed.
 - Keeps images offline: every image the app fetches is stored permanently in a
   vault beside the archive, never evicted, so the feed, detail and wall still
   render without a network. The bounded cache stays a fast layer and its `clear`

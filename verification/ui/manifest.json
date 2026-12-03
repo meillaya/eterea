@@ -147,18 +147,18 @@
     "route/settings/1440x900/dark": {
       "image_bytes": 66674,
       "image_sha256": "54f4c3c0bb4667b68f1334e74d366f78018b0ea9c255f4ac86cf3c25eb13031e",
-      "texts": 80,
-      "tree_nodes": 85,
-      "tree_sha256": "d6e5a04eda215c27906eaf0f7c46bb23bb3e51922ea62386af90b36989877bb3",
-      "visible_texts": 79
+      "texts": 82,
+      "tree_nodes": 87,
+      "tree_sha256": "870c2a2a97a83761bd1ad246f06c3a2d156a09e531994c6e629c568d60b1aa80",
+      "visible_texts": 81
     },
     "route/settings/1440x900/light": {
       "image_bytes": 66174,
       "image_sha256": "5cf51f5adf179fb8ccc57fcbd8e88fedb1f3fe80294b537972c048ca40a6e61b",
-      "texts": 80,
-      "tree_nodes": 85,
-      "tree_sha256": "e1076c0499770e79fcd10794b579802ab38064d32f93b301b75c3ce9b855981e",
-      "visible_texts": 79
+      "texts": 82,
+      "tree_nodes": 87,
+      "tree_sha256": "07a71f9a2f012b688a007de7d775cdae038e7e01a999698c5fd4795f72dec9c0",
+      "visible_texts": 81
     },
     "route/topics/1440x900/dark": {
       "image_bytes": 33035,
@@ -1097,7 +1097,7 @@
       "fixtures/tags-suggest-demo.json": "33fb827db763dc3fdbf58cabe5bfddad1f3699c8bb08c10ada4d462212adee37",
       "fixtures/x-api-v2-demo.json": "1e1382c40b87d909caff7cf230b08e03e750c94c98c62350684c9dddce8c2612"
     },
-    "matrix_sha256": "0ae3b201d19bf74a21051ce5785c24b6fcedf379eb59246aea4c92d4f2d2808e",
+    "matrix_sha256": "c45ae2f3a729f5898d1bdda525269a25fc92123ae292d52ce75d00500992a67c",
     "scripts": {
       "scripts/authors-filter.json": "02435b0b928eac584118cdbbbbdd151b1f1377e43dbe4ecf9862e13971187d44",
       "scripts/calendar-week.json": "79fa5adf46d915e3b750b424adbea6bf12cdc47217bb5a0b3ea4cdc74a094cae",

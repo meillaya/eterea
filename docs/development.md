@@ -94,24 +94,21 @@ switching feature sets or profiles, remove the stale `target/*/build/ort-sys-*`
 directories and rebuild; the build script reuses its output directory.
 
 
-The model is not downloaded automatically. Put the int4 text tower and the
-tokenizer under `<cache dir>/eterea/models/embeddinggemma-2-onnx/`, or point
-`ETEREA_EMBED_MODEL` and `ETEREA_EMBED_TOKENIZER` at them:
+The models are not downloaded automatically. One command installs both into
+the cache the app and CLI read by default:
 
 ```bash
-base=https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/main
-dir="${XDG_CACHE_HOME:-$HOME/.cache}/eterea/models/embeddinggemma-2-onnx"
-mkdir -p "$dir/onnx"
-curl -L -o "$dir/onnx/model_q4.onnx" "$base/onnx/model_q4.onnx"
-curl -L -o "$dir/onnx/model_q4.onnx_data" "$base/onnx/model_q4.onnx_data"
-curl -L -o "$dir/tokenizer.json" "$base/tokenizer.json"
+eterea-cli model-install              # SigLIP 2 (image) + EmbeddingGemma (text)
+eterea-cli model-install --text       # only EmbeddingGemma 2 int4
+eterea-cli model-install --dry-run    # show the plan
 ```
 
-The image-search (SigLIP 2) export is a one-command install: `eterea-cli
-model-install` (or `bash scripts/install-semantic-model.sh`) downloads the
-three pinned files into `<cache dir>/eterea/models/siglip2-base-patch16-224-int8/`
-and verifies each SHA-256 before moving it into place. Settings → `search
-model` offers the same install when the export is missing.
+`scripts/install-semantic-model.sh` is the same command for a fresh checkout.
+Each file is pinned by size and SHA-256 and only renamed into place after the
+check; `ETEREA_SIGLIP_DIR` and `ETEREA_GEMMA_DIR` override the destinations,
+and `ETEREA_EMBED_MODEL` / `ETEREA_EMBED_TOKENIZER` override the two text files
+individually. Settings → media shows a row per model with an `install` action
+when it is missing.
 
 Fill the queue (about 25 minutes for 11.8k posts on the reference host) and
 search. `ETEREA_DB` points the CLI at a copy, matching the rest of the CLI:

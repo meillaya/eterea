@@ -76,7 +76,7 @@ reference host on 2026-11-29 with the int4 ONNX text tower:
 | Semantic query through the CLI (reloads per process) | about 190 ms |
 | Vector storage, 768d f32 | 36.3 MB for 11,813 posts |
 | Release-fast desktop binary | 36 MiB without, 63 MiB with the feature |
-| Model files | about 207 MB on disk |
+| Model files | 207 MB EmbeddingGemma + 394 MB SigLIP on disk |
 
 The desktop service caches the decoded 36 MB matrix and reloads it only when
 the stored index fingerprint (row count and newest write) changes; the second
