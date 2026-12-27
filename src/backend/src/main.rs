@@ -1036,8 +1036,9 @@ fn ingest_file(path: &Path) -> Result<()> {
     let ingester = Ingester::new();
 
     let start = std::time::Instant::now();
-    let count = ingester.ingest_file(path, &db)?;
+    let report = ingester.ingest_file_report(path, &db)?;
     let elapsed = start.elapsed();
+    let count = report.inserted;
 
     println!(
         "✅ Imported {} bookmarks in {:.2}s",
@@ -1048,6 +1049,15 @@ fn ingest_file(path: &Path) -> Result<()> {
         "⚡ Rate: {:.0} bookmarks/second",
         count as f64 / elapsed.as_secs_f64()
     );
+    if report.parsed.rejected > 0 {
+        eprintln!(
+            "⚠️  Skipped {} malformed row(s)/entry(s):",
+            report.parsed.rejected
+        );
+        for skipped in &report.parsed.skipped {
+            eprintln!("  {}: {}", skipped.location, skipped.reason);
+        }
+    }
 
     Ok(())
 }
@@ -1313,9 +1323,9 @@ fn media_display_url(row: &eterea_core::PendingMedia) -> Option<(&str, eterea_me
     }
 }
 
-/// Build media palettes (hue for the gallery) from cached images. `--fetch`
-/// opts into downloading images that are not cached; without it the pass only
-/// uses bytes the reader has already seen.
+/// Build media palettes (hue for the gallery) from the offline vault, falling
+/// back to the bounded cache. `--fetch` opts into downloading images that are
+/// in neither; fetched bytes are persisted into the vault.
 #[cfg(feature = "semantic")]
 fn media_index(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut fetch = false;
@@ -1337,10 +1347,10 @@ fn media_index(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
 
     let db = open_database()?;
-    let cache = eterea_media::DiskCache::open(eterea_media::DiskCacheConfig::new(
+    let store = eterea_core::MediaByteStore::open(
+        eterea_core::media_vault_dir(),
         eterea_core::media_cache_dir(),
-    ))
-    .map_err(|error| anyhow!("failed to open the media cache: {error}"))?;
+    )?;
     if requeue {
         let count = db.requeue_media_missing_dimensions()?;
         println!("requeued {count} analysed media rows with no stored size");
@@ -1362,13 +1372,17 @@ fn media_index(mut args: impl Iterator<Item = String>) -> Result<()> {
                 failed += 1;
                 continue;
             };
-            let key = eterea_media::CacheKey::for_request(kind, url);
-            let bytes = match cache.get(&key) {
-                Some(bytes) => bytes,
+            let keys = eterea_core::media_lookup_keys(kind, url);
+            let bytes = match store.get_any(&keys) {
+                Some((_, bytes)) => bytes,
                 None if fetch => {
                     match eterea_media::fetch_image_bytes(url, eterea_media::MAX_INDEX_IMAGE_BYTES)
                     {
-                        Ok(bytes) => bytes,
+                        Ok(bytes) => {
+                            let key = eterea_media::CacheKey::for_request(kind, url);
+                            store.store(&key, &bytes);
+                            bytes
+                        }
                         Err(_) => {
                             db.drop_pending_media("media_palette_queue", row.media_id)?;
                             failed += 1;
@@ -1433,9 +1447,10 @@ fn siglip_model_dir() -> PathBuf {
 
 /// Fill the image-embedding queue with SigLIP 2 vision vectors.
 ///
-/// Without `--fetch` only bytes already in the media cache are embedded;
-/// `--fetch` downloads the small rendition of each image, which is what a
-/// first pass on a fresh archive needs.
+/// Without `--fetch` only bytes already in the offline vault or media cache
+/// are embedded; `--fetch` downloads the small rendition of each image and
+/// persists it into the vault, which is what a first pass on a fresh archive
+/// needs.
 #[cfg(feature = "semantic")]
 fn media_embed(mut args: impl Iterator<Item = String>) -> Result<()> {
     use eterea_core::siglip_model::{SiglipVision, SIGLIP_IMAGE_SIDE, SIGLIP_MODEL_NAME};
@@ -1481,10 +1496,10 @@ fn media_embed(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     let vision = SiglipVision::load(&vision_path)?;
     let db = open_database()?;
-    let cache = eterea_media::DiskCache::open(eterea_media::DiskCacheConfig::new(
+    let store = eterea_core::MediaByteStore::open(
+        eterea_core::media_vault_dir(),
         eterea_core::media_cache_dir(),
-    ))
-    .map_err(|error| anyhow!("failed to open the media cache: {error}"))?;
+    )?;
 
     let started = std::time::Instant::now();
     let mut embedded = 0usize;
@@ -1502,8 +1517,12 @@ fn media_embed(mut args: impl Iterator<Item = String>) -> Result<()> {
     const WORKERS: usize = 8;
     let workers = WORKERS.min(limit.unwrap_or(WORKERS).max(1));
     let (job_tx, job_rx) = std::sync::mpsc::channel::<(usize, String, String)>();
-    let (done_tx, done_rx) =
-        std::sync::mpsc::channel::<(usize, Result<Vec<u8>, eterea_media::MediaError>, f64)>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<(
+        usize,
+        Result<Vec<u8>, eterea_media::MediaError>,
+        String,
+        f64,
+    )>();
     let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
@@ -1522,11 +1541,17 @@ fn media_embed(mut args: impl Iterator<Item = String>) -> Result<()> {
                 let started = std::time::Instant::now();
                 // The small rendition is what a pass wants, but a few media
                 // only serve the original; one fallback keeps them indexed.
-                let bytes = fetcher
+                let (bytes, used_url) = match fetcher
                     .fetch(&small, eterea_media::MAX_INDEX_IMAGE_BYTES)
-                    .or_else(|_| fetcher.fetch(&original, eterea_media::MAX_INDEX_IMAGE_BYTES));
+                {
+                    Ok(bytes) => (Ok(bytes), small.clone()),
+                    Err(_) => match fetcher.fetch(&original, eterea_media::MAX_INDEX_IMAGE_BYTES) {
+                        Ok(bytes) => (Ok(bytes), original.clone()),
+                        Err(error) => (Err(error), small.clone()),
+                    },
+                };
                 let elapsed = started.elapsed().as_secs_f64();
-                if done_tx.send((index, bytes, elapsed)).is_err() {
+                if done_tx.send((index, bytes, used_url, elapsed)).is_err() {
                     break;
                 }
             }
@@ -1555,7 +1580,7 @@ fn media_embed(mut args: impl Iterator<Item = String>) -> Result<()> {
             let original = url.to_string();
             let url = eterea_logic::gallery::small_media_url(url);
             let key = eterea_media::CacheKey::for_request(kind, &url);
-            match cache.get(&key) {
+            match store.get(&key) {
                 Some(bytes) => {
                     let started = std::time::Instant::now();
                     match eterea_media::decode_rgb_center_square(&bytes, SIGLIP_IMAGE_SIDE) {
@@ -1578,13 +1603,17 @@ fn media_embed(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
         }
         for _ in 0..jobs.len() {
-            let (index, result, elapsed) = done_rx
+            let (index, result, used_url, elapsed) = done_rx
                 .recv()
                 .map_err(|_| anyhow!("image fetch workers stopped"))?;
             fetch_seconds += elapsed;
             let row = jobs[index].take().expect("one result per job");
             match result {
                 Ok(bytes) => {
+                    if let Some((_, kind)) = media_display_url(&row) {
+                        let key = eterea_media::CacheKey::for_request(kind, &used_url);
+                        store.store(&key, &bytes);
+                    }
                     let started = std::time::Instant::now();
                     let decoded = eterea_media::decode_rgb_center_square(&bytes, SIGLIP_IMAGE_SIDE);
                     decode_seconds += started.elapsed().as_secs_f64();

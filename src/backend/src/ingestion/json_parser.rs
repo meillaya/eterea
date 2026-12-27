@@ -16,6 +16,7 @@ use super::quote_metadata::{
     quoted_tweet_from_object, quoted_tweet_from_v2,
 };
 use super::url_entities::extract_links;
+use super::ParseReport;
 use crate::models::{Bookmark, BookmarkBuilder, QuotedTweet};
 use crate::{Error, Result};
 use chrono::{DateTime, Utc};
@@ -33,15 +34,25 @@ impl JsonParser {
     }
 
     pub fn parse(&self, path: &Path) -> Result<Vec<Bookmark>> {
+        Ok(self.parse_report(path)?.bookmarks)
+    }
+
+    /// Parse a JSON export from a file and report rejected entries.
+    pub fn parse_report(&self, path: &Path) -> Result<ParseReport> {
         // There is intentionally no serde "fast path" over a narrower row
         // struct here: a second row-to-bookmark mapping silently dropped the
         // fields only `convert_raw` understands (content, author_handle, tags,
         // quotes, links). One parser path keeps every supported shape equal.
         let raw = std::fs::read_to_string(path)?;
-        self.parse_str(&raw)
+        self.parse_str_report(&raw)
     }
 
     pub fn parse_str(&self, raw: &str) -> Result<Vec<Bookmark>> {
+        Ok(self.parse_str_report(raw)?.bookmarks)
+    }
+
+    /// Parse a JSON export from a string and report rejected entries.
+    pub fn parse_str_report(&self, raw: &str) -> Result<ParseReport> {
         let payload = self.extract_payload(raw)?;
 
         let root: Value = serde_json::from_str(payload)?;
@@ -53,48 +64,60 @@ impl JsonParser {
                 "Parsed {} bookmarks from eterea JSON export",
                 bookmarks.len()
             );
-            return Ok(bookmarks);
+            return Ok(ParseReport {
+                bookmarks,
+                ..ParseReport::default()
+            });
         }
 
-        if let Some(bookmarks) = self.parse_v2(&root)? {
-            debug!("Parsed {} bookmarks from X API v2 payload", bookmarks.len());
-            return Ok(bookmarks);
+        if let Some(report) = self.parse_v2_report(&root)? {
+            debug!(
+                "Parsed {} bookmarks from X API v2 payload",
+                report.bookmarks.len()
+            );
+            return Ok(report);
         }
 
         let raw_bookmarks = self.collect_entries(&root);
 
-        let mut bookmarks = Vec::new();
+        let mut report = ParseReport::default();
         for (idx, raw) in raw_bookmarks.into_iter().enumerate() {
             match self.convert_raw(raw) {
-                Ok(bookmark) => bookmarks.push(bookmark),
-                Err(e) => warn!("Skipping JSON entry {}: {}", idx, e),
+                Ok(bookmark) => report.bookmarks.push(bookmark),
+                Err(e) => {
+                    warn!("Skipping JSON entry {}: {}", idx, e);
+                    report.reject(format!("entry {idx}"), e.to_string());
+                }
             }
         }
 
         debug!(
             "Parsed {} bookmarks from JSON fallback path",
-            bookmarks.len()
+            report.bookmarks.len()
         );
-        Ok(bookmarks)
+        Ok(report)
     }
 
     /// Parse an X API v2 response (`data` + `includes`), returning `None` when
     /// the payload is not shaped like one.
-    fn parse_v2(&self, root: &Value) -> Result<Option<Vec<Bookmark>>> {
+    fn parse_v2_report(&self, root: &Value) -> Result<Option<ParseReport>> {
         let Some((entries, includes_value)) = v2_sections(root) else {
             return Ok(None);
         };
         let includes = V2Includes::from_value(includes_value);
 
-        let mut bookmarks = Vec::new();
+        let mut report = ParseReport::default();
         for (idx, entry) in entries.iter().enumerate() {
             match self.convert_v2_tweet(entry, &includes) {
-                Ok(bookmark) => bookmarks.push(bookmark),
-                Err(error) => warn!("Skipping v2 data entry {idx}: {error}"),
+                Ok(bookmark) => report.bookmarks.push(bookmark),
+                Err(error) => {
+                    warn!("Skipping v2 data entry {idx}: {error}");
+                    report.reject(format!("data[{idx}]"), error.to_string());
+                }
             }
         }
 
-        Ok(Some(bookmarks))
+        Ok(Some(report))
     }
 
     fn extract_payload<'a>(&self, raw: &'a str) -> Result<&'a str> {

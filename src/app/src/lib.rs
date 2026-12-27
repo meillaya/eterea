@@ -8,7 +8,10 @@ pub use services::app::AppServices;
 pub use services::repair::{
     check_availability, repair_missing_media, RepairEvent, RepairOptions, RepairSummary,
 };
-pub use store::{Command, Request, RequestId, Response, StoreError, StoreHandle};
+pub use store::{
+    close_all_stores, Command, Request, RequestId, Response, StoreError, StoreHandle, StoreRecv,
+    MAX_PENDING_COMMANDS,
+};
 pub use types::{
     AuthorSummary, BookmarkPage, BookmarkQuery, BookmarkSelection, BookmarkStats, BulkResult,
     CalendarData, CalendarDay, CalendarDayCount, CalendarRequest, CalendarYearData,
@@ -17,6 +20,7 @@ pub use types::{
     GraphNode, GraphRequest, HistoryDetail, HistoryEvent, HistoryItem, HistoryKind,
     HistoryListRequest, HistoryPage, HistoryState, HistorySummary, ImportBatchPreview,
     ImportBatchSummary, ImportFileResult, ImportPhase, ImportPreview, ImportPreviewItem,
-    ImportProgress, ImportSummary, LinkEntity, LinkKind, PaginatedResponse, SavedSearch,
-    SuggestedTag, SuggestedTags, TagColor, TagMutation, TopicSummary, UndoResult,
+    ImportProgress, ImportSkippedRow, ImportSummary, LinkEntity, LinkKind, PaginatedResponse,
+    SavedSearch, SuggestedTag, SuggestedTags, TagColor, TagMutation, TopicSummary,
+    TrashRestoreOutcome, UndoResult,
 };

@@ -4,6 +4,7 @@
 //! 1. Legacy (Dewey): Tweet Date, Posted By, Profile Pic, Profile URL, Handle, Tweet URL, Content, Tags, Comments, Media
 //! 2. New (Twitter/X): profile_image_url_https, screen_name, name, full_text, note_tweet_text, tweeted_at, tweet_url
 
+use super::ParseReport;
 use crate::models::{Bookmark, BookmarkBuilder};
 use crate::storage::EXPORT_CSV_MARKER as ETEREA_EXPORT_MARKER;
 use crate::{Error, Result};
@@ -73,38 +74,53 @@ impl LegacyCsvParser {
     }
 
     pub fn parse(&self, path: &Path) -> Result<Vec<Bookmark>> {
-        let file = File::open(path)?;
-        self.parse_reader(BufReader::new(file))
+        Ok(self.parse_report(path)?.bookmarks)
     }
 
     pub fn parse_str(&self, content: &str) -> Result<Vec<Bookmark>> {
-        self.parse_reader(Cursor::new(content.as_bytes()))
+        Ok(self.parse_str_report(content)?.bookmarks)
     }
 
-    fn parse_reader<R: Read>(&self, reader: R) -> Result<Vec<Bookmark>> {
+    /// Parse from a file and report malformed rows instead of dropping them.
+    pub fn parse_report(&self, path: &Path) -> Result<ParseReport> {
+        let file = File::open(path)?;
+        self.parse_reader_report(BufReader::new(file))
+    }
+
+    /// Parse from a string and report malformed rows instead of dropping them.
+    pub fn parse_str_report(&self, content: &str) -> Result<ParseReport> {
+        self.parse_reader_report(Cursor::new(content.as_bytes()))
+    }
+
+    fn parse_reader_report<R: Read>(&self, reader: R) -> Result<ParseReport> {
         let mut reader = ReaderBuilder::new()
             .has_headers(true)
             .flexible(true)
             .from_reader(reader);
 
-        let mut bookmarks = Vec::new();
+        let mut report = ParseReport::default();
 
         for (idx, result) in reader.records().enumerate() {
             match result {
                 Ok(record) => match self.parse_record(&record) {
-                    Ok(bookmark) => bookmarks.push(bookmark),
+                    Ok(bookmark) => report.bookmarks.push(bookmark),
                     Err(e) => {
                         warn!("Skipping row {}: {}", idx + 2, e);
+                        report.reject(format!("row {}", idx + 2), e.to_string());
                     }
                 },
                 Err(e) => {
                     warn!("CSV error at row {}: {}", idx + 2, e);
+                    report.reject(format!("row {}", idx + 2), e.to_string());
                 }
             }
         }
 
-        debug!("Parsed {} bookmarks from legacy CSV", bookmarks.len());
-        Ok(bookmarks)
+        debug!(
+            "Parsed {} bookmarks from legacy CSV",
+            report.bookmarks.len()
+        );
+        Ok(report)
     }
 
     fn parse_record(&self, record: &csv::StringRecord) -> Result<Bookmark> {
@@ -196,38 +212,50 @@ impl NewCsvParser {
     }
 
     pub fn parse(&self, path: &Path) -> Result<Vec<Bookmark>> {
-        let file = File::open(path)?;
-        self.parse_reader(BufReader::new(file))
+        Ok(self.parse_report(path)?.bookmarks)
     }
 
     pub fn parse_str(&self, content: &str) -> Result<Vec<Bookmark>> {
-        self.parse_reader(Cursor::new(content.as_bytes()))
+        Ok(self.parse_str_report(content)?.bookmarks)
     }
 
-    fn parse_reader<R: Read>(&self, reader: R) -> Result<Vec<Bookmark>> {
+    /// Parse from a file and report malformed rows instead of dropping them.
+    pub fn parse_report(&self, path: &Path) -> Result<ParseReport> {
+        let file = File::open(path)?;
+        self.parse_reader_report(BufReader::new(file))
+    }
+
+    /// Parse from a string and report malformed rows instead of dropping them.
+    pub fn parse_str_report(&self, content: &str) -> Result<ParseReport> {
+        self.parse_reader_report(Cursor::new(content.as_bytes()))
+    }
+
+    fn parse_reader_report<R: Read>(&self, reader: R) -> Result<ParseReport> {
         let mut reader = ReaderBuilder::new()
             .has_headers(true)
             .flexible(true)
             .from_reader(reader);
 
-        let mut bookmarks = Vec::new();
+        let mut report = ParseReport::default();
 
         for (idx, result) in reader.records().enumerate() {
             match result {
                 Ok(record) => match self.parse_record(&record) {
-                    Ok(bookmark) => bookmarks.push(bookmark),
+                    Ok(bookmark) => report.bookmarks.push(bookmark),
                     Err(e) => {
                         warn!("Skipping row {}: {}", idx + 2, e);
+                        report.reject(format!("row {}", idx + 2), e.to_string());
                     }
                 },
                 Err(e) => {
                     warn!("CSV error at row {}: {}", idx + 2, e);
+                    report.reject(format!("row {}", idx + 2), e.to_string());
                 }
             }
         }
 
-        debug!("Parsed {} bookmarks from new CSV", bookmarks.len());
-        Ok(bookmarks)
+        debug!("Parsed {} bookmarks from new CSV", report.bookmarks.len());
+        Ok(report)
     }
 
     fn parse_record(&self, record: &csv::StringRecord) -> Result<Bookmark> {

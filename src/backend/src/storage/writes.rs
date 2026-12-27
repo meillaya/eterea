@@ -7,7 +7,7 @@
 //! snapshot is refreshed once per write batch.
 
 use super::database::Database;
-use crate::models::{Bookmark, HistorySummary};
+use crate::models::{tag_key, Bookmark, HistorySummary};
 use crate::{Error, Result};
 use rusqlite::{params, CachedStatement, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -65,8 +65,9 @@ impl<'conn> BookmarkInsertStatements<'conn> {
                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                            ?16, ?17)"#,
             )?,
-            tag: conn.prepare_cached("INSERT OR IGNORE INTO tags (name) VALUES (?1)")?,
-            tag_id: conn.prepare_cached("SELECT id FROM tags WHERE name = ?1")?,
+            tag: conn
+                .prepare_cached("INSERT OR IGNORE INTO tags (name, name_key) VALUES (?1, ?2)")?,
+            tag_id: conn.prepare_cached("SELECT id FROM tags WHERE name_key = ?1")?,
             bookmark_tag: conn.prepare_cached(
                 "INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id) VALUES (?1, ?2)",
             )?,
@@ -335,14 +336,15 @@ impl Database {
         }
 
         for tag in &bookmark.tags {
-            let tag_id = match statements.tag_ids.get(tag).copied() {
+            let key = tag_key(tag);
+            let tag_id = match statements.tag_ids.get(&key).copied() {
                 Some(tag_id) => tag_id,
                 None => {
-                    statements.tag.execute(params![tag])?;
+                    statements.tag.execute(params![tag, key])?;
                     let tag_id: i64 = statements
                         .tag_id
-                        .query_row(params![tag], |row| row.get(0))?;
-                    statements.tag_ids.insert(tag.clone(), tag_id);
+                        .query_row(params![key], |row| row.get(0))?;
+                    statements.tag_ids.insert(key, tag_id);
                     tag_id
                 }
             };
@@ -518,14 +520,15 @@ impl Database {
         if !bookmark.tags.is_empty() {
             let mut tags_changed = false;
             for tag in &bookmark.tags {
-                let tag_id = match statements.tag_ids.get(tag).copied() {
+                let key = tag_key(tag);
+                let tag_id = match statements.tag_ids.get(&key).copied() {
                     Some(tag_id) => tag_id,
                     None => {
-                        statements.tag.execute(params![tag])?;
+                        statements.tag.execute(params![tag, key])?;
                         let tag_id: i64 = statements
                             .tag_id
-                            .query_row(params![tag], |row| row.get(0))?;
-                        statements.tag_ids.insert(tag.clone(), tag_id);
+                            .query_row(params![key], |row| row.get(0))?;
+                        statements.tag_ids.insert(key, tag_id);
                         tag_id
                     }
                 };

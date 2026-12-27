@@ -12,6 +12,11 @@
 //! network, no filename extension). The sniffers are bounded header/block walks:
 //! truncated or garbage input ends the walk instead of panicking, and the caller
 //! then gets the encoded fallback.
+//!
+//! AVIF is recognized from its ISO-BMFF `ftyp` + `ispe` header for validation
+//! and decoded-size budgeting, but it is never resized here: the `image`
+//! dependency is built without an AVIF decoder, so AVIF stays encoded and the
+//! shell's own decoder renders it.
 
 use std::io::Cursor;
 
@@ -106,6 +111,18 @@ pub(crate) fn decode_for_display(bytes: &[u8], target: Option<u32>) -> DecodeOut
             estimated_decoded_bytes: facts.estimate(),
         },
     }
+}
+
+/// Whether `bytes` has a recognized image container header and usable
+/// dimensions.
+///
+/// This is the promotion gate for durable stores: it rejects HTML error pages,
+/// text and truncated headers that happen to arrive under a generic
+/// `application/octet-stream` response. AVIF is recognized from its ISO-BMFF
+/// `ftyp` + `ispe` header (so it is stored and budgeted honestly) even though
+/// this crate has no AVIF decoder and never resizes it.
+pub(crate) fn is_recognized_image(bytes: &[u8]) -> bool {
+    sniff(bytes).is_some()
 }
 
 /// Build the [`ImagePayload`] the worker sends for one fetched image.

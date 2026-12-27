@@ -17,4 +17,4 @@ pub use history::{
 pub use link::{normalize_links, LinkEntity, LinkKind};
 pub use media::{playback_url_from_variants_json, Media, MediaType, MAX_MEDIA_PER_BOOKMARK};
 pub use quote::QuotedTweet;
-pub use tag::{TagColor, TagMutation};
+pub use tag::{tag_key, TagColor, TagMutation};

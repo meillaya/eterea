@@ -46,9 +46,15 @@ pub fn is_allowed_media_url(url: &str) -> bool {
     {
         return false;
     }
-    let Some(rest) = url.strip_prefix("https://") else {
+    // The shared predicate compares the scheme case-insensitively, so
+    // `HTTPS://` is accepted there; normalize the same way here instead of
+    // requiring the lower-case literal.
+    let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
     // Stop at any URI delimiter, not only '/'; a query can follow the host
     // directly (`https://127.0.0.1?x`), which a naive split would miss.
     let authority = rest.split(['/', '?']).next().unwrap_or(rest);
@@ -137,6 +143,11 @@ mod tests {
             "https://x.com/a/status/1",
             "https://media.example.com:8443/path/to/file.png?format=jpg&name=small",
             "https://example.com",
+            // The shared predicate accepts a case-insensitive scheme; the
+            // media gate must normalize it the same way.
+            "HTTPS://pbs.twimg.com/media/x.jpg",
+            "Https://x.com/a/status/1",
+            "HTTPS://example.com:8443/x.png",
         ] {
             assert!(is_allowed_media_url(url), "{url}");
         }
@@ -193,6 +204,8 @@ mod tests {
             "https://127.0.0.1?x=1",
             "https://[::1]?x=1",
             "https://media.localhost?x=1",
+            "HTTPS://127.0.0.1/x.jpg",
+            "HTTPS://localhost/x.jpg",
         ] {
             assert!(!is_allowed_media_url(url), "{url}");
         }

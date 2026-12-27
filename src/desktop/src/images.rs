@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use eterea_logic::image_budget::ByteBudget;
 use eterea_media::{
-    CacheStats, DiskCacheConfig, ImageKind, ImagePayload, MediaError, MediaEvent, MediaManager,
-    MediaManagerConfig, VaultStats,
+    CacheStats, CacheStatus, DiskCacheConfig, ImageKind, ImagePayload, MediaError, MediaEvent,
+    MediaManager, MediaManagerConfig, VaultStats,
 };
 use rune::{Image, ImageCache};
 
@@ -30,12 +30,18 @@ const MAX_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_FAILED_KEYS: usize = 1024;
 /// How often `ETEREA_MEMORY_LOG=1` prints the cache accounting.
 const MEMORY_LOG_INTERVAL: Duration = Duration::from_secs(1);
+/// First wait before retrying a transiently failed image; doubles per attempt.
+const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(500);
+/// The longest wait between transient retries.
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(4);
 
 /// One displayed image and what it costs the budget.
 struct Slot {
     image: Image,
     /// Longest decoded edge in device pixels; `0` is the original size.
     target_px: u32,
+    /// The request kind, so a failed decode can invalidate the right cache entry.
+    kind: ImageKind,
 }
 
 /// A request that is on the media workers right now.
@@ -53,6 +59,9 @@ struct DeferredRequest {
     kind: ImageKind,
     target: u32,
     thumb: bool,
+    /// When this request may be re-enqueued. Queue-full deferrals are ready at
+    /// once; transient failures wait out a bounded backoff.
+    ready_at: Instant,
 }
 
 /// Which requested size a decoded slot serves.
@@ -113,6 +122,8 @@ fn memory_log_enabled() -> bool {
 pub struct ImageStore {
     cache: Option<ImageCache>,
     manager: Option<MediaManager>,
+    /// Why the media manager could not be constructed, for an honest status.
+    manager_error: Option<String>,
     /// Image handles shown on screen.
     images: HashMap<String, Slot>,
     /// Which slot size serves which key, and when it was last needed.
@@ -144,6 +155,7 @@ impl ImageStore {
         Self {
             cache: None,
             manager: None,
+            manager_error: None,
             images: HashMap::new(),
             budget: ByteBudget::new(),
             budget_limit: DEFAULT_BUDGET_BYTES,
@@ -183,10 +195,14 @@ impl ImageStore {
         if let Some(dir) = thumbs_dir {
             config = config.with_thumbs(dir);
         }
-        let manager = MediaManager::new(config).ok();
+        let (manager, manager_error) = match MediaManager::new(config) {
+            Ok(manager) => (Some(manager), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         Self {
             cache: Some(cache),
             manager,
+            manager_error,
             images: HashMap::new(),
             budget: ByteBudget::new(),
             budget_limit: budget_from_env(),
@@ -233,6 +249,7 @@ impl ImageStore {
             Slot {
                 image,
                 target_px: 0,
+                kind: ImageKind::Image,
             },
         );
     }
@@ -245,6 +262,28 @@ impl ImageStore {
     /// Keys the worker queue refused that are waiting for room.
     pub fn has_deferred(&self) -> bool {
         !self.deferred.is_empty()
+    }
+
+    /// Why the media manager could not be constructed, if it failed.
+    pub fn manager_error(&self) -> Option<&str> {
+        self.manager_error.as_deref()
+    }
+
+    /// State of the configured image disk cache, if a manager exists.
+    pub fn cache_status(&self) -> Option<CacheStatus> {
+        self.manager.as_ref().map(|manager| manager.cache_status())
+    }
+
+    /// How long until the earliest deferred request may run again.
+    pub fn next_retry_in(&self) -> Option<Duration> {
+        if !self.has_deferred() {
+            return None;
+        }
+        let now = Instant::now();
+        self.deferred
+            .iter()
+            .map(|queued| queued.ready_at.saturating_duration_since(now))
+            .min()
     }
 
     /// Whether a key failed terminally this session.
@@ -262,6 +301,11 @@ impl ImageStore {
         self.failed.clear();
         self.failed_order.clear();
         self.retries.clear();
+        // Re-arm backed-off retries so the manual command acts now.
+        let now = Instant::now();
+        for queued in &mut self.deferred {
+            queued.ready_at = now;
+        }
     }
 
     pub fn cache_stats(&self) -> Option<CacheStats> {
@@ -440,7 +484,7 @@ impl ImageStore {
                         // Cancelled while queued: the late payload is dropped.
                         continue;
                     };
-                    self.install(&queued.key, queued.target, payload);
+                    self.install(&queued.key, queued.kind, queued.target, payload);
                     changed = true;
                 }
                 MediaEvent::ImageFailed { id, kind, error } => {
@@ -453,11 +497,13 @@ impl ImageStore {
                     // this session (a bad URL, an unsafe host, a 404).
                     if is_transient(&error) && *attempts < 2 {
                         *attempts += 1;
+                        let delay = retry_delay(*attempts);
                         self.deferred.push(DeferredRequest {
                             key: queued.key,
                             kind: queued.kind,
                             target: queued.target,
                             thumb: queued.thumb,
+                            ready_at: Instant::now() + delay,
                         });
                     } else {
                         self.mark_failed(&queued.key);
@@ -469,11 +515,12 @@ impl ImageStore {
         }
         // The request queue drained while events were handled: give deferred
         // keys another try before waiting for the next poll.
-        while let Some(deferred) = self.deferred.first() {
-            let key = deferred.key.clone();
-            let kind = deferred.kind;
-            let target = deferred.target;
-            let thumb = deferred.thumb;
+        let now = Instant::now();
+        while let Some(position) = self.next_ready_deferred(now) {
+            let key = self.deferred[position].key.clone();
+            let kind = self.deferred[position].kind;
+            let target = self.deferred[position].target;
+            let thumb = self.deferred[position].thumb;
             let Some(manager) = self.manager.as_ref() else {
                 break;
             };
@@ -486,7 +533,7 @@ impl ImageStore {
             }
             match manager.enqueue_image(request) {
                 Ok(()) => {
-                    self.deferred.remove(0);
+                    self.deferred.remove(position);
                     self.pending.insert(
                         id,
                         PendingRequest {
@@ -499,13 +546,38 @@ impl ImageStore {
                 }
                 Err(MediaError::QueueFull) => break,
                 Err(_) => {
-                    self.deferred.remove(0);
+                    self.deferred.remove(position);
                     self.mark_failed(&key);
                 }
             }
         }
+        // A decode that failed after the bytes arrived must not leave the same
+        // unusable bytes in the vault/cache for the next request to read again.
+        let mut broken: Vec<(String, ImageKind)> = self
+            .images
+            .iter()
+            .filter(|(_, slot)| slot.image.error().is_some())
+            .map(|(key, slot)| (key.clone(), slot.kind))
+            .collect();
+        broken.sort_by(|left, right| left.0.cmp(&right.0));
+        for (key, kind) in broken {
+            self.images.remove(&key);
+            self.budget.remove(&key);
+            if let Some(manager) = self.manager.as_ref() {
+                manager.invalidate_image(kind, &key);
+            }
+            self.mark_failed(&key);
+            changed = true;
+        }
         self.log_memory();
         changed
+    }
+
+    /// Position of the first deferred request whose backoff has elapsed.
+    fn next_ready_deferred(&self, now: Instant) -> Option<usize> {
+        self.deferred
+            .iter()
+            .position(|queued| queued.ready_at <= now)
     }
 
     fn enqueue_or_defer(&mut self, key: &str, kind: ImageKind, target: u32, thumb: bool) {
@@ -539,12 +611,13 @@ impl ImageStore {
                 kind,
                 target,
                 thumb,
+                ready_at: Instant::now(),
             }),
             Err(_) => self.mark_failed(key),
         }
     }
 
-    fn install(&mut self, key: &str, target: u32, payload: ImagePayload) {
+    fn install(&mut self, key: &str, kind: ImageKind, target: u32, payload: ImagePayload) {
         let Some(cache) = self.cache.as_ref() else {
             return;
         };
@@ -567,6 +640,7 @@ impl ImageStore {
             Slot {
                 image,
                 target_px: target,
+                kind,
             },
         );
     }
@@ -613,9 +687,21 @@ fn is_transient(error: &MediaError) -> bool {
     }
 }
 
+/// Bounded exponential backoff for a transient image failure.
+fn retry_delay(attempts: u8) -> Duration {
+    let exponent = attempts.saturating_sub(1).min(4);
+    RETRY_BACKOFF_BASE
+        .saturating_mul(1u32 << exponent)
+        .min(RETRY_BACKOFF_MAX)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{mip_weight, target_covers};
+    use super::{
+        mip_weight, retry_delay, target_covers, DeferredRequest, ImageKind, ImageStore,
+        RETRY_BACKOFF_MAX,
+    };
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_target_covers_itself_and_smaller_sizes() {
@@ -640,5 +726,38 @@ mod tests {
         // 1000x500 RGBA is 2,000,000 bytes; the mip chain adds a third.
         assert_eq!(mip_weight(1000, 500), 2_666_666);
         assert_eq!(mip_weight(0, 500), 0);
+    }
+
+    #[test]
+    fn transient_retry_backoff_grows_and_is_bounded() {
+        assert_eq!(retry_delay(1), Duration::from_millis(500));
+        assert_eq!(retry_delay(2), Duration::from_millis(1000));
+        assert_eq!(retry_delay(3), Duration::from_millis(2000));
+        assert_eq!(retry_delay(4), Duration::from_millis(4000));
+        assert_eq!(retry_delay(200), RETRY_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn a_backed_off_request_is_not_ready_before_its_deadline() {
+        let now = Instant::now();
+        let mut store = ImageStore::empty();
+        store.deferred.push(DeferredRequest {
+            key: "https://example.com/a.jpg".into(),
+            kind: ImageKind::Image,
+            target: 720,
+            thumb: false,
+            ready_at: now + Duration::from_secs(2),
+        });
+        assert_eq!(store.next_ready_deferred(now), None);
+        assert!(store.deferred[0].ready_at > now);
+        assert!(store.next_retry_in().is_some());
+        assert_eq!(
+            store.next_ready_deferred(now + Duration::from_secs(2)),
+            Some(0)
+        );
+        // The manual retry command re-arms pending backoffs immediately.
+        store.retry_failed();
+        assert!(store.deferred[0].ready_at <= Instant::now());
+        assert_eq!(store.next_ready_deferred(Instant::now()), Some(0));
     }
 }

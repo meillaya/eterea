@@ -1,3 +1,4 @@
+use crate::types::TrashRestoreOutcome;
 use anyhow::{bail, Context, Result};
 use eterea_core::{BackupInfo, Database, IntegrityReport, RestoreSummary};
 use std::path::{Path, PathBuf};
@@ -207,9 +208,25 @@ impl AppServices {
         Ok(self.db.trash_count()?)
     }
 
-    /// Restore the newest deleted post from the trash.
-    pub fn restore_deleted(&self) -> Result<Option<eterea_core::Bookmark>> {
-        Ok(self.db.restore_latest_trash()?)
+    /// Restore the newest deleted post from the trash, distinguishing an empty
+    /// trash from a conflict with a post that is already live.
+    ///
+    /// `restore_latest_trash` returns `None` for both an empty trash and a
+    /// conflict on the newest entry (the backend rolls the restore back and
+    /// leaves the entry in place). When a row is still listed the newest entry
+    /// conflicted, so the reader can be told the post is already present
+    /// instead of "nothing to restore".
+    pub fn restore_deleted(&self) -> Result<TrashRestoreOutcome> {
+        if let Some(bookmark) = self.db.restore_latest_trash()? {
+            return Ok(TrashRestoreOutcome::Restored(Box::new(bookmark)));
+        }
+        let (entries, _total) = self.db.list_trash(0, 1)?;
+        Ok(match entries.into_iter().next() {
+            Some(entry) => TrashRestoreOutcome::AlreadyPresent {
+                bookmark_id: entry.bookmark_id,
+            },
+            None => TrashRestoreOutcome::NotFound,
+        })
     }
 
     /// Drop every recoverable deletion.

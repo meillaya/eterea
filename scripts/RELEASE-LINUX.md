@@ -38,7 +38,8 @@ Output:
 dist/
   eterea-<version>-linux-x86_64/
     eterea                  ELF, RUNPATH=$ORIGIN/lib (direct launch)
-    eterea-launcher         POSIX sh, runs eterea through lib/ld-linux-...so.2
+    eterea-launcher         POSIX sh, runs eterea through a host loader with lib/
+                            (uses a bundled loader only with --bundle-glibc)
     lib/                    collected runtime libraries (62 in the 2026-11-17 bundle)
     share/applications/eterea.desktop
     share/icons/hicolor/... 16/32/64/128/256/512 png + scalable svg
@@ -84,10 +85,11 @@ Then:
 
 * `eterea` gets `RUNPATH=$ORIGIN/lib` (patchelf); every bundled library gets
   `RUNPATH=$ORIGIN` so transitive dependencies resolve inside `lib/`.
-* `eterea-launcher` exists because an ELF interpreter path cannot be made
-  relative: it execs the bundled loader with `--library-path lib`, which makes
-  the bundle runnable on hosts without the build environment's `/nix/store`
-  glibc. The desktop entry still points at `eterea` (direct, RPATH fixed).
+* `eterea-launcher` is optional: it locates a host dynamic loader (`/lib64`,
+  `/lib`, `/usr/lib`, `/usr/lib64`) and execs it with `--library-path lib`. It
+  falls back to a bundled loader only in a `--bundle-glibc` bundle, and fails
+  with a clear message otherwise. The desktop entry runs `eterea` directly
+  (`Exec=eterea %U`, RPATH fixed).
 * The packager refuses to package a `--skip-build` binary older than the desktop
   sources. A failed build is a hard error; it never falls back to an old binary.
 * `PROVENANCE.md` contains name/version/target/source commit/build command/date
@@ -191,12 +193,16 @@ the bytes a user downloads, without any Nix environment.
 ## Known limits
 
 * Bundle is Linux x86_64 only, built with Rust 1.99.1 from the pinned devenv.
-* The direct ELF keeps the build environment's ELF interpreter path; it runs on
-  the build host/NixOS and in the release job. On other distributions use
-  `eterea-launcher` (bundled loader+glibc), which is what the uploaded-artifact
-  smoke job verifies.
-* Bundling glibc + loader is ~2.5 MB of the archive and is the standard trade-off
-  for running outside the build environment; signing/notarization is not done.
+* The direct ELF's interpreter is rewritten to `/lib64/ld-linux-x86-64.so.2`
+  (override with `--interpreter`); glibc is not bundled by default, so the
+  bundle uses the host glibc. `eterea-launcher` is the optional portable path:
+  it prefers a host loader and falls back to a bundled loader only with
+  `--bundle-glibc`; it is what the uploaded-artifact smoke job verifies. The
+  desktop entry runs `eterea` directly.
+* `--bundle-glibc` ships the build loader + glibc (~2.5 MB of the archive) for
+  self-contained runs, but a bundled glibc cannot load host GPU drivers built
+  against a newer glibc (see the 2026-11-17 incident). Signing/notarization is
+  not done.
 * Mesa lavapipe is only used for the CI/headless smoke. A desktop session uses
   its normal GPU driver; there is no GPU in the CI runner.
 * No `.desktop` validation tool (`desktop-file-validate`) or `shellcheck` was

@@ -95,14 +95,12 @@ current code, not the changelog:
 | Headless UI matrix | Present with 136 captures and accessibility/copy checks. Not wired into CI (Recommendation 4). | `verification/ui/matrix.json`; `docs/verification/ui-harness.md:77` |
 
 Still open from the seed and relevant here: offset-based paging
-(`B-app-store-1/4`; Recommendation 5) and parser row loss (`B-CD-6`;
-Recommendation 6). Other seed defects not listed here are reliability or
-data-integrity questions that belong to the bug-audit workstream, and this brief
-does not re-litigate them. For example, the store thread still has no panic
-containment and `shutdown()` is still never called from `main`; those are
-reliability fixes, not product research, and the release profile's
-`panic = "abort"` means catch-unwind has to be a deliberate design choice, so
-they are not repeated here.
+(`B-app-store-1/4`; Recommendation 5). Parser row loss (`B-CD-6`;
+Recommendation 6) has since been addressed in the audit remediation. Other seed
+defects not listed here are reliability or data-integrity questions that belong
+to the bug-audit workstream, and this brief does not re-litigate them. Store
+panic containment, `shutdown()` from `main`, and the release profile's
+`panic = "unwind"` setting were also addressed by that pass.
 
 ---
 
@@ -927,13 +925,11 @@ workstream:
   and a design decision about quote-card click semantics (SPEC currently says
   the quote card opens the current post); it is a natural follow-up after the
   reading-contract work, not a claim of broken current behavior.
-- **Panic containment in the store/media workers.** No `catch_unwind` exists,
-  but the release profile sets `panic = "abort"` (`Cargo.toml`, release
-  profile), so containment requires a deliberate profile change. This belongs
-  in the reliability/bug pass, not a product research recommendation.
-- **`StoreHandle::shutdown` never called from `main`.** Confirmed absent, but
-  the actor commits writes before replying and this is a bug-audit item; it is
-  not a reading or discovery improvement.
+- **Panic containment in the store/media workers.** Addressed in the audit
+  remediation together with the release profile's `panic = "unwind"` setting;
+  not a product research recommendation.
+- **`StoreHandle::shutdown` never called from `main`.** Addressed in the audit
+  remediation; not a reading or discovery improvement.
 - **A key-sheet generated from the keymap, `g g`/`G`, responsive marginalia.**
   The SPEC records these as tracked follow-ups. They are small polish items; the
   current tree implements `g g`/`G` per `docs/features.md`, and the key sheet is

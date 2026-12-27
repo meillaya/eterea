@@ -233,6 +233,31 @@ fn u24_le(value: u32) -> [u8; 3] {
     [bytes[0], bytes[1], bytes[2]]
 }
 
+/// A minimal structurally valid progressive MP4: `ftyp` + `moov` + `mdat`.
+///
+/// The media payload is arbitrary bytes because the video cache validates the
+/// ISO-BMFF box structure, not codecs; ffmpeg is replaced by a fake in tests.
+pub(crate) fn mp4_bytes(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + payload.len());
+    out.extend_from_slice(&16_u32.to_be_bytes());
+    out.extend_from_slice(b"ftyp");
+    out.extend_from_slice(b"isom");
+    out.extend_from_slice(&0_u32.to_be_bytes());
+    out.extend_from_slice(&8_u32.to_be_bytes());
+    out.extend_from_slice(b"moov");
+    let mdat_len = u32::try_from(8 + payload.len()).expect("mp4 fixture fits u32");
+    out.extend_from_slice(&mdat_len.to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    out.extend_from_slice(payload);
+    out
+}
+
+/// A valid minimal MP4 fixture of exactly `total` bytes.
+pub(crate) fn mp4_bytes_of_len(total: usize) -> Vec<u8> {
+    assert!(total >= 32, "minimal MP4 fixture is 32 bytes");
+    mp4_bytes(&vec![0x5a; total - 32])
+}
+
 /// One RIFF-style chunk with its 8-byte header and even-length padding.
 fn webp_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + data.len() + (data.len() & 1));

@@ -36,7 +36,7 @@ has actually been captured.
   `ETEREA_EMBED_MODEL`/`ETEREA_EMBED_TOKENIZER`, and
   `docs/design/semantic-search.md` has the measurements. Default builds are
   unchanged and do not compile ONNX Runtime.
-- The archive schema is now v10. Schema v9 added the storage half of the
+- The archive schema is now v11. Schema v9 added the storage half of the
   optional semantic index: `post_embeddings` holds one vector per bookmark keyed by model name,
   `embedding_queue` is kept fed by triggers on bookmark and quoted-post text,
   and opening an existing archive queues its bookmarks once while leaving posts
@@ -53,6 +53,11 @@ has actually been captured.
   for the colour gallery and optional image embeddings, keyed to the media row
   rather than the cache path. Triggers feed both queues for new media and URL
   updates, and opening an older archive queues every existing media row once.
+- Schema v11 adds `tags.name_key`, backfilled with Unicode-lowercase keys and
+  indexed uniquely after merging pre-existing case-duplicate tags and their
+  links, colours and FTS text. Tag identity no longer depends on SQLite's
+  ASCII-only `NOCASE`, so Unicode-cased tag spellings cannot split or fake a
+  mutation.
 - A `release-fast` profile now exists for local performance checks. It inherits
   the shipped `release` settings and swaps fat LTO and one codegen unit for thin
   LTO and sixteen, which took a cold desktop build from 5 min 44 s to 1 min 42 s

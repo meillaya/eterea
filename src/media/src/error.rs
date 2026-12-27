@@ -50,6 +50,11 @@ pub enum MediaError {
     InvalidConfig,
     /// A local file operation failed (destination path, cache I/O).
     Io,
+    /// A media worker panicked while handling the request.
+    ///
+    /// Reported when the worker pool catches a panic; the shipped release
+    /// profile uses unwind, so this typed failure applies there too.
+    Internal,
 }
 
 impl fmt::Display for MediaError {
@@ -77,6 +82,7 @@ impl fmt::Display for MediaError {
             Self::SyndicationResponse => f.write_str("unreadable post payload"),
             Self::InvalidConfig => f.write_str("invalid media configuration"),
             Self::Io => f.write_str("local file error"),
+            Self::Internal => f.write_str("internal media error"),
         }
     }
 }

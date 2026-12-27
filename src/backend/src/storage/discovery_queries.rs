@@ -5,6 +5,7 @@
 //! display data.
 
 use super::database::Database;
+use crate::models::tag_key;
 use crate::Result;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -126,8 +127,8 @@ impl Database {
                 AND a.tag_id < b.tag_id
                JOIN tags first_tag ON first_tag.id = a.tag_id
                JOIN tags second_tag ON second_tag.id = b.tag_id
-               WHERE a.tag_id IN (SELECT id FROM tags WHERE name IN ({placeholders}))
-                 AND b.tag_id IN (SELECT id FROM tags WHERE name IN ({placeholders}))
+               WHERE a.tag_id IN (SELECT id FROM tags WHERE name_key IN ({placeholders}))
+                 AND b.tag_id IN (SELECT id FROM tags WHERE name_key IN ({placeholders}))
                GROUP BY a.tag_id, b.tag_id
                ORDER BY shared_bookmarks DESC, pair_first ASC, pair_second ASC
                LIMIT ?"#
@@ -140,12 +141,13 @@ impl Database {
             .chain(std::iter::once(""))
             .collect::<Vec<&str>>();
         // The LIMIT placeholder must be an integer, so bind it separately.
-        let mut values: Vec<rusqlite::types::Value> = tags
+        let keys: Vec<String> = tags.iter().map(|tag| tag_key(tag)).collect();
+        let mut values: Vec<rusqlite::types::Value> = keys
             .iter()
             .map(|tag| rusqlite::types::Value::Text(tag.clone()))
             .collect();
         values.extend(
-            tags.iter()
+            keys.iter()
                 .map(|tag| rusqlite::types::Value::Text(tag.clone())),
         );
         values.push(rusqlite::types::Value::Integer(limit as i64));

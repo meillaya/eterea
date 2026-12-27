@@ -10,6 +10,13 @@
 //! wall-clock budget and byte cap, while `timeout` bounds each connect, header
 //! wait and individual body read.
 //!
+//! Environment proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and
+//! their lower-case forms) are deliberately ignored: the agent is built with
+//! `.proxy(None)`, so media traffic always connects directly. ureq's proxy
+//! support (and SOCKS) is not enabled here, and silently honoring a proxy
+//! would send every media URL to a process that can observe it; callers that
+//! need a proxy must provide it at the OS/TUN level.
+//!
 //! Before any body byte is read, the response `Content-Type` is checked with
 //! the same media policy the rest of the crate documents: image fetches accept
 //! only the `eterea_logic::is_image_mime` allowlist, and video downloads accept
@@ -98,7 +105,8 @@ impl HttpClient {
     /// `timeout` bounds connection setup, the response-header wait and each
     /// individual read (a stalled body times out), not the total body duration.
     /// The caller is responsible for providing a non-zero duration and for its
-    /// own total-time budget.
+    /// own total-time budget. Environment proxy settings are not consulted:
+    /// the agent is explicitly built without a proxy.
     pub(crate) fn new(timeout: Duration) -> Self {
         let config = ureq::Agent::config_builder()
             // A whole-exchange budget would cap every video body at one
@@ -113,6 +121,9 @@ impl HttpClient {
             .https_only(true)
             // Redirects are followed manually so every hop can be validated.
             .max_redirects(0)
+            // Explicit policy: never pick up HTTPS_PROXY/ALL_PROXY from the
+            // environment (see the module documentation).
+            .proxy(None)
             .user_agent(USER_AGENT)
             .build();
         Self {
@@ -500,6 +511,37 @@ mod tests {
     #[test]
     fn client_configures_without_network() {
         let _client = HttpClient::new(Duration::from_secs(20));
+    }
+
+    #[test]
+    fn environment_proxies_are_ignored() {
+        let _process = crate::test_support::process_test_lock();
+        let keys = [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ];
+        let previous: Vec<(&str, Option<std::ffi::OsString>)> = keys
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            std::env::set_var(key, "http://127.0.0.1:9");
+        }
+        let client = HttpClient::new(Duration::from_secs(1));
+        assert!(
+            client.agent.config().proxy().is_none(),
+            "media client must not honor environment proxies"
+        );
+        for (key, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
     }
 
     #[test]

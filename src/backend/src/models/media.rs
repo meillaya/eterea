@@ -217,22 +217,76 @@ impl MediaType {
     }
 
     pub fn from_url(url: &str) -> Self {
-        let lower = url.to_lowercase();
-        if lower.contains(".gif") || lower.contains("gif") {
-            Self::Gif
-        } else if lower.contains(".mp4") || lower.contains("video") {
-            Self::Video
-        } else if lower.contains(".jpg")
-            || lower.contains(".jpeg")
-            || lower.contains(".png")
-            || lower.contains(".webp")
-            || lower.contains("pbs.twimg.com")
+        let trimmed = url.trim();
+        let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+        let (location, query) = match without_fragment.split_once('?') {
+            Some((location, query)) => (location, Some(query)),
+            None => (without_fragment, None),
+        };
+        let (host, path) = split_host_and_path(location);
+
+        // The path extension is authoritative: ordinary words in a path, query
+        // or hostname must never turn an image into a video/GIF (or back).
+        let extension = path
+            .rsplit('/')
+            .next()
+            .and_then(|segment| segment.rsplit_once('.'))
+            .map(|(_, extension)| extension.to_ascii_lowercase())
+            .filter(|extension| !extension.is_empty());
+        if let Some(media_type) = extension.as_deref().and_then(media_type_for_extension) {
+            return media_type;
+        }
+
+        // X's image URLs often carry the format as a query parameter instead
+        // of a path extension (for example `?format=jpg&name=small`).
+        if let Some(media_type) = query
+            .and_then(query_format)
+            .and_then(|format| media_type_for_extension(&format))
         {
-            Self::Image
-        } else {
-            Self::Unknown
+            return media_type;
+        }
+
+        match host.as_str() {
+            "pbs.twimg.com" | "abs.twimg.com" => Self::Image,
+            "video.twimg.com" => Self::Video,
+            _ => Self::Unknown,
         }
     }
+}
+
+fn media_type_for_extension(extension: &str) -> Option<MediaType> {
+    match extension {
+        "gif" => Some(MediaType::Gif),
+        "mp4" | "m4v" | "mov" | "webm" => Some(MediaType::Video),
+        "jpg" | "jpeg" | "png" | "webp" | "avif" | "bmp" => Some(MediaType::Image),
+        _ => None,
+    }
+}
+
+/// Split a URL's location part into a lowercase host and its path.
+///
+/// Deliberately small and dependency-free: only scheme, userinfo, port and the
+/// first path slash matter for media classification.
+fn split_host_and_path(location: &str) -> (String, &str) {
+    let after_scheme = location
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(location);
+    let (authority, path) = match after_scheme.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => (after_scheme, ""),
+    };
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    (host.to_ascii_lowercase(), path)
+}
+
+fn query_format(query: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        key.eq_ignore_ascii_case("format")
+            .then(|| value.to_ascii_lowercase())
+    })
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -307,5 +361,75 @@ mod tests {
             Some("https://video.twimg.com/a/clip.mp4"),
             "legacy mp4 variant_url remains playable"
         );
+    }
+
+    #[test]
+    fn media_type_classifies_by_path_extension_and_host_not_substrings() {
+        assert_eq!(
+            MediaType::from_url("https://example.com/gif/notes"),
+            MediaType::Unknown,
+            "the word gif in a path is not a GIF extension"
+        );
+        assert_eq!(
+            MediaType::from_url("https://example.com/video/123"),
+            MediaType::Unknown,
+            "the word video in a path is not a video extension"
+        );
+        assert_eq!(
+            MediaType::from_url("https://gif.example.com/photo.jpg"),
+            MediaType::Image,
+            "host text must not override a real image extension"
+        );
+        assert_eq!(
+            MediaType::from_url("https://example.com/post?ref=video"),
+            MediaType::Unknown
+        );
+        assert_eq!(
+            MediaType::from_url("https://pbs.twimg.com/video/photo"),
+            MediaType::Image,
+            "the X image host stays an image without a media extension"
+        );
+    }
+
+    #[test]
+    fn media_type_recognizes_extensions_query_formats_and_hosts() {
+        assert_eq!(
+            MediaType::from_url("https://cdn.example.com/clip.GIF?tag=1"),
+            MediaType::Gif
+        );
+        assert_eq!(
+            MediaType::from_url("https://cdn.example.com/movie.mp4#t=1"),
+            MediaType::Video
+        );
+        assert_eq!(
+            MediaType::from_url("https://cdn.example.com/photo.PNG"),
+            MediaType::Image
+        );
+        assert_eq!(
+            MediaType::from_url("https://pbs.twimg.com/media/abc?format=jpg&name=small"),
+            MediaType::Image
+        );
+        assert_eq!(
+            MediaType::from_url("https://pbs.twimg.com/media/abc?format=gif"),
+            MediaType::Gif
+        );
+        assert_eq!(
+            MediaType::from_url("https://video.twimg.com/ext_tw_video/123/abc.mp4"),
+            MediaType::Video
+        );
+        assert_eq!(
+            MediaType::from_url("https://video.twimg.com/ext_tw_video/123"),
+            MediaType::Video
+        );
+        assert_eq!(
+            MediaType::from_url("https://user@example.com:8443/pic.webp"),
+            MediaType::Image
+        );
+        assert_eq!(
+            MediaType::from_url("https://cdn.example.com/file.gif.html"),
+            MediaType::Unknown,
+            "only the final extension counts"
+        );
+        assert_eq!(MediaType::from_url("not a url"), MediaType::Unknown);
     }
 }

@@ -1,5 +1,5 @@
 use super::AppServices;
-use crate::types::BookmarkQuery;
+use crate::types::{BookmarkQuery, TrashRestoreOutcome};
 use chrono::{DateTime, Local, LocalResult, NaiveDate, TimeZone, Utc};
 use tempfile::NamedTempFile;
 
@@ -230,6 +230,273 @@ fn import_progress_reports_reading_then_saving() {
 }
 
 #[test]
+fn malformed_json_and_csv_rows_are_reported_and_good_rows_import() {
+    let services = AppServices::open_memory().expect("in-memory services should open");
+    let json = r#"[
+        {"tweet_url":"https://x.com/ada/status/6001","full_text":"first","tweeted_at":"2024-05-01T10:00:00Z","screen_name":"ada","name":"Ada"},
+        {"tweet_url":"https://x.com/ada/status/6002","screen_name":"ada","name":"Ada"},
+        {"tweet_url":"https://x.com/ada/status/6003","full_text":"second","tweeted_at":"2024-05-01T11:00:00Z","screen_name":"ada","name":"Ada"}
+    ]"#;
+
+    let preview = services
+        .preview_import_content("rows.json", json)
+        .expect("mixed JSON preview should parse");
+    assert_eq!(preview.bookmark_count, 2, "only good rows are parsed rows");
+    assert_eq!(preview.skipped, 1);
+    assert_eq!(preview.skipped_samples.len(), 1);
+    assert_eq!(preview.skipped_samples[0].location, "entry 1");
+    assert!(
+        preview.skipped_samples[0].reason.contains("Missing date"),
+        "reason should explain the skip: {}",
+        preview.skipped_samples[0].reason
+    );
+
+    let summary = services
+        .import_content_with_preview("rows.json", json)
+        .expect("mixed JSON import should succeed");
+    assert_eq!(summary.imported_count, 2, "good rows still import");
+    assert_eq!(summary.preview.bookmark_count, preview.bookmark_count);
+    assert_eq!(summary.preview.skipped, preview.skipped);
+    assert_eq!(summary.preview.skipped_samples, preview.skipped_samples);
+    assert_eq!(
+        services
+            .list_bookmarks(0, 10)
+            .expect("feed should load")
+            .total,
+        2
+    );
+
+    let csv = r#"Tweet Date,Posted By,Profile Pic,Profile URL,Handle,Tweet URL,Content,Tags,Comments,Media
+"02:51 PM, May 01, 2024",Ada,,,ada,https://x.com/ada/status/6101,first,,,
+not-a-date,Bad,,,bad,https://x.com/bad/status/6102,malformed,,,
+"03:10 PM, May 02, 2024",Bea,,,bea,https://x.com/bea/status/6103,second,,,
+"#;
+    let csv_services = AppServices::open_memory().expect("in-memory services should open");
+    let csv_preview = csv_services
+        .preview_import_content("rows.csv", csv)
+        .expect("mixed CSV preview should parse");
+    assert_eq!(
+        csv_preview.bookmark_count, 2,
+        "only good rows are parsed rows"
+    );
+    assert_eq!(csv_preview.skipped, 1);
+    assert_eq!(csv_preview.skipped_samples.len(), 1);
+    assert_eq!(csv_preview.skipped_samples[0].location, "row 3");
+    assert!(
+        csv_preview.skipped_samples[0]
+            .reason
+            .contains("Could not parse date"),
+        "reason should explain the skip: {}",
+        csv_preview.skipped_samples[0].reason
+    );
+
+    let csv_summary = csv_services
+        .import_content_with_preview("rows.csv", csv)
+        .expect("mixed CSV import should succeed");
+    assert_eq!(csv_summary.imported_count, 2, "good rows still import");
+    assert_eq!(csv_summary.preview.skipped, csv_preview.skipped);
+    assert_eq!(
+        csv_summary.preview.skipped_samples,
+        csv_preview.skipped_samples
+    );
+    assert_eq!(
+        csv_services
+            .list_bookmarks(0, 10)
+            .expect("feed should load")
+            .total,
+        2
+    );
+}
+
+#[test]
+fn malformed_zip_entry_is_reported_while_good_entries_import() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let archive = dir.path().join("archive.zip");
+    let good_one = r#"window.YTD.bookmark.part0 = [{"bookmark": {"tweetId":"7101","createdAt":"2024-08-25T10:52:35.000Z","screen_name":"zipone","name":"Zip One","full_text":"kept one","expandedUrl":"https://x.com/zipone/status/7101"}}];"#;
+    let good_two = r#"window.YTD.bookmark.part0 = [{"bookmark": {"tweetId":"7102","createdAt":"2024-08-26T10:52:35.000Z","screen_name":"ziptwo","name":"Zip Two","full_text":"kept two","expandedUrl":"https://x.com/ziptwo/status/7102"}}];"#;
+    let broken = "window.YTD.tweets.part0 = K];[";
+    let zip = stored_zip(&[
+        ("data/bookmark-one.js", good_one),
+        ("data/broken.js", broken),
+        ("data/bookmark-two.js", good_two),
+    ]);
+    std::fs::write(&archive, zip).expect("zip fixture should write");
+
+    let services = AppServices::open_memory().expect("in-memory services should open");
+    let preview = services
+        .preview_import_file(&archive)
+        .expect("zip preview should parse");
+    assert_eq!(preview.bookmark_count, 2);
+    assert_eq!(preview.skipped, 1);
+    assert_eq!(preview.skipped_samples.len(), 1);
+    assert!(
+        preview.skipped_samples[0]
+            .location
+            .contains("data/broken.js"),
+        "the skipped sample should name the entry: {}",
+        preview.skipped_samples[0].location
+    );
+
+    let batch_preview = services
+        .preview_import_files(std::slice::from_ref(&archive))
+        .expect("zip batch preview should parse");
+    assert_eq!(batch_preview.total_parsed, 2);
+    assert_eq!(batch_preview.total_skipped, 1);
+    assert_eq!(
+        batch_preview.files[0].bookmark_count,
+        preview.bookmark_count
+    );
+    assert_eq!(batch_preview.files[0].skipped, preview.skipped);
+    assert_eq!(
+        batch_preview.files[0].skipped_samples,
+        preview.skipped_samples
+    );
+
+    let summary = services
+        .import_files(std::slice::from_ref(&archive))
+        .expect("zip import should succeed");
+    assert!(!summary.cancelled);
+    assert_eq!(summary.inserted, 2, "good entries still import");
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(summary.preview.total_skipped, 1);
+    assert_eq!(summary.preview.files[0].skipped, preview.skipped);
+    assert_eq!(summary.files[0].parsed, preview.bookmark_count);
+    assert_eq!(summary.files[0].inserted, 2);
+    assert_eq!(summary.files[0].skipped, preview.skipped);
+    assert_eq!(summary.files[0].skipped_samples, preview.skipped_samples);
+    assert_eq!(
+        services
+            .list_bookmarks(0, 10)
+            .expect("feed should load")
+            .total,
+        2
+    );
+
+    // The single-tool path still imports the good rows and keeps its count.
+    let single = AppServices::open_memory().expect("in-memory services should open");
+    assert_eq!(single.import_file(&archive).expect("zip import"), 2);
+    assert_eq!(
+        single
+            .list_bookmarks(0, 10)
+            .expect("feed should load")
+            .total,
+        2
+    );
+}
+
+#[test]
+fn batch_preview_and_commit_agree_on_per_file_skipped_counts() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mixed = dir.path().join("mixed.json");
+    let clean = dir.path().join("clean.json");
+    std::fs::write(
+        &mixed,
+        r#"[
+            {"tweet_url":"https://x.com/batch/status/7201","full_text":"kept","tweeted_at":"2024-05-01T10:00:00Z","screen_name":"batch","name":"Batch"},
+            {"tweet_url":"https://x.com/batch/status/7202","screen_name":"batch","name":"Batch"}
+        ]"#,
+    )
+    .expect("mixed fixture writes");
+    std::fs::write(
+        &clean,
+        r#"[
+            {"tweet_url":"https://x.com/batch/status/7203","full_text":"clean","tweeted_at":"2024-05-01T11:00:00Z","screen_name":"batch","name":"Batch"}
+        ]"#,
+    )
+    .expect("clean fixture writes");
+
+    let services = AppServices::open_memory().expect("in-memory services should open");
+    let preview = services
+        .preview_import_files(&[mixed.clone(), clean.clone()])
+        .expect("batch preview should parse");
+    assert_eq!(preview.total_parsed, 2);
+    assert_eq!(preview.total_skipped, 1);
+    assert_eq!(preview.files[0].skipped, 1);
+    assert_eq!(preview.files[0].skipped_samples.len(), 1);
+    assert_eq!(preview.files[1].skipped, 0);
+    assert!(preview.files[1].skipped_samples.is_empty());
+
+    let summary = services
+        .import_files(&[mixed, clean])
+        .expect("batch import should succeed");
+    assert_eq!(summary.inserted, 2);
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(summary.preview.total_parsed, preview.total_parsed);
+    assert_eq!(summary.preview.total_skipped, preview.total_skipped);
+    assert_eq!(summary.preview.files[0].skipped, preview.files[0].skipped);
+    assert_eq!(summary.preview.files[1].skipped, preview.files[1].skipped);
+    assert_eq!(summary.files[0].parsed, preview.files[0].bookmark_count);
+    assert_eq!(summary.files[0].skipped, preview.files[0].skipped);
+    assert_eq!(
+        summary.files[0].skipped_samples,
+        preview.files[0].skipped_samples
+    );
+    assert_eq!(summary.files[1].skipped, 0);
+    assert_eq!(summary.files[1].inserted, 1);
+}
+
+#[test]
+fn skipped_samples_are_bounded_while_the_count_stays_exact() {
+    let rows: Vec<String> = (0..25)
+        .map(|index| {
+            format!(
+                r#"{{"tweet_url":"https://x.com/a/status/{index}","screen_name":"a","name":"A"}}"#
+            )
+        })
+        .collect();
+    let json = format!("[{}]", rows.join(","));
+    let services = AppServices::open_memory().expect("in-memory services should open");
+
+    let preview = services
+        .preview_import_content("many.json", &json)
+        .expect("preview should parse");
+    assert_eq!(preview.bookmark_count, 0);
+    assert_eq!(preview.skipped, 25);
+    assert!(!preview.skipped_samples.is_empty());
+    assert!(
+        preview.skipped_samples.len() <= 20,
+        "the carried sample stays bounded: {}",
+        preview.skipped_samples.len()
+    );
+    assert!(
+        preview
+            .skipped_samples
+            .iter()
+            .all(|sample| sample.reason.chars().count() <= 241),
+        "each skipped reason stays bounded"
+    );
+}
+
+#[test]
+fn import_report_types_deserialize_without_the_new_skipped_fields() {
+    let preview: crate::types::ImportPreview = serde_json::from_str(
+        r#"{"source_label":"old.json","format":"JSON","bookmark_count":2,"sample":[],"duplicate_policy":"existing policy"}"#,
+    )
+    .expect("legacy preview JSON should deserialize");
+    assert_eq!(preview.skipped, 0);
+    assert!(preview.skipped_samples.is_empty());
+    assert_eq!(preview.duplicate_count, 0);
+
+    let result: crate::types::ImportFileResult = serde_json::from_str(
+        r#"{"source_label":"old.json","format":"JSON","parsed":2,"inserted":2,"duplicates":0}"#,
+    )
+    .expect("legacy file result JSON should deserialize");
+    assert_eq!(result.skipped, 0);
+    assert!(result.skipped_samples.is_empty());
+
+    let batch: crate::types::ImportBatchPreview =
+        serde_json::from_str(r#"{"files":[],"total_parsed":0,"total_duplicates":0}"#)
+            .expect("legacy batch preview JSON should deserialize");
+    assert_eq!(batch.total_skipped, 0);
+
+    let summary: crate::types::ImportBatchSummary = serde_json::from_str(
+        r#"{"preview":{"files":[],"total_parsed":0,"total_duplicates":0},"inserted":0,"duplicates":0,"files":[],"history_id":null}"#,
+    )
+    .expect("legacy batch summary JSON should deserialize");
+    assert_eq!(summary.skipped, 0);
+}
+
+#[test]
 fn preview_duplicate_count_matches_the_committed_duplicates() {
     let services = AppServices::open_memory().expect("in-memory services should open");
     let json = r#"[
@@ -297,6 +564,209 @@ fn batch_preview_counts_cross_file_duplicates_like_the_commit() {
     );
     assert_eq!(summary.files[0].inserted, 1);
     assert_eq!(summary.files[1].duplicates, 1);
+}
+
+#[test]
+fn cancelled_reading_summary_counts_each_file_once_with_truthful_duplicates() {
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+
+    let services = AppServices::open_memory().expect("in-memory services should open");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let bad = dir.path().join("bad.json");
+    let good = dir.path().join("good.json");
+    std::fs::write(&bad, "this is not json").expect("bad fixture writes");
+    let mut good_file = std::fs::File::create(&good).expect("good fixture creates");
+    good_file
+        .write_all(
+            br#"[
+                {"tweet_url":"https://x.com/batch/status/9201","full_text":"first","tweeted_at":"2024-05-01T10:00:00Z","screen_name":"batch","name":"Batch"},
+                {"tweet_url":"https://x.com/batch/status/9201","full_text":"second copy","tweeted_at":"2024-05-01T10:00:00Z","screen_name":"batch","name":"Batch"}
+            ]"#,
+        )
+        .expect("good fixture writes");
+
+    let cancel = AtomicBool::new(false);
+    let summary = services
+        .import_files_with_progress(&[bad.clone(), good.clone()], &cancel, |tick| {
+            // Cancel after both files were read but before the write.
+            if tick.phase == crate::types::ImportPhase::Reading && tick.files_done == 2 {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .expect("a cancelled import returns a summary");
+
+    assert!(summary.cancelled);
+    assert_eq!(summary.inserted, 0);
+    assert_eq!(summary.history_id, None);
+    assert_eq!(
+        summary.files.len(),
+        2,
+        "one failed and one parsed result, never the parsed file twice"
+    );
+    let failed = summary
+        .files
+        .iter()
+        .filter(|file| file.error.is_some())
+        .count();
+    assert_eq!(failed, 1, "the failed file is reported once");
+    let parsed: Vec<_> = summary
+        .files
+        .iter()
+        .filter(|file| file.error.is_none())
+        .collect();
+    assert_eq!(parsed.len(), 1, "the parsed file is reported once");
+    assert_eq!(parsed[0].source_label, "good.json");
+    assert_eq!(parsed[0].parsed, 2);
+    assert_eq!(parsed[0].inserted, 0);
+    assert_eq!(
+        parsed[0].duplicates, 1,
+        "the repeat inside the file is a truthful duplicate count"
+    );
+
+    assert_eq!(summary.preview.files.len(), 1);
+    assert_eq!(summary.preview.files[0].duplicate_count, 1);
+    assert_eq!(summary.preview.total_parsed, 2);
+    assert_eq!(summary.preview.total_duplicates, 1);
+    assert_eq!(
+        services.list_bookmarks(0, 10).expect("feed").total,
+        0,
+        "nothing was written before cancellation"
+    );
+}
+
+#[test]
+fn cancelling_from_the_saving_tick_still_prevents_the_write() {
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+
+    let services = AppServices::open_memory().expect("in-memory services should open");
+    let mut file = tempfile::Builder::new()
+        .suffix(".json")
+        .tempfile()
+        .expect("temp file");
+    file.write_all(sample_json().as_bytes()).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let ticks = std::cell::RefCell::new(Vec::new());
+    let summary = services
+        .import_files_with_progress(&[file.path().to_path_buf()], &cancel, |tick| {
+            ticks.borrow_mut().push(tick);
+            if tick.phase == crate::types::ImportPhase::Saving {
+                // The Saving tick is before the insert: a cancel here must
+                // still win, and the summary must report the cancelled batch.
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .expect("a cancelled import returns a summary");
+
+    assert!(
+        ticks
+            .borrow()
+            .iter()
+            .any(|tick| tick.phase == crate::types::ImportPhase::Saving),
+        "the Saving tick was reached before the cancel"
+    );
+    assert!(summary.cancelled);
+    assert_eq!(summary.inserted, 0);
+    assert_eq!(summary.duplicates, 0);
+    assert_eq!(summary.history_id, None);
+    assert_eq!(summary.preview.total_parsed, 3);
+    assert_eq!(
+        services.list_bookmarks(0, 10).expect("feed").total,
+        0,
+        "a cancel at the Saving tick lands before the write"
+    );
+}
+
+#[test]
+fn trash_restore_outcome_distinguishes_missing_conflict_and_restored() {
+    let services = AppServices::open_memory().expect("in-memory services should open");
+    services
+        .import_content("bookmarks.json", sample_json())
+        .expect("fixture import");
+    let target = services.list_bookmarks(0, 10).expect("feed").items[0]
+        .id
+        .clone();
+
+    assert!(
+        matches!(
+            services
+                .restore_trash(i64::MAX / 2)
+                .expect("missing trash id is a typed outcome"),
+            TrashRestoreOutcome::NotFound
+        ),
+        "an unknown trash id is not-found"
+    );
+
+    assert!(services.delete_bookmark(&target).expect("delete"));
+    let (entries, _total) = services.trash_list(0, 10).expect("trash list");
+    let trash_id = entries[0].id;
+    let outcome = services.restore_trash(trash_id).expect("restore");
+    let TrashRestoreOutcome::Restored(bookmark) = outcome else {
+        panic!("expected restored, got {outcome:?}");
+    };
+    assert_eq!(bookmark.id, target);
+
+    // Delete again, then re-import the post so the trash entry conflicts with
+    // a live row. The restore must report already-present and keep the row.
+    assert!(services.delete_bookmark(&target).expect("second delete"));
+    services
+        .import_content("bookmarks.json", sample_json())
+        .expect("re-import");
+    let (entries, _total) = services.trash_list(0, 10).expect("trash list");
+    let conflict_id = entries[0].id;
+    let outcome = services
+        .restore_trash(conflict_id)
+        .expect("conflict restore");
+    assert_eq!(
+        outcome,
+        TrashRestoreOutcome::AlreadyPresent {
+            bookmark_id: target.clone()
+        }
+    );
+    assert_eq!(services.trash_count().expect("trash count"), 1);
+    // "restore last deleted" selects the same conflicting entry.
+    assert_eq!(
+        services.restore_deleted().expect("restore latest"),
+        TrashRestoreOutcome::AlreadyPresent {
+            bookmark_id: target.clone()
+        }
+    );
+
+    assert_eq!(services.empty_trash().expect("empty trash"), 1);
+    assert_eq!(
+        services.restore_deleted().expect("empty restore"),
+        TrashRestoreOutcome::NotFound
+    );
+}
+
+#[test]
+fn undo_latest_exposes_skipped_counts_for_conflicting_restores() {
+    use crate::types::HistoryKind;
+
+    let services = AppServices::open_memory().expect("in-memory services should open");
+    services
+        .import_content("bookmarks.json", sample_json())
+        .expect("fixture import");
+    let target = services.list_bookmarks(0, 10).expect("feed").items[0]
+        .id
+        .clone();
+    assert!(services.delete_bookmark(&target).expect("delete"));
+
+    // Restore the post from the trash without creating a newer history event,
+    // so the delete event is still the newest undoable action.
+    let (entries, _total) = services.trash_list(0, 10).expect("trash list");
+    let outcome = services
+        .restore_trash(entries[0].id)
+        .expect("restore from trash");
+    assert!(matches!(outcome, TrashRestoreOutcome::Restored(_)));
+
+    let undo = services.undo_latest().expect("undo latest");
+    assert_eq!(undo.kind, Some(HistoryKind::Delete));
+    assert_eq!(undo.affected, 0, "the post is already live");
+    assert_eq!(undo.skipped, 1, "the conflict is counted");
+    assert_eq!(undo.skipped_ids, vec![target]);
 }
 
 #[test]
@@ -631,4 +1101,75 @@ fn bench_gallery_read() {
             started.elapsed().as_secs_f64() * 1000.0
         );
     }
+}
+
+/// Build a minimal stored-entry ZIP for import tests without adding a zip
+/// dependency to this crate.
+fn stored_zip(entries: &[(&str, &str)]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, content) in entries {
+        let name_bytes = name.as_bytes();
+        let data = content.as_bytes();
+        let crc = crc32(data);
+        let offset = out.len() as u32;
+
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+
+    let central_offset = out.len() as u32;
+    let central_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&central_size.to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
 }

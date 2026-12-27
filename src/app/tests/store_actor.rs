@@ -4,7 +4,8 @@
 //! will: queue a typed request, poll a typed response, and compare request ids.
 
 use eterea_app::{
-    BookmarkQuery, CalendarRequest, CalendarYearRequest, GraphRequest, Response, StoreHandle,
+    BookmarkQuery, CalendarRequest, CalendarYearRequest, Command, GraphRequest, Request, Response,
+    StoreHandle, StoreRecv, TrashRestoreOutcome,
 };
 use std::time::Duration;
 use tempfile::NamedTempFile;
@@ -299,6 +300,154 @@ fn shutdown_stops_answering_and_a_reopened_actor_reads_persisted_archive() {
 }
 
 #[test]
+fn close_drains_queued_writes_and_joins_before_reopening() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("bookmarks.db");
+    let handle = StoreHandle::open(&path).expect("disk actor should open");
+
+    // Queue a write and close immediately, without waiting for its response.
+    handle.import_content("bookmarks.json", SAMPLE_JSON);
+    handle.close();
+    assert!(handle.is_stopped(), "close must observe the stopped actor");
+
+    // The queued import ran before the join returned, even though the caller
+    // never polled its response.
+    let responses = handle.drain();
+    assert!(
+        responses
+            .iter()
+            .any(|response| matches!(response, Response::Import { result: Ok(3), .. })),
+        "the queued import should have answered before shutdown: {responses:?}"
+    );
+
+    // Closing again is harmless, and a stopped store reports failures instead
+    // of silently queueing work that can never run.
+    handle.close();
+    handle.shutdown_and_join();
+    let rejected = handle
+        .try_send(Request::new(999, Command::Stats))
+        .expect_err("a stopped store must reject new raw requests");
+    assert!(rejected.message().contains("not running"));
+
+    let reopened = StoreHandle::open(&path).expect("reopened actor should open");
+    let feed_id = reopened.feed(BookmarkQuery {
+        limit: 10,
+        ..BookmarkQuery::default()
+    });
+    match recv(&reopened) {
+        Response::Feed { id, result } => {
+            assert_eq!(id, feed_id);
+            assert_eq!(
+                result.expect("persisted feed should load").total,
+                3,
+                "the import queued before close must be durable after reopen"
+            );
+        }
+        other => panic!("expected feed response, got {other:?}"),
+    }
+    reopened.close();
+}
+
+#[test]
+fn dropping_the_last_handle_joins_the_actor_after_queued_work() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("bookmarks.db");
+    {
+        let handle = StoreHandle::open(&path).expect("disk actor should open");
+        let issuer = handle.clone();
+        // The clone is not the last handle, so dropping it must not stop or
+        // split the store's shared response stream.
+        drop(issuer);
+        handle.import_content("bookmarks.json", SAMPLE_JSON);
+        // No polling: dropping the last handle must drain and join.
+    }
+    let reopened = StoreHandle::open(&path).expect("reopened actor should open");
+    let feed_id = reopened.feed(BookmarkQuery {
+        limit: 10,
+        ..BookmarkQuery::default()
+    });
+    match recv(&reopened) {
+        Response::Feed { id, result } => {
+            assert_eq!(id, feed_id);
+            assert_eq!(
+                result.expect("persisted feed should load").total,
+                3,
+                "last-handle drop must not discard an accepted write"
+            );
+        }
+        other => panic!("expected feed response, got {other:?}"),
+    }
+    reopened.close();
+}
+
+#[test]
+fn shutdown_is_joinable_and_drains_queued_writes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("bookmarks.db");
+    let handle = StoreHandle::open(&path).expect("disk actor should open");
+    handle.import_content("bookmarks.json", SAMPLE_JSON);
+    handle.shutdown();
+    assert!(handle.is_stopped());
+
+    let reopened = StoreHandle::open(&path).expect("reopened actor should open");
+    let feed_id = reopened.feed(BookmarkQuery {
+        limit: 10,
+        ..BookmarkQuery::default()
+    });
+    match recv(&reopened) {
+        Response::Feed { id, result } => {
+            assert_eq!(id, feed_id);
+            assert_eq!(
+                result.expect("persisted feed").total,
+                3,
+                "shutdown must wait for the queued import before returning"
+            );
+        }
+        other => panic!("expected feed response, got {other:?}"),
+    }
+    reopened.close();
+}
+
+#[test]
+fn clones_share_one_monotonic_response_stream() {
+    let handle = StoreHandle::open_memory().expect("in-memory actor should open");
+    let poller = handle.clone();
+    let issuer = handle.clone();
+
+    // Clone-only issue callers advance the same id counter as the owner.
+    let first = issuer.stats();
+    assert_eq!(
+        handle.next_request_id(),
+        first + 1,
+        "clones share the request-id counter"
+    );
+    let response = poller
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shared stream answers");
+    assert_eq!(response.request_id(), first);
+    assert!(
+        matches!(handle.try_recv_event(), StoreRecv::Empty),
+        "the response was consumed once from the shared stream"
+    );
+
+    // The next response is visible to any clone polling the same stream; no
+    // clone owns a private partial stream.
+    let second = issuer.stats();
+    let response = handle
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shared stream answers the next request");
+    assert_eq!(response.request_id(), second);
+    assert!(matches!(poller.try_recv_event(), StoreRecv::Empty));
+
+    handle.close();
+    assert!(matches!(
+        issuer.try_recv_event(),
+        StoreRecv::Empty | StoreRecv::Disconnected
+    ));
+    assert!(poller.is_stopped());
+}
+
+#[test]
 fn backups_round_trip_through_the_store_actor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bookmarks.db");
@@ -404,9 +553,10 @@ fn deletes_are_recoverable_from_trash_through_the_store_actor() {
     match recv(&handle) {
         Response::RestoreDeleted { id, result } => {
             assert_eq!(id, restore_id);
-            let restored = result
-                .expect("restore should succeed")
-                .expect("trash entry");
+            let TrashRestoreOutcome::Restored(restored) = result.expect("restore should succeed")
+            else {
+                panic!("expected a restored outcome");
+            };
             assert_eq!(restored.id, target.id);
         }
         other => panic!("expected restore response, got {other:?}"),

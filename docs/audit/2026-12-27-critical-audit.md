@@ -1,8 +1,8 @@
 # Critical audit and remediation
 
 Date: 2026-12-27. Scope: the whole current tree (`src`, `scripts`, docs,
-workflows, release wiring). Status: **high-severity findings remediated in the
-working tree; remaining findings listed below.**
+workflows, release wiring). Status: **all findings from this audit remediated
+in the working tree; remaining limits are listed below.**
 
 ## Method
 
@@ -18,7 +18,7 @@ Six parallel workstreams ran first:
 | Research | product and engineering priorities against the shipped feature set |
 
 Every candidate from the 2026-11-17 and 2026-12-01 audits was re-checked against
-the current code before being carried forward. Six scoped remediation
+the current code before being carried forward. Two waves of scoped remediation
 workstreams then landed fixes with regression tests. Raw workstream reports are
 workspace-local under `.work/audit/2026-12-27-critical/`. The full research
 brief is published as
@@ -48,22 +48,65 @@ brief is published as
 | Release | Draft release wrote nested artifacts that the upload, release and smoke steps never read | P1 | One flat `release-artifacts/` layout across assembly, upload, release assets and smoke extraction; validator checks producers |
 | Release/docs | Workflow-validator self-test failed on a stale anchor; doc/workflow checks were not in CI | P2 | Fixture updated; CI job runs the validator, its test and doc-link checker |
 | Docs | Privacy docs named `repair media` as the only post-import metadata pass; `check availability` also fetches the embed payload | P2 | README, architecture and design SPEC name both opt-in passes |
-| Docs | UI-matrix and schema-version evidence was stale | P2/P3 | Counts/evidence corrected; architecture records schema v10 and v9/v10 migrations; CHANGELOG updated |
+| Docs | UI-matrix and schema-version evidence was stale | P2/P3 | Counts/evidence corrected; architecture records schema v11 and the v9/v10/v11 migrations; CHANGELOG updated |
 
-## Still open
+## Residual findings closed in the second pass
 
-| Area | Finding | Severity |
-| --- | --- | --- |
-| Backend | Malformed import rows/zip entries are still dropped silently with no rejected-row report | P2 |
-| Backend | Lower seed residuals: `bulk_set_read` counts matched rather than changed rows; Unicode tag folding differs between Rust and SQLite `NOCASE`; `MediaType::from_url` classifies by substring; directory `LIKE` filters treat `%`/`_` as wildcards; open-time PRAGMA/full-scan behavior | P2/P3 |
-| App/store | Unbounded, non-coalesced command queue; every search keystroke can queue a full query (semantic: an embedding) | P2 |
-| App/store | Shutdown is fire-and-forget and never joined; queued/in-flight writes can be lost at exit | P2 |
-| App/store | Dispatch has no panic containment; a panic kills the sole store actor without a typed stopped state | P2 |
-| Media | Durable image/video stores accept HTTP-gated but unvalidated bodies and never evict on later decode failure | P2 |
-| Media | Offline preload stores quoted video/GIF posters as `Poster` while the shell requests them as `Image`, leaving those quotes blank offline | P2 |
-| Desktop | Lightbox is fixed 1100×700 at the 960×640 minimum; previous/next hit zones overlap at the left edge | P2 |
-| Desktop | Remaining lower-severity seed items: reduced-motion coverage, text scaling/chrome, key-sheet drift and `g g`/`G`, calendar week click, muted-on-band contrast, swallowed graph errors, favourite race | P2/P3 |
-| UI harness | Full 136-case run matches all image/tree goldens, but `scene/keys/960x640` has two clipping warnings because the 713 pt key sheet exceeds the 640 pt window; `--strict` fails those two cases | P2 |
+* **Backend/data.** Malformed rows and zip entries now produce bounded
+  `ParseReport`/`SkippedRow` outcomes and are surfaced through preview and
+  summary (also in the CLI). `bulk_set_read` counts only changed rows; schema
+  v11 adds a Unicode tag key and merges legacy case-duplicate tags;
+  `MediaType::from_url` uses parsed extensions/known hosts; directory and tag
+  filters escape `%`/`_`; the schema-version check runs before mutating
+  PRAGMAs and the `has_media` backfill is one-shot; orphan tag colours and
+  zero-use directory rows are handled; failed exports remove their temp file;
+  `media-index`/`media-embed` read the vault first and persist fetched bytes;
+  `restore_trash` commits on success.
+* **App/store.** Feed/SemanticFeed commands coalesce latest-wins and other
+  commands use a bounded queue; the actor JoinHandle is shared and joinable,
+  with a close hook from the desktop; dispatch panic containment emits typed
+  errors, rejects queued work, stops the actor and exposes a stopped state;
+  clones share one response stream; cancelled import summaries count files
+  once with truthful duplicate counts; trash restores return a typed
+  `Restored`/`AlreadyPresent`/`NotFound` outcome and undo exposes skipped
+  counts.
+* **Media.** Images are validated before vault/cache promotion and poisoned
+  legacy entries are evicted on read; videos get structural MP4 validation and
+  decode-failure invalidation; cache/thumbnail temp files are swept and
+  validated; cache-open failure degrades to cache-disabled while the vault
+  still works; the fallback video cache is private and reported; URL schemes
+  are case-insensitive; environment proxies are explicitly disabled; `ffplay`
+  gets `-nostdin` and the duration probe is bounded/tracked; worker panics
+  clean pending ids in unwind builds; syndication requires X/Twitter hosts;
+  the offline planner now plans quoted-video posters under both `Image` and
+  `Poster` kinds.
+* **Desktop/UI.** The lightbox fits the window with distinct side zones; the
+  key sheet is generated from one shared table and scrolls at 960×640 (no
+  clipping); calendar week gutter/rule clicks work; reduced motion covers all
+  transitions; text scaling is 100/112/125 and only affects body text; muted
+  text clears 4.5:1 on `band`; graph errors reach the status line; favourite
+  replies match request ids; import has a cancel control/progress bar and
+  reports skipped items only when nonzero; stale view replies release pending
+  slots; cache/fallback failures are visible; text-only quote posts load their
+  quote thumbnails; transient media retries use bounded backoff.
+* **Docs/packaging.** README/RELEASE-LINUX/packager comments match the
+  host-glibc defaults and desktop entry; the design SPEC records the shipped
+  selection model.
+
+## Remaining limits
+
+* The semantic-feature build was compiled and tested using the workspace Cargo
+  home (`.work/cargo-home`); the host's default `~/.cargo` registry cache is
+  read-only, so commands that need fresh optional crates must set a writable
+  `CARGO_HOME`.
+* The release profile now uses `panic = "unwind"`, so store/media panic
+  containment applies in shipped builds as well as tests.
+* Image promotion validation is header/sniff-based; a corrupt payload with a
+  valid image header can still be stored, but a later decode failure now
+  invalidates it. Video validation is structural MP4-box based, not a payload
+  digest; a decode failure invalidates the cached entry.
+* A zip entry whose compressed bytes cannot be read is now counted as a skipped
+  entry rather than aborting the archive.
 
 ## Research priorities
 
@@ -84,7 +127,8 @@ a terminal, semantic-trust gaps, and mutation safety:
 5. **Make feed paging mutation-safe** — keyset or snapshot pagination so marking
    read/favourite/tag changes cannot skip loaded rows.
 6. **Report skipped import rows and zip entries** — make parser outcomes carry a
-   rejected count and show it in preview/summary.
+   rejected count and show it in preview/summary. (Shipped in the residual pass;
+   keep the fixtures covered.)
 7. **Let notes be browsed** — add a `has_note` composable filter, chip/palette
    entry and bounded note excerpt.
 
@@ -96,18 +140,18 @@ Reference host, 2026-12-27:
 cargo fmt --all -- --check                         PASS
 cargo test --workspace                             PASS (default features)
 cargo clippy --workspace --all-targets -- -D warnings  PASS
+CARGO_HOME=.work/cargo-home cargo test -p eterea-app --features semantic --lib   PASS (44 passed, 7 ignored)
+CARGO_HOME=.work/cargo-home cargo test -p eterea-core --features semantic --lib  PASS (190 passed, 3 ignored)
+CARGO_HOME=.work/cargo-home cargo check -p eterea-desktop --features semantic    PASS
+CARGO_HOME=.work/cargo-home cargo test --release -p eterea-app --lib a_dispatch_panic_becomes_a_typed_error_and_stops_the_actor  PASS
+CARGO_HOME=.work/cargo-home cargo test --release -p eterea-media --lib worker_panic_is_reported_and_the_pending_id_is_cleaned_up  PASS
 python3 scripts/validate-github-workflows.py       PASS
 python3 scripts/test_validate_github_workflows.py  PASS (26 checks)
 python3 scripts/check-doc-links.py README.md 'docs/**/*.md'  PASS (0 broken local targets)
 ```
 
 Headless UI matrix (Mesa lavapipe): the full 136-case run matched **136/136**
-image and tree goldens with copy-lint 0 errors, and reported the two
-`scene/keys/960x640` clipping warnings above; the focused 38-case regression
-subset passed under `--strict`.
+image and tree goldens with copy-lint 0 errors and **0 clipping warnings** under
+`--strict`.
 
-Limits: the semantic-feature build could not be compiled in this environment
-because its optional Cargo dependencies are not cached and the registry cache
-is read-only; the extracted fusion helper is compiled and tested in the default
-build. The key-sheet clipping, remaining findings above, and the research
-recommendations were not silently folded into this pass.
+Limits: see "Remaining limits" above.

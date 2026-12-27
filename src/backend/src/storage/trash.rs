@@ -139,7 +139,10 @@ impl Database {
             Ok(restored)
         })();
         match result {
-            Ok(true) => Ok(Some(bookmark)),
+            Ok(true) => {
+                self.conn.execute("COMMIT", [])?;
+                Ok(Some(bookmark))
+            }
             Ok(false) => {
                 self.conn.execute("ROLLBACK", [])?;
                 Ok(None)
@@ -212,5 +215,29 @@ mod tests {
         assert_eq!(db.trash_count().unwrap(), 3);
         assert_eq!(db.empty_trash().unwrap(), 3);
         assert_eq!(db.trash_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn restore_trash_commits_so_the_next_mutation_works() {
+        let db = Database::open_memory().unwrap();
+        let first = bookmark("1");
+        let second = bookmark("2");
+        db.insert_bookmarks(&[first.clone(), second.clone()])
+            .unwrap();
+        assert!(db.delete_bookmark(&first.id).unwrap());
+        let trash_id: i64 = db
+            .conn
+            .query_row("SELECT id FROM trash LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+
+        let restored = db.restore_trash(trash_id).unwrap().expect("entry restored");
+        assert_eq!(restored.id, first.id);
+
+        // The success path must commit; otherwise the next transaction fails
+        // with "cannot start a transaction within a transaction".
+        assert!(db.delete_bookmark(&second.id).unwrap());
+        assert_eq!(db.count_bookmarks().unwrap(), 1);
+        assert_eq!(db.restore_latest_trash().unwrap().unwrap().id, second.id);
+        assert_eq!(db.count_bookmarks().unwrap(), 2);
     }
 }

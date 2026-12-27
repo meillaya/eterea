@@ -143,6 +143,19 @@ pub struct ImportPreviewItem {
     pub has_media: bool,
 }
 
+/// One malformed import row or archive entry, kept as a bounded sample.
+///
+/// The skipped count on [`ImportPreview`] and [`ImportFileResult`] is exact;
+/// this list carries only a bounded prefix so an untrusted export cannot flood
+/// the UI or the store channel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportSkippedRow {
+    /// Where the row came from: a row number, entry index or zip entry name.
+    pub location: String,
+    /// Why the row could not be imported, already bounded by the parser.
+    pub reason: String,
+}
+
 /// Which part of an import is running, for progress reporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImportPhase {
@@ -167,6 +180,12 @@ pub struct ImportPreview {
     /// Parsed rows whose tweet URL is already in the archive (dry-run only).
     #[serde(default)]
     pub duplicate_count: usize,
+    /// Rows or archive entries rejected while parsing this source.
+    #[serde(default)]
+    pub skipped: usize,
+    /// Bounded sample of the rejected rows with their reasons.
+    #[serde(default)]
+    pub skipped_samples: Vec<ImportSkippedRow>,
     pub sample: Vec<ImportPreviewItem>,
     pub duplicate_policy: String,
     /// Set when the file could not be parsed at all (batch previews keep going).
@@ -186,6 +205,12 @@ pub struct ImportFileResult {
     pub source_label: String,
     pub format: String,
     pub parsed: usize,
+    /// Rows or archive entries rejected while parsing this file.
+    #[serde(default)]
+    pub skipped: usize,
+    /// Bounded sample of the rejected rows with their reasons.
+    #[serde(default)]
+    pub skipped_samples: Vec<ImportSkippedRow>,
     pub inserted: usize,
     pub duplicates: usize,
     /// Set when this file was rejected while the rest of the batch continued.
@@ -199,6 +224,9 @@ pub struct ImportBatchPreview {
     pub files: Vec<ImportPreview>,
     pub total_parsed: usize,
     pub total_duplicates: usize,
+    /// Total rejected rows or archive entries across the batch.
+    #[serde(default)]
+    pub total_skipped: usize,
 }
 
 /// Outcome of importing several files in one transaction.
@@ -207,11 +235,30 @@ pub struct ImportBatchSummary {
     pub preview: ImportBatchPreview,
     pub inserted: usize,
     pub duplicates: usize,
+    /// Total rejected rows or archive entries across the batch.
+    #[serde(default)]
+    pub skipped: usize,
     pub files: Vec<ImportFileResult>,
     pub history_id: Option<i64>,
     /// True when the reader cancelled before anything was written.
     #[serde(default)]
     pub cancelled: bool,
+}
+
+/// Outcome of restoring one deleted post from the trash.
+///
+/// The storage layer's `Option` return cannot tell an unknown trash id from a
+/// post that is already live (a conflict rolls the restore back and leaves the
+/// trash entry in place). The app service distinguishes the three states so
+/// the shell can tell the reader which one happened.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum TrashRestoreOutcome {
+    /// The post was reinserted into the archive.
+    Restored(Box<Bookmark>),
+    /// The post already exists in the archive; the trash entry was kept.
+    AlreadyPresent { bookmark_id: String },
+    /// No trash entry matches the requested id (or the trash is empty).
+    NotFound,
 }
 
 /// Paged directory request for the authors/topics routes.

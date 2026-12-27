@@ -106,6 +106,7 @@ impl Database {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<Bookmark>> {
+        let key = crate::models::tag_key(tag);
         let mut stmt = self.conn.prepare(
             r#"SELECT b.id, b.tweet_url, b.content, b.note_text, b.tweeted_at, b.imported_at,
                       b.author_handle, b.author_name, b.author_profile_url, b.author_profile_image,
@@ -114,13 +115,13 @@ impl Database {
                FROM bookmarks b
                JOIN bookmark_tags bt ON bt.bookmark_id = b.id
                JOIN tags t ON t.id = bt.tag_id
-               WHERE t.name = ?1
+               WHERE t.name_key = ?1
                ORDER BY b.tweeted_at DESC, b.id DESC
                LIMIT ?2 OFFSET ?3"#,
         )?;
 
         let mut bookmarks: Vec<Bookmark> = stmt
-            .query_map(params![tag, limit as i64, offset as i64], |row| {
+            .query_map(params![key, limit as i64, offset as i64], |row| {
                 self.row_to_bookmark(row)
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;

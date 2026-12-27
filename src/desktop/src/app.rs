@@ -18,10 +18,14 @@ use eterea_app::{
     CalendarYearData, CalendarYearRequest, DirectoryPageRequest, ExportFormat, ExportRequest,
     ExportScope, FilterSpec, GalleryOrder, GalleryTile, GraphData, GraphRequest, HistoryDetail,
     HistoryEvent, HistoryKind, HistoryListRequest, HistoryState, ImportBatchPreview,
-    ImportBatchSummary, ImportProgress, RepairEvent, RepairOptions, RequestId, Response,
-    SavedSearch, StoreHandle, SuggestedTags, TagMutation, TagSuggestion, TopicSummary, TrashEntry,
+    ImportBatchSummary, ImportProgress, ImportSkippedRow, RepairEvent, RepairOptions, RequestId,
+    Response, SavedSearch, StoreHandle, StoreRecv, SuggestedTags, TagMutation, TagSuggestion,
+    TopicSummary, TrashEntry, TrashRestoreOutcome,
 };
-use eterea_media::{ImageKind, VideoCache, VideoCacheConfig, VideoPlayer, VideoPlayerOptions};
+use eterea_media::{
+    CacheStatus, ImageKind, VideoCache, VideoCacheChoice, VideoCacheConfig, VideoPlayer,
+    VideoPlayerOptions,
+};
 use eterea_ui_model::{Mode, Route};
 use rune::{
     canvas, col, el, row, text, text_input, Align, AppSpec, Color, Cx, Drag, El, FileDialogOptions,
@@ -65,15 +69,33 @@ const FEED_ROW_ESTIMATE: f32 = 420.0;
 /// Directory row heights (including the 4px rhythm) for the virtual lists.
 const AUTHOR_ROW_ESTIMATE: f32 = 60.0;
 const TOPIC_ROW_ESTIMATE: f32 = 52.0;
-/// The lightbox's fitted display box, in points.
+/// The lightbox's largest fitted display box, in points; smaller windows fit
+/// the box to the window minus the margins below.
 const LIGHTBOX_FIT: f32 = 1100.0;
 const LIGHTBOX_HEIGHT: f32 = 700.0;
+/// Clearance kept beside the lightbox image for the close control, the bottom
+/// bar and the window edges.
+const LIGHTBOX_MARGIN_X: f32 = 64.0;
+const LIGHTBOX_MARGIN_Y: f32 = 60.0;
+const LIGHTBOX_MIN: f32 = 120.0;
 /// Larger avatars are decoded down to this many device pixels.
 const MAX_AVATAR_PX: u32 = 128;
+/// Rejected import-row samples listed per file in the import route; the count
+/// beside the file is always exact past this display bound.
+const IMPORT_SKIPPED_SAMPLE_LIMIT: usize = 3;
+/// Characters of a rejected-row reason shown in the import detail lines.
+const IMPORT_SKIPPED_REASON_CHARS: usize = 120;
 
 struct Status {
     text: String,
     until: f64,
+}
+
+/// One in-flight favorite toggle, kept by request id so a second press cannot
+/// overwrite the first request's bookkeeping.
+struct FavoritePending {
+    bookmark_id: String,
+    previous: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -361,7 +383,13 @@ pub(crate) struct State {
     /// Backups listed when Settings opened, for the safety section.
     backup_count: Option<usize>,
     window_origin: Option<(i32, i32)>,
-    favorite_request: Option<(u64, String)>,
+    favorite_requests: HashMap<u64, FavoritePending>,
+    /// The newest favorite request id per bookmark id.
+    favorite_latest: HashMap<String, u64>,
+    /// The last archive-confirmed favorite value per bookmark id.
+    favorite_confirmed: HashMap<String, bool>,
+    /// The newest answered favorite request id per bookmark id.
+    favorite_applied: HashMap<String, u64>,
     delete_request: Option<(u64, String)>,
     demo: bool,
     /// Demo-only: post indexes a scene wants marked unavailable (the demo deck
@@ -579,6 +607,21 @@ pub(crate) struct State {
     stats: Option<BookmarkStats>,
     text_size: u8,
     motion_reduced: Option<bool>,
+    /// The reduced-motion decision for the current commit, for view helpers
+    /// that build elements outside the root `view` function.
+    motion_now: std::cell::Cell<bool>,
+    /// The lightbox image box computed from the window for this commit.
+    lightbox_box: std::cell::Cell<[f32; 2]>,
+    /// The window size for this commit, so overlays can fit themselves.
+    window_now: std::cell::Cell<[f32; 2]>,
+    /// Whether the media-manager construction failure has been reported once.
+    media_error_reported: bool,
+    /// Whether an unavailable image disk cache has been reported once.
+    cache_unavailable_reported: bool,
+    /// The private fallback video cache the player fell back to, for Settings.
+    video_cache_fallback: Option<PathBuf>,
+    /// Whether the store actor's terminal disconnect has been handled once.
+    store_stopped: bool,
     init_rx: Option<Receiver<InitResult>>,
     booted: bool,
     directory_index: usize,
@@ -657,7 +700,10 @@ impl State {
             window_size: None,
             window_origin: None,
             backup_count: None,
-            favorite_request: None,
+            favorite_requests: HashMap::new(),
+            favorite_latest: HashMap::new(),
+            favorite_confirmed: HashMap::new(),
+            favorite_applied: HashMap::new(),
             delete_request: None,
             demo: false,
             demo_unavailable: Vec::new(),
@@ -789,6 +835,13 @@ impl State {
             stats: None,
             text_size: 0,
             motion_reduced: None,
+            motion_now: std::cell::Cell::new(false),
+            lightbox_box: std::cell::Cell::new([LIGHTBOX_FIT, LIGHTBOX_HEIGHT]),
+            window_now: std::cell::Cell::new([1280.0, 820.0]),
+            media_error_reported: false,
+            cache_unavailable_reported: false,
+            video_cache_fallback: None,
+            store_stopped: false,
             init_rx: None,
             booted: false,
             directory_index: 0,
@@ -830,6 +883,16 @@ impl State {
 
     fn current_query(&self) -> BookmarkQuery {
         self.feed_query(0)
+    }
+
+    /// The reader's text-size factor: 100%, 112% or 125%.
+    fn text_scale(&self) -> f32 {
+        text_scale_for(self.text_size)
+    }
+
+    /// The motion decision for the current commit (see [`view`]).
+    fn reduced_motion(&self) -> bool {
+        self.motion_now.get()
     }
 
     /// One page of the current feed filter, starting at `offset`.
@@ -1928,12 +1991,6 @@ fn setup(state: &mut State, waker: Waker) {
         Some("lightness") => GalleryOrder::Lightness,
         _ => GalleryOrder::HueAscending,
     };
-    theme::set_text_scale(match state.text_size {
-        1 => 1.12,
-        2 => 1.24,
-        _ => 1.0,
-    });
-
     // Demo mode is test-only and uses the local fixture deck synchronously so
     // screenshots stay deterministic. Real startup never blocks the UI here.
     if state.demo {
@@ -2298,6 +2355,39 @@ fn media_box(width: f32, item: &model::MediaItem, count: usize, offset: usize) -
     }
 }
 
+/// The text-size factor for a stored setting: 100, 112 or 125 percent.
+fn text_scale_for(text_size: u8) -> f32 {
+    match text_size {
+        1 => 1.12,
+        2 => 1.25,
+        _ => 1.0,
+    }
+}
+
+/// The lightbox image box for a window, capped at the design's maximum and
+/// otherwise fitted inside the window with clearance for its controls.
+fn lightbox_box(window: [f32; 2]) -> [f32; 2] {
+    let width = (window[0] - LIGHTBOX_MARGIN_X * 2.0).clamp(LIGHTBOX_MIN, LIGHTBOX_FIT);
+    let height = (window[1] - LIGHTBOX_MARGIN_Y * 2.0).clamp(LIGHTBOX_MIN, LIGHTBOX_HEIGHT);
+    [width, height]
+}
+
+/// Whether a post has anything the media demand pass should load: its own
+/// media or the quote card's thumbnail.
+fn post_has_media(post: &Post) -> bool {
+    !post.media.is_empty()
+        || post
+            .quote
+            .as_ref()
+            .is_some_and(|quote| quote.thumb_key.is_some())
+}
+
+/// Whether the reader has asked for this post's media (automatic mode, or the
+/// post's media was explicitly loaded once).
+fn post_wants_media(state: &State, post: &Post) -> bool {
+    state.auto_media || post.media_loaded
+}
+
 /// Merge one wanted image into the frame's demand map.
 ///
 /// The largest requested size wins; `None` (the original pixels, used when the
@@ -2519,9 +2609,11 @@ fn refresh_media_demand(state: &mut State) {
                             );
                         }
                     }
-                    let wants_media = state.auto_media || post.media_loaded;
-                    if wants_media && !post.media.is_empty() {
-                        push_page_media(&mut desired, post, CONTENT, scale);
+                    let wants_media = post_wants_media(state, post);
+                    if wants_media {
+                        if !post.media.is_empty() {
+                            push_page_media(&mut desired, post, CONTENT, scale);
+                        }
                         if let Some(key) = post
                             .quote
                             .as_ref()
@@ -2534,7 +2626,7 @@ fn refresh_media_demand(state: &mut State) {
                                 Some(round_px(72.0, scale)),
                             );
                         }
-                        if state.auto_media && !post.media_loaded {
+                        if state.auto_media && !post.media_loaded && post_has_media(post) {
                             freshly_loaded.push(index);
                         }
                     }
@@ -2565,9 +2657,11 @@ fn refresh_media_demand(state: &mut State) {
                         );
                     }
                 }
-                let wants_media = state.auto_media || post.media_loaded;
-                if wants_media && !post.media.is_empty() {
-                    push_page_media(&mut desired, post, DETAIL_CONTENT, scale);
+                let wants_media = post_wants_media(state, post);
+                if wants_media {
+                    if !post.media.is_empty() {
+                        push_page_media(&mut desired, post, DETAIL_CONTENT, scale);
+                    }
                     if let Some(key) = post
                         .quote
                         .as_ref()
@@ -2580,7 +2674,7 @@ fn refresh_media_demand(state: &mut State) {
                             Some(round_px(72.0, scale)),
                         );
                     }
-                    if state.auto_media && !post.media_loaded {
+                    if state.auto_media && !post.media_loaded && post_has_media(post) {
                         freshly_loaded.push(state.selected);
                     }
                 }
@@ -2609,6 +2703,7 @@ fn refresh_media_demand(state: &mut State) {
     if state.overlay == Overlay::Lightbox {
         if let Some((post_index, media_index)) = state.lightbox {
             if let Some(post) = state.posts.get(post_index) {
+                let [box_w, box_h] = state.lightbox_box.get();
                 let original = state.lightbox_zoom > 1.5;
                 let playing = state.video_target == Some((post_index, media_index));
                 for offset in -1..=1 {
@@ -2623,13 +2718,7 @@ fn refresh_media_demand(state: &mut State) {
                     let target = if offset == 0 && original {
                         None
                     } else {
-                        Some(display_target_px(
-                            item,
-                            LIGHTBOX_FIT,
-                            LIGHTBOX_HEIGHT,
-                            true,
-                            scale,
-                        ))
+                        Some(display_target_px(item, box_w, box_h, true, scale))
                     };
                     push_desired(
                         &mut desired,
@@ -2657,7 +2746,7 @@ fn refresh_media_demand(state: &mut State) {
     }
     for index in freshly_loaded {
         if let Some(post) = state.posts.get_mut(index) {
-            if !post.media.is_empty() {
+            if post_has_media(post) {
                 post.media_loaded = true;
             }
         }
@@ -2758,14 +2847,32 @@ fn poll(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    if let Some(store) = state.store.as_ref() {
-        let responses = store.drain();
-        if !responses.is_empty() {
-            changed = true;
+    let (responses, store_stopped) = match state.store.as_ref() {
+        Some(store) => {
+            let mut responses = Vec::new();
+            let mut disconnected = false;
+            loop {
+                match store.try_recv_event() {
+                    StoreRecv::Response(response) => responses.push(response),
+                    StoreRecv::Empty => break,
+                    StoreRecv::Disconnected => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            (responses, disconnected || store.is_stopped())
         }
-        for response in responses {
-            handle_response(state, response, clock);
-        }
+        None => (Vec::new(), false),
+    };
+    if !responses.is_empty() {
+        changed = true;
+    }
+    for response in responses {
+        handle_response(state, response, clock);
+    }
+    if store_stopped && mark_store_stopped(state, clock) {
+        changed = true;
     }
 
     if let Some(receiver) = state.import_progress_rx.as_ref() {
@@ -2783,16 +2890,54 @@ fn poll(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    if let Some(error) = state.images.manager_error().map(str::to_string) {
+        if !state.media_error_reported {
+            state.media_error_reported = true;
+            state.set_status(format!("media unavailable: {error}"), clock);
+            changed = true;
+        }
+    }
+    if state.images.cache_status() == Some(CacheStatus::Unavailable)
+        && !state.cache_unavailable_reported
+    {
+        state.cache_unavailable_reported = true;
+        let message = if state.images.vault_stats().is_some() {
+            "image cache unavailable, using the offline vault"
+        } else {
+            "image cache unavailable"
+        };
+        state.set_status(message, clock);
+        changed = true;
+    }
+    let fallback_video_cache =
+        state
+            .video
+            .as_ref()
+            .and_then(|player| match player.cache_choice() {
+                Some(VideoCacheChoice::Fallback(dir)) => Some(dir.clone()),
+                _ => None,
+            });
+    if state.video_cache_fallback.is_none() {
+        if let Some(dir) = fallback_video_cache {
+            state.video_cache_fallback = Some(dir.clone());
+            let shown = dir.display().to_string();
+            state.set_status(
+                format!("video cache unavailable, using {}", truncate(&shown, 64)),
+                clock,
+            );
+            changed = true;
+        }
+    }
     let failed_media = state.images.take_new_failures();
     if failed_media > 0 {
-        state.set_status(
-            if failed_media == 1 {
+        let message = match state.images.manager_error() {
+            Some(error) => format!("media unavailable: {error}"),
+            None if failed_media == 1 => {
                 "one image unavailable, retry media to try again".to_string()
-            } else {
-                format!("{failed_media} images unavailable, retry media to try again")
-            },
-            clock,
-        );
+            }
+            None => format!("{failed_media} images unavailable, retry media to try again"),
+        };
+        state.set_status(message, clock);
         changed = true;
     }
     if let Some(receiver) = state.import_picker.as_ref() {
@@ -2926,16 +3071,28 @@ fn poll(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
     }
 
     if state.feed_pending
-        || state.favorite_request.is_some()
+        || !state.favorite_requests.is_empty()
         || state.pending_views > 0
         || state.import_pending
         || state.import_picker.is_some()
         || state.video.is_some()
         || state.images.pending() > 0
-        || state.images.has_deferred()
-        || state.status.is_some()
+        || state
+            .status
+            .as_ref()
+            .is_some_and(|status| status.until.is_finite())
     {
         tx.wake_after(Duration::from_millis(33));
+    }
+    if let Some(delay) = state.images.next_retry_in() {
+        let wait = if delay.is_zero() {
+            // Queue-full deferrals keep the original poll cadence instead of
+            // spinning on a one-millisecond timer.
+            Duration::from_millis(33)
+        } else {
+            delay.min(Duration::from_secs(60))
+        };
+        tx.wake_after(wait);
     }
     if state.repair_active {
         tx.wake_after(Duration::from_millis(200));
@@ -2945,6 +3102,41 @@ fn poll(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
     }
 
     changed
+}
+
+/// The store actor stopped (a panic or terminal channel close). Release every
+/// pending slot once and say why the screen is no longer updating.
+fn mark_store_stopped(state: &mut State, clock: f64) -> bool {
+    if state.store_stopped {
+        return false;
+    }
+    state.store_stopped = true;
+    state.feed_pending = false;
+    state.feed_request = None;
+    state.pending_views = 0;
+    state.import_pending = false;
+    state.import_progress_rx = None;
+    state.favorite_requests.clear();
+    state.favorite_latest.clear();
+    state.authors_pending = false;
+    state.topics_pending = false;
+    state.gallery_pending = false;
+    state.authors_request = None;
+    state.topics_request = None;
+    state.gallery_request = None;
+    state.graph_request = None;
+    state.calendar_request = None;
+    state.calendar_year_request = None;
+    state.thread_request = None;
+    state.detail_refresh = None;
+    state.gallery_detail_request = None;
+    state.delete_request = None;
+    let _ = clock;
+    state.status = Some(Status {
+        text: "store stopped; restart".into(),
+        until: f64::INFINITY,
+    });
+    true
 }
 
 fn handle_response(state: &mut State, response: Response, clock: f64) {
@@ -3089,21 +3281,61 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                 }
             }
         }
-        Response::ToggleFavorite { result, .. } => {
-            if let Some((_, id)) = state.favorite_request.take() {
-                if let Ok(value) = result {
-                    if let Some(post) = state.posts.iter_mut().find(|post| post.id == id) {
-                        post.favorite = value;
+        Response::ToggleFavorite { id, result } => {
+            let Some(pending) = state.favorite_requests.remove(&id) else {
+                return;
+            };
+            let bookmark_id = pending.bookmark_id;
+            let latest = state.favorite_latest.get(&bookmark_id).copied() == Some(id);
+            match result {
+                Ok(value) => {
+                    // Responses for one bookmark are applied in request order;
+                    // a late answer from a superseded request cannot overwrite
+                    // a newer confirmation.
+                    let newest = state
+                        .favorite_applied
+                        .get(&bookmark_id)
+                        .is_none_or(|applied| id > *applied);
+                    if newest {
+                        state.favorite_applied.insert(bookmark_id.clone(), id);
+                        state.favorite_confirmed.insert(bookmark_id.clone(), value);
+                    }
+                    if latest && newest {
+                        state.favorite_latest.remove(&bookmark_id);
+                        if let Some(post) =
+                            state.posts.iter_mut().find(|post| post.id == bookmark_id)
+                        {
+                            post.favorite = value;
+                        }
+                    }
+                }
+                Err(error) => {
+                    if latest {
+                        state.favorite_latest.remove(&bookmark_id);
+                        let fallback = state
+                            .favorite_confirmed
+                            .get(&bookmark_id)
+                            .copied()
+                            .unwrap_or(pending.previous);
+                        if let Some(post) =
+                            state.posts.iter_mut().find(|post| post.id == bookmark_id)
+                        {
+                            post.favorite = fallback;
+                        }
+                        let now = clock;
+                        state.set_status(error.message, now);
                     }
                 }
             }
         }
         Response::AuthorPage { id, result } => {
+            // Release the pending slot before the stale check so an
+            // invalidated/abandoned page cannot leak the 33 ms wake loop.
+            state.pending_views = state.pending_views.saturating_sub(1);
             if state.authors_request != Some(id) {
                 return;
             }
             state.authors_request = None;
-            state.pending_views = state.pending_views.saturating_sub(1);
             state.authors_pending = false;
             match result {
                 Ok(page) => {
@@ -3131,11 +3363,11 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             }
         }
         Response::TopicPage { id, result } => {
+            state.pending_views = state.pending_views.saturating_sub(1);
             if state.topics_request != Some(id) {
                 return;
             }
             state.topics_request = None;
-            state.pending_views = state.pending_views.saturating_sub(1);
             state.topics_pending = false;
             match result {
                 Ok(page) => {
@@ -3163,11 +3395,11 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             }
         }
         Response::Gallery { id, result } => {
+            state.pending_views = state.pending_views.saturating_sub(1);
             if state.gallery_request != Some(id) {
                 return;
             }
             state.gallery_request = None;
-            state.pending_views = state.pending_views.saturating_sub(1);
             state.gallery_pending = false;
             state.gallery_since = None;
             match result {
@@ -3276,8 +3508,12 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                 return;
             }
             state.graph_request = None;
-            if let Ok(graph) = result {
-                state.graph = Some(graph);
+            match result {
+                Ok(graph) => state.graph = Some(graph),
+                Err(error) => {
+                    let now = clock;
+                    state.set_status(error.message, now);
+                }
             }
         }
         Response::Calendar { id, result } => {
@@ -3324,11 +3560,11 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             }
         }
         Response::Thread { id, result } => {
+            state.pending_views = state.pending_views.saturating_sub(1);
             if state.thread_request != Some(id) {
                 return;
             }
             state.thread_request = None;
-            state.pending_views = state.pending_views.saturating_sub(1);
             match result {
                 Ok(posts) => {
                     // The thread shows text-only context rows; only the anchor
@@ -3345,14 +3581,17 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             state.pending_views = state.pending_views.saturating_sub(1);
             let now = clock;
             match result {
-                Ok(Some(bookmark)) => {
+                Ok(TrashRestoreOutcome::Restored(bookmark)) => {
                     state.set_status(
                         format!("restored deleted post by @{}", bookmark.author_handle),
                         now,
                     );
                     state.archive_added();
                 }
-                Ok(None) => state.set_status("nothing to restore", now),
+                Ok(TrashRestoreOutcome::AlreadyPresent { .. }) => {
+                    state.set_status("post already in the archive, trash entry kept", now)
+                }
+                Ok(TrashRestoreOutcome::NotFound) => state.set_status("nothing to restore", now),
                 Err(error) => state.set_status(error.message, now),
             }
         }
@@ -3383,7 +3622,7 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             state.pending_views = state.pending_views.saturating_sub(1);
             let now = clock;
             match result {
-                Ok(Some(bookmark)) => {
+                Ok(TrashRestoreOutcome::Restored(bookmark)) => {
                     state.set_status(format!("restored post by @{}", bookmark.author_handle), now);
                     state.archive_added();
                     if state.overlay == Overlay::Trash {
@@ -3393,7 +3632,24 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                         }
                     }
                 }
-                Ok(None) => {}
+                Ok(TrashRestoreOutcome::AlreadyPresent { .. }) => {
+                    state.set_status("post already in the archive, trash entry kept", now);
+                    if state.overlay == Overlay::Trash {
+                        if let Some(store) = state.store.as_ref() {
+                            store.trash_list(0, 100);
+                            state.pending_views += 1;
+                        }
+                    }
+                }
+                Ok(TrashRestoreOutcome::NotFound) => {
+                    state.set_status("nothing to restore", now);
+                    if state.overlay == Overlay::Trash {
+                        if let Some(store) = state.store.as_ref() {
+                            store.trash_list(0, 100);
+                            state.pending_views += 1;
+                        }
+                    }
+                }
                 Err(error) => state.set_status(error.message, now),
             }
         }
@@ -3549,7 +3805,7 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
             match result {
                 Ok(undo) => {
                     let now = clock;
-                    let message = if let Some(kind) = undo.kind {
+                    let mut message = if let Some(kind) = undo.kind {
                         let label = match kind {
                             HistoryKind::Import => "import",
                             HistoryKind::Delete => "delete",
@@ -3559,6 +3815,15 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                     } else {
                         "nothing to undo".to_string()
                     };
+                    if undo.skipped > 0 {
+                        message.push_str(&format!(" · {} skipped", undo.skipped));
+                        if !undo.skipped_ids.is_empty() {
+                            message.push_str(&format!(
+                                " ({})",
+                                truncate(&undo.skipped_ids.join(", "), 48)
+                            ));
+                        }
+                    }
                     state.set_status(message, now);
                     state.history_detail = None;
                     state.history_selected = None;
@@ -3913,11 +4178,8 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         match &event.key {
             Key::Escape => {
                 if matches!(state.import, ImportState::Importing { .. }) {
-                    if let Some(store) = state.store.as_ref() {
-                        store.cancel_import();
-                    }
                     let now = tx.clock();
-                    state.set_status("cancelling import", now);
+                    request_cancel_import(state, now);
                 } else {
                     state.open_route(Route::Feed);
                 }
@@ -4179,15 +4441,11 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
             true
         }
-        Key::Text(t) if t.as_str() == "," => {
+        Key::Text(t) if t.as_str() == "," || t.as_str() == "." => {
             if state.video.is_some() {
-                seek_video(state, tx, -5.0);
-            }
-            true
-        }
-        Key::Text(t) if t.as_str() == "." => {
-            if state.video.is_some() {
-                seek_video(state, tx, 5.0);
+                seek_video(state, tx, if t.as_str() == "," { -5.0 } else { 5.0 });
+            } else if t.as_str() == "," {
+                state.open_route(Route::Settings);
             }
             true
         }
@@ -4223,10 +4481,6 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             } else if matches!(state.route, Route::Detail | Route::Feed | Route::Gallery) {
                 begin_delete(state);
             }
-            true
-        }
-        Key::Text(t) if t.as_str() == "," => {
-            state.open_route(Route::Settings);
             true
         }
         Key::Text(t) if t.as_str() == "o" => {
@@ -6027,13 +6281,18 @@ fn toggle_favorite(state: &mut State) {
         return;
     };
     let id = post.id.clone();
+    let previous = post.favorite;
     post.favorite = !post.favorite;
-    let value = post.favorite;
     if let Some(store) = state.store.as_ref() {
         let request = store.toggle_favorite(id.clone());
-        state.favorite_request = Some((request, id));
-    } else {
-        let _ = value;
+        state.favorite_requests.insert(
+            request,
+            FavoritePending {
+                bookmark_id: id.clone(),
+                previous,
+            },
+        );
+        state.favorite_latest.insert(id, request);
     }
 }
 
@@ -6124,8 +6383,16 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     let reduced = state
         .motion_reduced
         .unwrap_or_else(|| cx.system_reduced_motion());
+    state.motion_now.set(reduced);
+    // Tell the runtime itself too: transitions and prefetch must see the
+    // explicit reduced-motion setting, not only the host preference.
+    cx.reduced_motion(reduced);
+    let window = cx.layout_size("window").unwrap_or([1280.0, 820.0]);
+    state.lightbox_box.set(lightbox_box(window));
+    state.window_now.set(window);
     let p = if dark { theme::night() } else { theme::light() };
-    let header = header(state, p, dark).motion(crate::motion::HEADER);
+    let header =
+        header(state, p, dark).motion(crate::motion::spring(reduced, crate::motion::HEADER));
     let body = if !state.booted {
         col().w_full().grow(1.0)
     } else {
@@ -6175,9 +6442,13 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         .child(header)
         .child(body);
     if state.selection.mode {
-        root = root.child(selection_bar(state, p).motion(crate::motion::SELECTION));
+        root = root.child(
+            selection_bar(state, p)
+                .motion(crate::motion::spring(reduced, crate::motion::SELECTION)),
+        );
     }
-    root = root.child(footer(state, p).motion(crate::motion::STATUS));
+    root =
+        root.child(footer(state, p).motion(crate::motion::spring(reduced, crate::motion::STATUS)));
     if state.overlay != Overlay::None {
         root = root.child(overlay_view(state, p).transition(crate::motion::overlay_enter(reduced)));
     }
@@ -7415,7 +7686,10 @@ fn gallery_tile(state: &State, rect: &eterea_logic::gallery::TileRect, p: Palett
         .absolute(rect.x, rect.y)
         .w(rect.w)
         .h(rect.h)
-        .motion(crate::motion::MEDIA)
+        .motion(crate::motion::spring(
+            state.reduced_motion(),
+            crate::motion::MEDIA,
+        ))
         .radius(2.0)
         .clip_rounded(2.0)
         .fill(p.band)
@@ -7501,7 +7775,7 @@ fn detail_view(state: &State, p: Palette) -> El {
                         )
                         .child(
                             text(thread_post.text.clone())
-                                .font(theme::serif(16.0))
+                                .font(theme::serif_scaled(16.0, state.text_scale()))
                                 .color(p.ink),
                         ),
                 ),
@@ -8272,7 +8546,14 @@ fn calendar_month_body(state: &State, p: Palette) -> El {
     for (week_index, week) in calendar.days.chunks(7).enumerate() {
         let selected = week_index == state.calendar_week;
         let week_count: i64 = week.iter().map(|day| day.bookmark_count).sum();
-        let mut gutter = col().w(26.0).h(64.0).justify_center().items_end();
+        let mut gutter = col()
+            .w(26.0)
+            .h(64.0)
+            .justify_center()
+            .items_end()
+            .role("button")
+            .label(format!("select week {}", week_index + 1))
+            .on_press(move |state: &mut State| state.calendar_week = week_index);
         if selected {
             gutter = gutter.child(
                 text(week_count.to_string())
@@ -8332,7 +8613,10 @@ fn calendar_month_body(state: &State, p: Palette) -> El {
                 .child(
                     el().w(2.0)
                         .h(64.0)
-                        .fill(if selected { p.progress } else { p.bg }),
+                        .fill(if selected { p.progress } else { p.bg })
+                        .role("button")
+                        .label(format!("select week {}", week_index + 1))
+                        .on_press(move |state: &mut State| state.calendar_week = week_index),
                 )
                 .child(cells),
         );
@@ -8569,37 +8853,15 @@ fn overlay_view(state: &State, p: Palette) -> El {
         Overlay::Keys => {
             // A clean, minimizable tooltip anchored at the bottom right: no
             // scrim, and a press anywhere outside folds it back to the hint.
-            let rows = [
-                "j k move",
-                "enter open",
-                "esc close",
-                "/ search",
-                "mouse back back",
-                "mouse forward forward",
-                "f favorite",
-                "c copy link",
-                "o open on x",
-                "m media / sound",
-                "← → carousel",
-                "space play",
-                "x select",
-                "shift j k extend",
-                "cmd a page",
-                "cmd shift a all",
-                "t tags",
-                "d delete",
-                "u unread · r read",
-                "h history",
-                "e export",
-                ": commands",
-                "[ ] gallery columns",
-                "h l across columns",
-                "s order",
-                "↑ ↓ scroll wall",
-                "f filter by image",
-            ];
+            // The rows come from the shared interface model so the sheet and
+            // the keyboard layer cannot drift apart; the test below scans the
+            // handler against the same token list.
+            let rows = eterea_ui_model::KEY_SHEET;
+            let available = (state.window_now.get()[1] - 52.0).max(160.0);
+            let row_height = (((available - 38.0) / rows.len() as f32).floor()).clamp(19.0, 25.0);
             let mut panel = col()
                 .w(320.0)
+                .max_h(available)
                 .fill(p.bg)
                 .border(1.0, p.line)
                 .radius(2.0)
@@ -8615,13 +8877,13 @@ fn overlay_view(state: &State, p: Palette) -> El {
                         .child(text("keys").font(theme::serif(15.0)).color(p.ink))
                         .child(text("esc").font(theme::mono(10.5)).color(p.muted)),
                 );
-            for row_text in rows {
+            for sheet_row in rows {
                 panel = panel.child(
                     row()
-                        .h(25.0)
+                        .h(row_height)
                         .px(14.0)
                         .center_y()
-                        .child(text(row_text).font(theme::mono(10.5)).color(p.muted)),
+                        .child(text(sheet_row.text).font(theme::mono(10.5)).color(p.muted)),
                 );
             }
             el().w_full()
@@ -8636,10 +8898,13 @@ fn overlay_view(state: &State, p: Palette) -> El {
                         .justify_end()
                         .pb(40.0)
                         .pr(52.0)
-                        .child(panel),
+                        .child(panel.scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })),
                 )
         }
         Overlay::Lightbox => {
+            let [box_w, box_h] = state.lightbox_box.get();
             let (count, current) = state
                 .lightbox
                 .and_then(|(post, index)| {
@@ -8650,11 +8915,14 @@ fn overlay_view(state: &State, p: Palette) -> El {
                 })
                 .unwrap_or((0, 0));
             let mut image_slot = el()
-                .size(1100.0, 700.0)
+                .size(box_w, box_h)
                 .radius(2.0)
                 .clip_rounded(2.0)
                 .scale(state.lightbox_zoom)
-                .motion(crate::motion::LIGHTBOX)
+                .motion(crate::motion::spring(
+                    state.reduced_motion(),
+                    crate::motion::LIGHTBOX,
+                ))
                 .on_wheel(|state: &mut State, event: WheelEvent, _tx: &mut Tx| {
                     let factor = (1.0 - event.dy * 0.0015).clamp(0.85, 1.2);
                     state.lightbox_zoom = (state.lightbox_zoom * factor).clamp(0.5, 3.0);
@@ -8726,9 +8994,8 @@ fn overlay_view(state: &State, p: Palette) -> El {
                         }),
                 )
                 .child(
-                    el().absolute(0.0, 0.0)
+                    el().pin(None, Some(0.0), Some(0.0), Some(0.0))
                         .w(120.0)
-                        .h_full()
                         .fill(Color::WHITE.alpha(0.001))
                         .role("button")
                         .label("next image")
@@ -10030,6 +10297,58 @@ fn overlay_view(state: &State, p: Palette) -> El {
     }
 }
 
+/// Whether the import has committed to writing, after which cooperative
+/// cancellation is no longer honoured by the store.
+fn import_write_started(state: &State) -> bool {
+    matches!(
+        state.import_progress,
+        Some(progress) if progress.phase == eterea_app::ImportPhase::Saving
+    )
+}
+
+/// The route's `cancel` action and Escape share this: cancel only while files
+/// are still being read; once saving starts, say so instead of pretending.
+fn request_cancel_import(state: &mut State, now: f64) -> bool {
+    if !matches!(state.import, ImportState::Importing { .. }) {
+        return false;
+    }
+    if import_write_started(state) {
+        state.set_status("saving has started, the import will finish", now);
+        return false;
+    }
+    if let Some(store) = state.store.as_ref() {
+        store.cancel_import();
+    }
+    state.set_status("cancelling import", now);
+    true
+}
+
+/// Add a skipped count to an import meta line only when it is nonzero, so the
+/// clean-import copy stays byte-for-byte unchanged.
+fn import_skipped_status(base: String, skipped: usize) -> String {
+    if skipped == 0 {
+        base
+    } else {
+        format!("{base} · {skipped} skipped")
+    }
+}
+
+/// Bounded detail lines for rejected import rows: at most the first few
+/// samples, each with its location and a truncated reason.
+fn import_skipped_sample_lines(samples: &[ImportSkippedRow]) -> Vec<String> {
+    samples
+        .iter()
+        .take(IMPORT_SKIPPED_SAMPLE_LIMIT)
+        .map(|sample| {
+            format!(
+                "{} · {}",
+                truncate(&sample.location, 48),
+                truncate(&sample.reason, IMPORT_SKIPPED_REASON_CHARS)
+            )
+        })
+        .collect()
+}
+
 fn import_view(state: &State, p: Palette) -> El {
     let mut content = col().w(720.0).gap(18.0);
     match &state.import {
@@ -10082,15 +10401,25 @@ fn import_view(state: &State, p: Palette) -> El {
                     .color(p.ink),
                 )
                 .child(
-                    text(format!(
-                        "{} duplicate{}",
-                        preview.total_duplicates,
-                        plural(preview.total_duplicates)
+                    text(import_skipped_status(
+                        format!(
+                            "{} duplicate{}",
+                            preview.total_duplicates,
+                            plural(preview.total_duplicates)
+                        ),
+                        preview.total_skipped,
                     ))
                     .font(theme::mono(10.5))
                     .color(p.muted),
                 );
             for file in &preview.files {
+                let summary = match &file.error {
+                    Some(_) => format!("{} · could not parse", file.format),
+                    None => import_skipped_status(
+                        format!("{} · {}", file.format, file.bookmark_count),
+                        file.skipped,
+                    ),
+                };
                 content = content.child(
                     row()
                         .w_full()
@@ -10101,15 +10430,14 @@ fn import_view(state: &State, p: Palette) -> El {
                                 .color(p.ink),
                         )
                         .child(el().grow(1.0))
-                        .child(
-                            text(match &file.error {
-                                Some(_) => format!("{} · could not parse", file.format),
-                                None => format!("{} · {}", file.format, file.bookmark_count),
-                            })
-                            .font(theme::mono(10.5))
-                            .color(p.muted),
-                        ),
+                        .child(text(summary).font(theme::mono(10.5)).color(p.muted)),
                 );
+                if file.skipped > 0 {
+                    for line in import_skipped_sample_lines(&file.skipped_samples) {
+                        content =
+                            content.child(text(line).font(theme::ui(11.5, 400.0)).color(p.muted));
+                    }
+                }
             }
             content = content.child(
                 text(format!("import {} posts", preview.total_parsed))
@@ -10145,36 +10473,66 @@ fn import_view(state: &State, p: Palette) -> El {
                     format!("{} file{}", paths.len(), plural(paths.len())),
                 ),
             };
+            let saving = import_write_started(state);
+            let fraction = match state.import_progress {
+                Some(progress) if progress.files_total > 0 => {
+                    (progress.files_done as f32 / progress.files_total as f32).clamp(0.0, 1.0)
+                }
+                Some(progress) if progress.phase == eterea_app::ImportPhase::Saving => 1.0,
+                _ => 0.0,
+            };
+            let mut track = el().w(720.0).h(2.0).radius(1.0).fill(p.line);
+            if fraction > 0.0 {
+                track = track.child(el().w(720.0 * fraction).h(2.0).radius(1.0).fill(p.accent));
+            }
             content = content
                 .child(text(title).font(theme::serif(24.0)).color(p.ink))
                 .child(text(detail).font(theme::mono(10.5)).color(p.muted))
+                .child(track)
                 .child(
-                    text("esc cancels before anything is written")
-                        .font(theme::ui(12.0, 400.0))
-                        .color(p.muted),
+                    text(if saving {
+                        "saving posts, cancel is closed"
+                    } else {
+                        "esc cancels before anything is written"
+                    })
+                    .font(theme::ui(12.0, 400.0))
+                    .color(p.muted),
+                )
+                .child(
+                    text("cancel")
+                        .font(theme::ui(12.5, 400.0))
+                        .color(p.accent)
+                        .role("button")
+                        .label("cancel import")
+                        .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                            let now = tx.clock();
+                            request_cancel_import(state, now);
+                        }),
                 );
         }
         ImportState::Done { summary } => {
             let title = if summary.cancelled {
                 "import cancelled".to_string()
+            } else if summary.skipped > 0 {
+                format!(
+                    "{} posts imported, {} skipped",
+                    summary.inserted, summary.skipped
+                )
             } else {
                 format!("{} posts imported", summary.inserted)
             };
+            let meta = if summary.cancelled {
+                import_skipped_status("nothing was written".to_string(), summary.skipped)
+            } else {
+                format!(
+                    "{} duplicate{}",
+                    summary.duplicates,
+                    plural(summary.duplicates)
+                )
+            };
             content = content
                 .child(text(title).font(theme::serif(24.0)).color(p.ink))
-                .child(
-                    text(if summary.cancelled {
-                        "nothing was written".to_string()
-                    } else {
-                        format!(
-                            "{} duplicate{}",
-                            summary.duplicates,
-                            plural(summary.duplicates)
-                        )
-                    })
-                    .font(theme::mono(10.5))
-                    .color(p.muted),
-                );
+                .child(text(meta).font(theme::mono(10.5)).color(p.muted));
             for file in summary.files.iter().filter(|file| file.error.is_some()) {
                 content = content.child(
                     text(format!(
@@ -10185,6 +10543,16 @@ fn import_view(state: &State, p: Palette) -> El {
                     .font(theme::ui(12.0, 400.0))
                     .color(p.muted),
                 );
+            }
+            for file in summary.files.iter().filter(|file| file.skipped > 0) {
+                content = content.child(
+                    text(format!("{}: {} skipped", file.source_label, file.skipped))
+                        .font(theme::ui(12.0, 400.0))
+                        .color(p.muted),
+                );
+                for line in import_skipped_sample_lines(&file.skipped_samples) {
+                    content = content.child(text(line).font(theme::mono(10.5)).color(p.muted));
+                }
             }
             content = content.child(
                 text("import another file")
@@ -10759,16 +11127,19 @@ fn settings_view(state: &State, p: Palette) -> El {
                     .color(p.muted),
             )
             .child(
-                text(format!(
-                    "{} images",
-                    format_bytes(
-                        state
-                            .images
-                            .cache_stats()
-                            .map(|stats| stats.bytes)
-                            .unwrap_or(0)
-                    )
-                ))
+                text(match state.images.cache_status() {
+                    Some(CacheStatus::Unavailable) => "unavailable".to_string(),
+                    _ => format!(
+                        "{} images",
+                        format_bytes(
+                            state
+                                .images
+                                .cache_stats()
+                                .map(|stats| stats.bytes)
+                                .unwrap_or(0)
+                        )
+                    ),
+                })
                 .font(theme::mono(10.5))
                 .color(p.muted),
             )
@@ -10790,6 +11161,13 @@ fn settings_view(state: &State, p: Palette) -> El {
                     .on_press_tx(|state: &mut State, tx| clear_caches(state, tx.clock())),
             ),
     );
+    if let Some(dir) = state.video_cache_fallback.as_ref() {
+        rows = rows.child(settings_value(
+            "video cache",
+            format!("fallback {}", truncate(&dir.display().to_string(), 64)),
+            p,
+        ));
+    }
     // The offline vault is user data, not a cache: its clear is two-step and
     // the bounded cache's clear never touches it.
     let vault = state.images.vault_stats();
@@ -10800,7 +11178,10 @@ fn settings_view(state: &State, p: Palette) -> El {
         .child(
             text(match vault {
                 Some(stats) => format!("{} images · {}", stats.entries, format_bytes(stats.bytes)),
-                None => "unavailable".to_string(),
+                None => match state.images.manager_error() {
+                    Some(error) => format!("unavailable · {}", truncate(error, 64)),
+                    None => "unavailable".to_string(),
+                },
             })
             .font(theme::mono(10.5))
             .color(p.muted),
@@ -11178,6 +11559,9 @@ fn on_input_escape(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
 }
 
 fn clear_caches(state: &mut State, now: f64) {
+    // A playing video may hold a cached file open; stop it before the cache
+    // removes entries so no reader keeps a deleted file.
+    stop_video(state);
     state.images.clear_cache();
     if let Some(cache) = state.video_cache.as_ref() {
         let _ = cache.clear();
@@ -11391,11 +11775,6 @@ fn text_largest(state: &mut State) {
 
 fn set_text_size(state: &mut State, text_size: u8) {
     state.text_size = text_size;
-    theme::set_text_scale(match text_size {
-        1 => 1.12,
-        2 => 1.24,
-        _ => 1.0,
-    });
     settings::save(
         state.dark,
         state.avatars,
@@ -11561,6 +11940,7 @@ fn post_text(
     detail: bool,
     index: usize,
     highlight: Option<&str>,
+    scale: f32,
 ) -> El {
     let (body, pieces) = body_text(post);
     let highlight_ranges = highlight
@@ -11569,7 +11949,7 @@ fn post_text(
     let mut view = text(body)
         .w(width)
         .wrap()
-        .font(theme::serif(if detail { 22.0 } else { 21.0 }))
+        .font(theme::serif_scaled(if detail { 22.0 } else { 21.0 }, scale))
         .color(p.ink);
     let mut spans = Vec::new();
     let mut at = 0usize;
@@ -11858,7 +12238,15 @@ fn post_view(
         );
     }
     content = content.child(byline);
-    content = content.child(post_text(post, p, content_w, detail, index, highlight));
+    content = content.child(post_text(
+        post,
+        p,
+        content_w,
+        detail,
+        index,
+        highlight,
+        state.text_scale(),
+    ));
 
     if detail && !post.tags.is_empty() {
         let mut tags = row().w(content_w).gap(10.0).flex_wrap();
@@ -11988,7 +12376,11 @@ fn post_view(
                     .gap(4.0)
                     .pt(16.0)
                     .child(text("note").font(theme::mono(10.5)).color(p.muted))
-                    .child(text(note).font(theme::serif(15.0)).color(p.ink)),
+                    .child(
+                        text(note)
+                            .font(theme::serif_scaled(15.0, state.text_scale()))
+                            .color(p.ink),
+                    ),
             );
         }
     }
@@ -12080,7 +12472,7 @@ fn quote_view(
 fn quote_view_body(
     state: &State,
     quote: &model::Quote,
-    post: &Post,
+    _post: &Post,
     p: Palette,
     content_w: f32,
 ) -> El {
@@ -12125,27 +12517,25 @@ fn quote_view_body(
             text(quote.text.clone())
                 .w(width)
                 .wrap()
-                .font(theme::ui(14.0, 400.0))
+                .font(theme::ui_scaled(14.0, 400.0, state.text_scale()))
                 .color(p.ink),
         );
-    if post.media_loaded {
-        if let Some(thumb) = quote
-            .thumb_key
-            .as_deref()
-            .and_then(|key| state.images.resolve(key))
-        {
-            return row()
-                .w(content_w)
-                .items_start()
-                .gap(14.0)
-                .child(block)
-                .child(
-                    el().size(72.0, 72.0)
-                        .radius(2.0)
-                        .clip_rounded(2.0)
-                        .pixels_fit(thumb.pixels(), SurfaceFit::Fill),
-                );
-        }
+    if let Some(thumb) = quote
+        .thumb_key
+        .as_deref()
+        .and_then(|key| state.images.resolve(key))
+    {
+        return row()
+            .w(content_w)
+            .items_start()
+            .gap(14.0)
+            .child(block)
+            .child(
+                el().size(72.0, 72.0)
+                    .radius(2.0)
+                    .clip_rounded(2.0)
+                    .pixels_fit(thumb.pixels(), SurfaceFit::Fill),
+            );
     }
     block
 }
@@ -12297,7 +12687,10 @@ fn media_view(state: &State, post: &Post, p: Palette, width: f32, post_index: us
                     .px(4.0),
             )
             .child(forward);
-        let controls = controls.motion(crate::motion::CAROUSEL);
+        let controls = controls.motion(crate::motion::spring(
+            state.reduced_motion(),
+            crate::motion::CAROUSEL,
+        ));
         view = col().w(width).gap(4.0).child(view).child(controls);
     }
     view
@@ -12316,7 +12709,10 @@ fn media_tile(
     let mut tile = el()
         .w(width)
         .h(height)
-        .motion(crate::motion::MEDIA)
+        .motion(crate::motion::spring(
+            state.reduced_motion(),
+            crate::motion::MEDIA,
+        ))
         .radius(2.0)
         .clip_rounded(2.0)
         .fill(p.band)
@@ -12733,6 +13129,34 @@ mod remediation_tests {
     }
 
     #[test]
+    fn import_skipped_copy_is_silent_clean_and_bounded_when_present() {
+        assert_eq!(
+            import_skipped_status("2 duplicates".to_string(), 0),
+            "2 duplicates",
+            "a clean import keeps the existing copy"
+        );
+        assert_eq!(
+            import_skipped_status("2 duplicates".to_string(), 3),
+            "2 duplicates · 3 skipped"
+        );
+        let samples: Vec<ImportSkippedRow> = (0..6)
+            .map(|index| ImportSkippedRow {
+                location: format!("row {}", index + 2),
+                reason: "x".repeat(200),
+            })
+            .collect();
+        let lines = import_skipped_sample_lines(&samples);
+        assert_eq!(lines.len(), IMPORT_SKIPPED_SAMPLE_LIMIT);
+        assert!(lines.iter().all(|line| !line.is_empty()));
+        assert!(lines[0].contains("row 2"));
+        assert!(
+            lines[0].chars().count() <= 48 + 3 + IMPORT_SKIPPED_REASON_CHARS + 1,
+            "sample detail lines stay bounded: {}",
+            lines[0].chars().count()
+        );
+    }
+
+    #[test]
     fn settings_empty_trash_needs_two_presses_and_resets() {
         let mut state = State::new();
         assert!(!settings_empty_trash_press(&mut state));
@@ -12835,5 +13259,353 @@ mod remediation_tests {
         };
         assert!(!text_field_escape(&mut state, &typed));
         assert_eq!(state.overlay, Overlay::Note);
+    }
+
+    #[test]
+    fn lightbox_fit_stays_inside_the_minimum_window() {
+        assert_eq!(lightbox_box([1440.0, 900.0]), [1100.0, 700.0]);
+        assert_eq!(lightbox_box([1280.0, 820.0]), [1100.0, 700.0]);
+        assert_eq!(lightbox_box([960.0, 640.0]), [832.0, 520.0]);
+        let [w, h] = lightbox_box([960.0, 640.0]);
+        assert!(w <= 960.0 && h <= 640.0, "the lightbox must fit the window");
+    }
+
+    #[test]
+    fn key_sheet_documents_every_normal_mode_binding() {
+        let source = include_str!("app.rs");
+        let start = source.find("fn on_key(").expect("on_key exists");
+        let rest = &source[start..];
+        let end = rest
+            .find("fn overlay_key(")
+            .expect("overlay_key follows on_key");
+        let body = &rest[..end];
+        let mut tokens: Vec<String> = Vec::new();
+
+        // Every `Key::Text(t) if t.as_str() == "..."` guard in the handler.
+        let mut cursor = body;
+        while let Some(position) = cursor.find("as_str() ==") {
+            let after = cursor[position + "as_str() ==".len()..].trim_start();
+            if let Some(literal) = after
+                .strip_prefix('"')
+                .and_then(|s| s.find('"').map(|i| &s[..i]))
+            {
+                let token = if literal == " " { "space" } else { literal };
+                tokens.push(token.to_string());
+            }
+            cursor = &cursor[position + "as_str() ==".len()..];
+        }
+        // Command chords: `Key::Command('x')`.
+        let mut cursor = body;
+        while let Some(position) = cursor.find("Key::Command('") {
+            let after = &cursor[position + "Key::Command('".len()..];
+            if let Some(ch) = after.chars().next() {
+                tokens.push(format!("cmd-{ch}"));
+            }
+            cursor = after;
+        }
+        // Named keys.
+        for (needle, token) in [
+            ("Key::Escape", "escape"),
+            ("Key::Backspace", "backspace"),
+            ("Key::Enter", "enter"),
+            ("Key::Left", "left"),
+            ("Key::Right", "right"),
+            ("Key::Up", "up"),
+            ("Key::Down", "down"),
+            ("Key::Tab", "tab"),
+        ] {
+            if body.contains(needle) {
+                tokens.push(token.to_string());
+            }
+        }
+        assert!(!tokens.is_empty());
+        for token in tokens {
+            assert!(
+                eterea_ui_model::key_sheet_documents(&token),
+                "on_key handles {token:?} but the key sheet does not list it"
+            );
+        }
+    }
+
+    #[test]
+    fn text_scale_matches_the_spec_percentages() {
+        let mut state = State::new();
+        assert_eq!(state.text_scale(), 1.0);
+        state.text_size = 1;
+        assert_eq!(state.text_scale(), 1.12);
+        state.text_size = 2;
+        assert_eq!(state.text_scale(), 1.25);
+    }
+
+    #[test]
+    fn stale_view_responses_release_their_pending_slot() {
+        let stale = || eterea_app::StoreError::new("stale");
+        let mut state = State::new();
+        state.pending_views = 4;
+        state.authors_request = Some(7);
+        handle_response(
+            &mut state,
+            Response::AuthorPage {
+                id: 99,
+                result: Err(stale()),
+            },
+            0.0,
+        );
+        state.topics_request = Some(7);
+        handle_response(
+            &mut state,
+            Response::TopicPage {
+                id: 99,
+                result: Err(stale()),
+            },
+            0.0,
+        );
+        state.gallery_request = Some(7);
+        handle_response(
+            &mut state,
+            Response::Gallery {
+                id: 99,
+                result: Err(stale()),
+            },
+            0.0,
+        );
+        state.thread_request = Some(7);
+        handle_response(
+            &mut state,
+            Response::Thread {
+                id: 99,
+                result: Err(stale()),
+            },
+            0.0,
+        );
+        assert_eq!(
+            state.pending_views, 0,
+            "stale pages must not leak the wake loop"
+        );
+    }
+
+    #[test]
+    fn graph_request_errors_reach_the_status_line() {
+        let mut state = State::new();
+        state.graph_request = Some(5);
+        state.pending_views = 1;
+        handle_response(
+            &mut state,
+            Response::Graph {
+                id: 5,
+                result: Err(eterea_app::StoreError::new("graph could not be read")),
+            },
+            1.0,
+        );
+        assert_eq!(
+            state.status.as_ref().map(|status| status.text.as_str()),
+            Some("graph could not be read")
+        );
+        assert_eq!(state.pending_views, 0);
+    }
+
+    #[test]
+    fn favorite_responses_match_their_request_ids() {
+        let mut state = State::new();
+        state.posts = vec![post("a")];
+        // Two quick presses: optimistic off, then back on? Start false:
+        // press 1 -> true (req 1), press 2 -> false (req 2).
+        state.posts[0].favorite = false;
+        state.favorite_requests.insert(
+            1,
+            FavoritePending {
+                bookmark_id: "a".into(),
+                previous: false,
+            },
+        );
+        state.favorite_requests.insert(
+            2,
+            FavoritePending {
+                bookmark_id: "a".into(),
+                previous: true,
+            },
+        );
+        state.favorite_latest.insert("a".into(), 2);
+        state.posts[0].favorite = false;
+
+        // The first reply is superseded by the still-pending second press.
+        handle_response(
+            &mut state,
+            Response::ToggleFavorite {
+                id: 1,
+                result: Ok(true),
+            },
+            0.0,
+        );
+        assert!(!state.posts[0].favorite);
+        assert_eq!(state.favorite_latest.get("a"), Some(&2));
+        assert_eq!(state.favorite_requests.len(), 1);
+
+        handle_response(
+            &mut state,
+            Response::ToggleFavorite {
+                id: 2,
+                result: Ok(false),
+            },
+            0.0,
+        );
+        assert!(!state.posts[0].favorite);
+        assert!(state.favorite_requests.is_empty());
+        assert!(state.favorite_latest.is_empty());
+
+        // A late reply to an older request cannot overwrite the confirmed value.
+        state.favorite_requests.insert(
+            1,
+            FavoritePending {
+                bookmark_id: "a".into(),
+                previous: true,
+            },
+        );
+        handle_response(
+            &mut state,
+            Response::ToggleFavorite {
+                id: 1,
+                result: Ok(true),
+            },
+            0.0,
+        );
+        assert!(!state.posts[0].favorite);
+    }
+
+    #[test]
+    fn a_failed_latest_favorite_reverts_to_the_confirmed_value() {
+        let mut state = State::new();
+        state.posts = vec![post("a")];
+        state.favorite_requests.insert(
+            1,
+            FavoritePending {
+                bookmark_id: "a".into(),
+                previous: false,
+            },
+        );
+        state.favorite_requests.insert(
+            2,
+            FavoritePending {
+                bookmark_id: "a".into(),
+                previous: true,
+            },
+        );
+        state.favorite_latest.insert("a".into(), 2);
+        handle_response(
+            &mut state,
+            Response::ToggleFavorite {
+                id: 1,
+                result: Ok(true),
+            },
+            0.0,
+        );
+        handle_response(
+            &mut state,
+            Response::ToggleFavorite {
+                id: 2,
+                result: Err(eterea_app::StoreError::new("favorite failed")),
+            },
+            1.0,
+        );
+        assert!(
+            state.posts[0].favorite,
+            "reverts to the last confirmed value"
+        );
+        assert_eq!(
+            state.status.as_ref().map(|status| status.text.as_str()),
+            Some("favorite failed")
+        );
+    }
+
+    #[test]
+    fn quote_only_posts_request_and_mark_their_quote_thumbnail() {
+        let mut state = State::new();
+        state.auto_media = true;
+        let mut item = post("quoted");
+        item.quote = Some(model::Quote {
+            tweet_url: String::new(),
+            name: "Quoted".into(),
+            handle: "@quoted".into(),
+            date: String::new(),
+            text: "hello".into(),
+            avatar_key: None,
+            thumb_key: Some("https://example.com/quote.jpg".into()),
+            unavailable: false,
+        });
+        state.posts = vec![item];
+        state.route = Route::Feed;
+        state.visible_feed.set(Some((0, 1)));
+        refresh_media_demand(&mut state);
+        assert!(
+            state.posts[0].media_loaded,
+            "a text-only post quoting media still loads its quote card"
+        );
+
+        let mut detail_state = State::new();
+        detail_state.auto_media = true;
+        detail_state.route = Route::Detail;
+        detail_state.posts = state.posts.clone();
+        detail_state.selected = 0;
+        refresh_media_demand(&mut detail_state);
+        assert!(detail_state.posts[0].media_loaded);
+
+        let mut plain = post("plain");
+        plain.media_loaded = false;
+        assert!(!post_has_media(&plain));
+    }
+
+    #[test]
+    fn import_cancel_only_acts_while_reading() {
+        let mut state = State::new();
+        state.import = ImportState::Importing { paths: Vec::new() };
+        assert!(request_cancel_import(&mut state, 1.0));
+        assert_eq!(
+            state.status.as_ref().map(|status| status.text.as_str()),
+            Some("cancelling import")
+        );
+
+        state.import_progress = Some(ImportProgress {
+            phase: eterea_app::ImportPhase::Saving,
+            files_done: 1,
+            files_total: 1,
+            rows: 2,
+        });
+        assert!(!request_cancel_import(&mut state, 2.0));
+        let message = state
+            .status
+            .as_ref()
+            .map(|status| status.text.as_str())
+            .unwrap_or_default();
+        assert!(
+            message.contains("saving has started"),
+            "write phase must report that saving started, got {message:?}"
+        );
+        assert!(!request_cancel_import(&mut State::new(), 3.0));
+    }
+
+    #[test]
+    fn a_stopped_store_clears_pending_state_and_reports_it() {
+        let mut state = State::new();
+        state.pending_views = 3;
+        state.feed_pending = true;
+        state.favorite_requests.insert(
+            1,
+            FavoritePending {
+                bookmark_id: "a".into(),
+                previous: false,
+            },
+        );
+        state.status = Some(Status {
+            text: "old".into(),
+            until: 2.0,
+        });
+        assert!(mark_store_stopped(&mut state, 3.0));
+        assert_eq!(state.pending_views, 0);
+        assert!(!state.feed_pending);
+        assert!(state.favorite_requests.is_empty());
+        let status = state.status.as_ref().expect("status explains the stop");
+        assert_eq!(status.text, "store stopped; restart");
+        assert!(status.until.is_infinite(), "the stop notice stays visible");
+        assert!(!mark_store_stopped(&mut state, 4.0));
     }
 }

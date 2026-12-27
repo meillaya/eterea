@@ -11,7 +11,9 @@ mod export;
 mod filtered_queries;
 mod history;
 mod hydration;
+mod like_pattern;
 mod media_index;
+mod media_store;
 mod metadata;
 mod migrations;
 mod mutations;
@@ -39,6 +41,7 @@ pub use history::HISTORY_LIMIT;
 pub use media_index::{
     GalleryItem, GalleryOrder, MediaEmbedding, MediaHit, PendingMedia, VaultTarget, VaultTargetKind,
 };
+pub use media_store::{media_lookup_keys, MediaByteStore};
 pub use mutations::BulkResult;
 pub use queries::{AuthorStats, BookmarkStats};
 pub use query::{

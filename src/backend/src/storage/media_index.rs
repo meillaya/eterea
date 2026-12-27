@@ -362,9 +362,11 @@ impl Database {
     /// `eterea-logic::gallery`: post images ask for the large and the small
     /// renditions (feed/detail and wall), video and GIF posters the same, and
     /// avatars the 400×400 rendition. Quoted posts contribute their author
-    /// avatar and their media, so a quote card works offline too. Results are
-    /// deduplicated by kind and URL; the CLI pass adds its own dedupe across
-    /// rows that share an image.
+    /// avatar and their media, so a quote card works offline too: quoted
+    /// images use `Image`, while quoted video/GIF posters are planned under
+    /// both `Image` (the quote-card thumbnail the shell requests) and `Poster`
+    /// (the other media surfaces). Results are deduplicated by kind and URL;
+    /// the CLI pass adds its own dedupe across rows that share an image.
     pub fn media_vault_targets(&self) -> Result<Vec<VaultTarget>> {
         use std::collections::HashSet;
 
@@ -438,7 +440,11 @@ impl Database {
                     MediaType::Video | MediaType::Gif => {
                         let source = item.poster_url.or(item.preview_url);
                         if let Some(source) = source {
-                            push(VaultTargetKind::Poster, best_media_url(&source));
+                            let poster = best_media_url(&source);
+                            // The quote-card thumbnail is requested as `Image`;
+                            // other media surfaces still ask for `Poster`.
+                            push(VaultTargetKind::Image, poster.clone());
+                            push(VaultTargetKind::Poster, poster);
                         }
                     }
                     MediaType::Unknown => {}
@@ -703,6 +709,9 @@ mod tests {
             MediaType::Video,
         );
         video.poster_url = Some("https://pbs.twimg.com/video/poster.jpg".to_string());
+        let mut quoted_video = Media::new("https://x.com/video/status/9", MediaType::Video);
+        quoted_video.poster_url =
+            Some("https://pbs.twimg.com/ext_tw_video_thumb/8/pu/img/quoted.jpg".to_string());
         let mut quote = QuotedTweet::new(
             "https://x.com/other/status/9",
             "quoted body",
@@ -712,10 +721,11 @@ mod tests {
         );
         quote.author_profile_image =
             Some("https://pbs.twimg.com/profile_images/2/q_normal.jpg".to_string());
-        quote.media = vec![Media::new(
-            "https://pbs.twimg.com/media/quoted.jpg",
-            MediaType::Image,
-        )];
+        // A quoted video comes first, as the quote card's thumbnail key does.
+        quote.media = vec![
+            quoted_video,
+            Media::new("https://pbs.twimg.com/media/quoted.jpg", MediaType::Image),
+        ];
 
         let post = BookmarkBuilder::new()
             .tweet_url("https://x.com/vault/status/1")
@@ -787,6 +797,17 @@ mod tests {
             VaultTargetKind::Image,
             "https://pbs.twimg.com/media/quoted.jpg?name=large"
         ));
+        // Quoted video poster: the shell asks for the quote-card thumbnail as
+        // `Image`, while the other media surfaces still ask for `Poster`.
+        for kind in [VaultTargetKind::Image, VaultTargetKind::Poster] {
+            assert!(
+                has(
+                    kind,
+                    "https://pbs.twimg.com/ext_tw_video_thumb/8/pu/img/quoted.jpg?name=large"
+                ),
+                "quoted video poster planned as {kind:?}"
+            );
+        }
         assert_eq!(
             targets
                 .iter()

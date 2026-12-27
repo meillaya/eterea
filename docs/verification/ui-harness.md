@@ -194,24 +194,21 @@ corrupt, if a hash/signature does not match, or if an input file changed.
 
 ## Known findings and limits
 
-- **One clipping site remains at the minimum window height.** The detail viewer
-  is a scroll viewport (56 pt top / 200 pt bottom padding) so media-heavy posts
-  stay reachable at small heights. The media-heavy scenes expose a clipped
-  `scroll-view` (`scene/hidden/960x640`: viewport `[0, 56, 960, 584]`,
-  scroll range 228.4 pt; `scene/hidden/1280x820`: range 48.4 pt;
-  `scene/video/960x640`: range 2.3 pt), so the overflow sites the harness
-  flagged before (favourite/copy-link/open-on-x/edit-tags/delete row below the
-  window) are now inside a scrolling ancestor with a `clips` state and are no
-  longer reported. The old 960 px date-rail clipping is gone too: the 740 pt
-  detail content keeps `detail`/`quote`/`video`/`hidden` rails inside the
-  window. A full 136-case run on 2026-12-27 matched every image and tree golden
-  and reported two clipping warnings, both `scene/keys/960x640/{light,dark}`:
-  the 713 pt keyboard-shortcut panel extends above the 640 pt window. The
-  default run passes with those warnings; `--strict` fails the two cases.
-  These captures show the top of the viewer, not the bottom after scrolling
-  (the tree carries the scroll range and
-  `scroll-up`/`scroll-down`/`set-scroll-offset` actions; scrolling itself is
-  not scripted).
+- **Clipping warnings are zero.** The detail viewer is a scroll viewport
+  (56 pt top / 200 pt bottom padding) so media-heavy posts stay reachable at
+  small heights. The media-heavy scenes expose a clipped `scroll-view`
+  (`scene/hidden/960x640`: viewport `[0, 56, 960, 584]`, scroll range 228.4 pt;
+  `scene/hidden/1280x820`: range 48.4 pt; `scene/video/960x640`: range 2.3 pt),
+  so the overflow sites the harness flagged before (favourite/copy-link/
+  open-on-x/edit-tags/delete row below the window) are now inside a scrolling
+  ancestor with a `clips` state. The old 960 px date-rail clipping is gone too:
+  the 740 pt detail content keeps `detail`/`quote`/`video`/`hidden` rails
+  inside the window. The key sheet is capped to the window height and scrolls;
+  a full 136-case run on 2026-12-27 matched **136/136** image and tree goldens
+  with copy-lint 0 errors and 0 clipping warnings under `--strict`. These
+  captures show the top of the viewer, not the bottom after scrolling (the tree
+  carries the scroll range and `scroll-up`/`scroll-down`/`set-scroll-offset`
+  actions; scrolling itself is not scripted).
 - **`ETEREA_HIDE_MEDIA` does not affect demo scenes.** Demo setup marks every
   post's media loaded and preloads bundled images, so `scene hidden` with
   `ETEREA_HIDE_MEDIA=1` still shows images; the hidden-media `load media`

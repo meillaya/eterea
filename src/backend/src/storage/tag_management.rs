@@ -6,6 +6,8 @@
 //! the FTS `tags_text` document all follow), and unused tags can be pruned.
 
 use super::database::Database;
+use super::like_pattern::prefix_like;
+use crate::models::tag_key;
 use crate::{Error, Result};
 use rusqlite::params;
 
@@ -56,37 +58,45 @@ impl Database {
             affected: 0,
             merged: false,
         };
-        if from.eq_ignore_ascii_case(to) {
+        if tag_key(from) == tag_key(to) {
             return Ok(report);
         }
 
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let result = (|| -> Result<TagRenameReport> {
+            let old_key = tag_key(from);
+            let new_key = tag_key(to);
             let old_id: Option<i64> = self
                 .conn
                 .query_row(
-                    "SELECT id FROM tags WHERE name = ?1",
-                    params![from],
+                    "SELECT id FROM tags WHERE name_key = ?1",
+                    params![old_key],
                     |row| row.get(0),
                 )
                 .ok();
             let Some(old_id) = old_id else {
                 return Ok(report);
             };
+            let old_color = self.get_tag_color(from)?;
+            let new_color = self.get_tag_color(to)?;
             let existing_new: Option<i64> = self
                 .conn
-                .query_row("SELECT id FROM tags WHERE name = ?1", params![to], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT id FROM tags WHERE name_key = ?1",
+                    params![new_key],
+                    |row| row.get(0),
+                )
                 .ok();
             let merged = existing_new.is_some();
-            self.conn
-                .execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", params![to])?;
-            let new_id: i64 =
-                self.conn
-                    .query_row("SELECT id FROM tags WHERE name = ?1", params![to], |row| {
-                        row.get(0)
-                    })?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO tags (name, name_key) VALUES (?1, ?2)",
+                params![to, tag_key(to)],
+            )?;
+            let new_id: i64 = self.conn.query_row(
+                "SELECT id FROM tags WHERE name_key = ?1",
+                params![new_key],
+                |row| row.get(0),
+            )?;
             self.conn.execute_batch(
                 "CREATE TEMP TABLE IF NOT EXISTS _eterea_tag_edit (id TEXT PRIMARY KEY);
                  DELETE FROM _eterea_tag_edit;",
@@ -107,15 +117,15 @@ impl Database {
             )?;
             self.conn
                 .execute("DELETE FROM tags WHERE id = ?1", params![old_id])?;
-            // Carry the persisted colour to the new name unless it already has one.
-            self.conn.execute(
-                r#"UPDATE tag_colors SET tag = ?2
-                   WHERE tag = ?1
-                     AND NOT EXISTS (SELECT 1 FROM tag_colors WHERE tag = ?2)"#,
-                params![from, to],
-            )?;
-            self.conn
-                .execute("DELETE FROM tag_colors WHERE tag = ?1", params![from])?;
+            // Carry the persisted colour to the new name unless it already has
+            // one. Colours are matched through the Unicode-aware tag key, not
+            // SQLite's ASCII-only NOCASE.
+            if new_color.is_none() {
+                if let Some(old_color) = old_color {
+                    self.set_tag_color(to, &old_color.color)?;
+                }
+            }
+            self.clear_tag_color(from)?;
             // Keep the FTS tags document in sync for every affected bookmark.
             self.conn.execute(
                 r#"UPDATE bookmarks_search_docs
@@ -176,10 +186,7 @@ impl Database {
                 "DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM bookmark_tags)",
                 [],
             )?;
-            self.conn.execute(
-                "DELETE FROM tag_colors WHERE tag NOT IN (SELECT name FROM tags)",
-                [],
-            )?;
+            self.delete_orphan_tag_colors()?;
             self.refresh_stats_snapshot()?;
             Ok(deleted)
         })();
@@ -217,7 +224,7 @@ impl Database {
             current
                 .entry(bookmark_id)
                 .or_default()
-                .insert(name.to_lowercase());
+                .insert(tag_key(&name));
         }
         let mut plan = Vec::new();
         let rows = posts.query_map([], |row| {
@@ -263,21 +270,22 @@ impl Database {
                     params![item.bookmark_id],
                 )?;
                 for tag in &item.missing {
+                    let key = tag_key(tag);
                     let before: i64 = self.conn.query_row(
-                        "SELECT COUNT(*) FROM tags WHERE name = ?1",
-                        params![tag],
+                        "SELECT COUNT(*) FROM tags WHERE name_key = ?1",
+                        params![key],
                         |row| row.get(0),
                     )?;
                     self.conn.execute(
-                        "INSERT OR IGNORE INTO tags (name) VALUES (?1)",
-                        params![tag],
+                        "INSERT OR IGNORE INTO tags (name, name_key) VALUES (?1, ?2)",
+                        params![tag, key],
                     )?;
                     if before == 0 {
                         report.tags_added += 1;
                     }
                     let tag_id: i64 = self.conn.query_row(
-                        "SELECT id FROM tags WHERE name = ?1",
-                        params![tag],
+                        "SELECT id FROM tags WHERE name_key = ?1",
+                        params![key],
                         |row| row.get(0),
                     )?;
                     let linked = self.conn.execute(
@@ -343,21 +351,18 @@ impl Database {
 
     /// Remove a persisted colour override so the tag returns to its seeded colour.
     pub fn reset_tag_color(&self, tag: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM tag_colors WHERE tag = ?1", params![tag])?
-            > 0)
+        self.clear_tag_color(tag)
     }
 
     /// Tags whose name starts with `prefix`, most-used first, for autocomplete.
     pub fn tag_suggestions(&self, prefix: &str, limit: usize) -> Result<Vec<TagSuggestion>> {
         let prefix = prefix.trim().trim_start_matches('#').trim();
-        let like = format!("{}%", prefix.replace(['%', '_'], ""));
+        let like = prefix_like(&tag_key(prefix));
         let mut stmt = self.conn.prepare(
             r#"SELECT t.name, COUNT(bt.bookmark_id) AS usage
                FROM tags t
                LEFT JOIN bookmark_tags bt ON bt.tag_id = t.id
-               WHERE t.name LIKE ?1 COLLATE NOCASE
+               WHERE t.name_key LIKE ?1 ESCAPE '\'
                GROUP BY t.id
                ORDER BY usage DESC, t.name ASC
                LIMIT ?2"#,
@@ -375,7 +380,8 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::BookmarkBuilder;
+    use crate::models::{BookmarkBuilder, TagMutation};
+    use crate::storage::BookmarkSelection;
     use chrono::{TimeZone, Utc};
 
     fn bookmark(id: &str, tags: &[&str]) -> crate::models::Bookmark {
@@ -637,5 +643,136 @@ mod tests {
             .any(|(tag, count)| tag == "rust" && *count == 1));
         assert_eq!(db.pending_embeddings(10).unwrap(), vec![post.id.clone()]);
         assert_eq!(db.pending_embedding_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn unicode_tags_merge_and_rename_without_duplicates() {
+        let db = Database::open_memory().unwrap();
+        let first = bookmark("1", &["Übung"]);
+        let second = bookmark("2", &["übung"]);
+        let first_id = first.id.clone();
+        let second_id = second.id.clone();
+        db.insert_bookmarks(&[first, second]).unwrap();
+        let names: Vec<String> = {
+            let mut statement = db
+                .conn
+                .prepare("SELECT name FROM tags WHERE name_key = 'übung'")
+                .unwrap();
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap();
+            rows.collect::<std::result::Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(
+            names,
+            vec!["Übung".to_string()],
+            "case variants share one tag row"
+        );
+        assert_eq!(db.get_top_tags(10).unwrap(), vec![("Übung".to_string(), 2)]);
+
+        db.set_tag_color("Übung", "#123456").unwrap();
+        let report = db.rename_tag("übung", "ruhe").unwrap();
+        assert_eq!(report.affected, 2);
+        assert_eq!(
+            db.load_bookmark_tags(&first_id).unwrap(),
+            vec!["ruhe".to_string()]
+        );
+        assert_eq!(
+            db.load_bookmark_tags(&second_id).unwrap(),
+            vec!["ruhe".to_string()]
+        );
+        assert!(db
+            .get_top_tags(10)
+            .unwrap()
+            .iter()
+            .all(|(tag, _)| tag != "Übung"));
+        assert_eq!(db.get_tag_color("ruhe").unwrap().unwrap().color, "#123456");
+        assert!(db.get_tag_color("Übung").unwrap().is_none());
+
+        let noop = db.rename_tag("RÜHE", "ruhe").unwrap();
+        assert_eq!(noop.affected, 0);
+        assert_eq!(noop.tag, "ruhe");
+    }
+
+    #[test]
+    fn directories_ignore_zero_use_tags_until_the_explicit_prune() {
+        let db = Database::open_memory().unwrap();
+        db.insert_bookmarks(&[bookmark("1", &["kept"]), bookmark("2", &["orphan"])])
+            .unwrap();
+        db.set_tag_color("orphan", "#123456").unwrap();
+        let doomed = db
+            .get_bookmarks(0, 10)
+            .unwrap()
+            .into_iter()
+            .find(|stored| stored.content.ends_with('2'))
+            .expect("the second fixture post")
+            .id;
+        db.delete_bookmark(&doomed).unwrap();
+
+        // The tag row stays for the explicit prune action.
+        assert_eq!(db.unused_tag_count().unwrap(), 1);
+        let (topics, total) = db.topic_page(0, 10, None).unwrap();
+        assert_eq!(total, 1, "zero-use tags are not a topic directory entry");
+        assert_eq!(topics, vec![("kept".to_string(), 1)]);
+        assert!(db
+            .get_all_tags()
+            .unwrap()
+            .iter()
+            .all(|(tag, _)| tag != "orphan"));
+        assert!(db
+            .get_stats()
+            .unwrap()
+            .top_tags
+            .iter()
+            .all(|(tag, _)| tag != "orphan"));
+
+        assert_eq!(db.prune_unused_tags().unwrap(), 1);
+        assert_eq!(db.unused_tag_count().unwrap(), 0);
+        assert!(db.get_tag_color("orphan").unwrap().is_none());
+    }
+
+    #[test]
+    fn tag_mutations_clear_colors_of_tags_they_orphan() {
+        let db = Database::open_memory().unwrap();
+        let post = bookmark("1", &["kept", "doomed"]);
+        db.insert_bookmarks(std::slice::from_ref(&post)).unwrap();
+        db.set_tag_color("doomed", "#123456").unwrap();
+
+        let result = db
+            .apply_tag_mutation(
+                &BookmarkSelection::single(&post.id),
+                &TagMutation::Set(vec!["kept".to_string()]),
+            )
+            .unwrap();
+        assert_eq!(result.affected, 1);
+        assert_eq!(db.unused_tag_count().unwrap(), 0);
+        assert!(
+            db.get_tag_color("doomed").unwrap().is_none(),
+            "delete_orphan_tags must also remove the orphan colour row"
+        );
+        assert!(db.tag_colors().unwrap().is_empty());
+    }
+
+    #[test]
+    fn suggestions_treat_wildcards_as_literal_prefix_characters() {
+        let db = Database::open_memory().unwrap();
+        db.insert_bookmarks(&[
+            bookmark("1", &["a%b"]),
+            bookmark("2", &["a_b"]),
+            bookmark("3", &["a\\b"]),
+            bookmark("4", &["axb"]),
+        ])
+        .unwrap();
+        let tags = |prefix: &str| -> Vec<String> {
+            db.tag_suggestions(prefix, 10)
+                .unwrap()
+                .into_iter()
+                .map(|suggestion| suggestion.tag)
+                .collect()
+        };
+        assert_eq!(tags("a%"), vec!["a%b"]);
+        assert_eq!(tags("a_"), vec!["a_b"]);
+        assert_eq!(tags("a\\"), vec!["a\\b"]);
+        assert_eq!(tags("ax"), vec!["axb"]);
     }
 }

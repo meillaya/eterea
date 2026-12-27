@@ -5,9 +5,14 @@ use super::schema::{PRAGMAS, SCHEMA};
 use crate::{Error, Result};
 use rusqlite::types::ValueRef;
 use rusqlite::OptionalExtension;
+use std::collections::HashMap;
 use tracing::debug;
 
-pub const CURRENT_SCHEMA_USER_VERSION: i64 = 10;
+pub const CURRENT_SCHEMA_USER_VERSION: i64 = 11;
+
+/// Marker that the one-time `has_media` backfill has run. Kept in
+/// `app_metadata` so reopening a stamped archive performs no full-table UPDATE.
+const HAS_MEDIA_BACKFILL_METADATA_KEY: &str = "has_media_backfill_v1";
 
 /// Pre-v3 FTS external-content document table. The name ended with `_content`,
 /// which is an FTS5 shadow-table suffix for the `bookmarks_fts` virtual table;
@@ -47,12 +52,14 @@ const MEDIA_METADATA_COLUMNS: &[(&str, &str)] = &[
 
 impl Database {
     pub(crate) fn initialize(&self) -> Result<()> {
+        // Validate the on-disk shape before any persistent pragma (notably
+        // `journal_mode = WAL`) can rewrite a newer database we must reject.
+        self.ensure_supported_user_version()?;
+        self.ensure_supported_legacy_shape()?;
+
         // Set performance pragmas. These are connection settings, not schema
         // changes, so they run outside the migration transaction.
         self.conn.execute_batch(PRAGMAS)?;
-
-        self.ensure_supported_user_version()?;
-        self.ensure_supported_legacy_shape()?;
 
         // Run every schema/data migration in one transaction: a failed
         // migration must leave the previous database byte-identical instead of
@@ -85,9 +92,14 @@ impl Database {
                 self.rebuild_search_index()?;
             }
 
+            // Schema v11: add the Unicode tag identity key before `SCHEMA`
+            // creates the table (fresh databases get the column from SCHEMA).
+            let tag_key_column_added = self.ensure_tag_name_key_column()?;
+
             // Create schema (fresh tables, indexes, triggers).
             self.conn.execute_batch(SCHEMA)?;
 
+            self.ensure_tag_name_key(tag_key_column_added)?;
             self.ensure_is_favorite_column()?;
             self.ensure_media_metadata_columns()?;
             self.ensure_has_media_column()?;
@@ -291,6 +303,97 @@ impl Database {
                 "unsupported legacy media table shape: missing bookmark_id".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    /// Add the schema-v11 `tags.name_key` column to an existing table before
+    /// `SCHEMA` runs. Returns whether the column was added.
+    fn ensure_tag_name_key_column(&self) -> Result<bool> {
+        if !self.table_exists("tags")? || self.table_column_exists("tags", "name_key")? {
+            return Ok(false);
+        }
+        debug!("adding normalized tag key column");
+        self.conn
+            .execute("ALTER TABLE tags ADD COLUMN name_key TEXT", [])?;
+        Ok(true)
+    }
+
+    /// Schema v11: backfill `tags.name_key` with the Unicode lowercase key and
+    /// merge rows that collide under it.
+    ///
+    /// Previous builds stored `Ä` and `ä` as distinct tags because SQLite's
+    /// `NOCASE` collation folds ASCII only. The unique index created here makes
+    /// the application's Unicode key authoritative for every new write.
+    fn ensure_tag_name_key(&self, added: bool) -> Result<()> {
+        if added {
+            let rows: Vec<(i64, String)> = {
+                let mut statement = self.conn.prepare("SELECT id, name FROM tags ORDER BY id")?;
+                let rows = statement
+                    .query_map([], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            let mut winners: HashMap<String, (i64, String)> = HashMap::new();
+            let mut merged = false;
+            for (id, name) in rows {
+                let key = crate::models::tag_key(&name);
+                if let Some((winner_id, winner_name)) = winners.get(&key) {
+                    let (winner_id, winner_name) = (*winner_id, winner_name.clone());
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id)
+                         SELECT bookmark_id, ?2 FROM bookmark_tags WHERE tag_id = ?1",
+                        rusqlite::params![id, winner_id],
+                    )?;
+                    self.conn.execute(
+                        "DELETE FROM bookmark_tags WHERE tag_id = ?1",
+                        rusqlite::params![id],
+                    )?;
+                    self.conn.execute(
+                        r#"UPDATE tag_colors SET tag = ?2
+                           WHERE tag = ?1
+                             AND NOT EXISTS (SELECT 1 FROM tag_colors WHERE tag = ?2)"#,
+                        rusqlite::params![name, winner_name],
+                    )?;
+                    self.conn.execute(
+                        "DELETE FROM tag_colors WHERE tag = ?1",
+                        rusqlite::params![name],
+                    )?;
+                    self.conn
+                        .execute("DELETE FROM tags WHERE id = ?1", rusqlite::params![id])?;
+                    merged = true;
+                } else {
+                    winners.insert(key, (id, name));
+                }
+            }
+            let mut update = self
+                .conn
+                .prepare("UPDATE tags SET name_key = ?1 WHERE id = ?2")?;
+            for (key, (id, _name)) in &winners {
+                update.execute(rusqlite::params![key, id])?;
+            }
+            drop(update);
+            if merged {
+                self.delete_orphan_tag_colors()?;
+                self.conn.execute_batch(
+                    r#"UPDATE bookmarks_search_docs
+                       SET tags_text = COALESCE((
+                           SELECT group_concat(name, ' ')
+                           FROM (
+                               SELECT t.name FROM bookmark_tags bt
+                               JOIN tags t ON t.id = bt.tag_id
+                               WHERE bt.bookmark_id = bookmarks_search_docs.bookmark_id
+                               ORDER BY t.name
+                           )
+                       ), '')"#,
+                )?;
+                self.refresh_stats_snapshot()?;
+            }
+        }
+        self.conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_name_key ON tags(name_key);",
+        )?;
         Ok(())
     }
 
@@ -652,19 +755,26 @@ GROUP BY author_handle;
     }
 
     fn ensure_has_media_column(&self) -> Result<()> {
-        let has_column = self.bookmarks_column_exists("has_media")?;
+        let had_column = self.bookmarks_column_exists("has_media")?;
 
         // Runs inside the caller-owned migration transaction.
-        if !has_column {
+        if !had_column {
             self.conn.execute(
                 "ALTER TABLE bookmarks ADD COLUMN has_media INTEGER DEFAULT 0",
                 [],
             )?;
         }
-        self.conn.execute(
-            "UPDATE bookmarks SET has_media = (SELECT CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END FROM media WHERE bookmark_id = bookmarks.id)",
-            [],
-        )?;
+        // Backfill once for an archive that predates the marker (or whose
+        // column was just added). Reopening a stamped archive must not rewrite
+        // every bookmark row.
+        let backfilled = self.get_metadata(HAS_MEDIA_BACKFILL_METADATA_KEY)?;
+        if !had_column || backfilled.is_none() {
+            self.conn.execute(
+                "UPDATE bookmarks SET has_media = (SELECT CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END FROM media WHERE bookmark_id = bookmarks.id)",
+                [],
+            )?;
+            self.set_metadata(HAS_MEDIA_BACKFILL_METADATA_KEY, "1")?;
+        }
 
         // These DDL statements depend on has_media existing, so run them after the migration above.
         self.conn.execute_batch(

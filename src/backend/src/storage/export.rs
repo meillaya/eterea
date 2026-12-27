@@ -60,12 +60,12 @@ impl Database {
             ExportScope::Query(query) => BookmarkSelection::Query(query.clone()),
             ExportScope::Ids(ids) => BookmarkSelection::Ids(ids.clone()),
         };
-        let temp_path = temp_path_for(&request.path);
+        let mut temp = TempFileGuard::new(temp_path_for(&request.path));
         let count = {
-            let file = File::create(&temp_path).map_err(|error| {
+            let file = File::create(temp.path()).map_err(|error| {
                 Error::Other(format!(
                     "failed to create export temp file {}: {error}",
-                    temp_path.display()
+                    temp.path().display()
                 ))
             })?;
             let writer = BufWriter::new(file);
@@ -75,13 +75,13 @@ impl Database {
             }
         };
 
-        std::fs::rename(&temp_path, &request.path).map_err(|error| {
-            let _ = std::fs::remove_file(&temp_path);
+        std::fs::rename(temp.path(), &request.path).map_err(|error| {
             Error::Other(format!(
                 "failed to move export into {}: {error}",
                 request.path.display()
             ))
         })?;
+        temp.disarm();
 
         let bytes = std::fs::metadata(&request.path)
             .map(|meta| meta.len())
@@ -238,6 +238,35 @@ fn io_error(error: std::io::Error) -> Error {
     Error::Io(error)
 }
 
+/// Removes the temporary export file on drop unless the export renamed it into
+/// place, so a write, hydration or rename failure never leaves `.tmp-*` behind.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Temp file next to the destination so the final rename is same-filesystem
 /// and atomic.
 fn temp_path_for(path: &Path) -> PathBuf {
@@ -261,6 +290,7 @@ mod tests {
     use super::*;
     use crate::models::BookmarkBuilder;
     use chrono::{TimeZone, Utc};
+    use rusqlite::params;
     use tempfile::tempdir;
 
     fn bookmark(tweet_id: &str, content: &str, tag: &str) -> Bookmark {
@@ -336,5 +366,64 @@ mod tests {
         let csv = std::fs::read_to_string(&csv_path).unwrap();
         assert!(csv.starts_with(EXPORT_CSV_MARKER));
         assert!(csv.contains("héllo 世界"));
+    }
+
+    #[test]
+    fn failed_export_removes_its_temporary_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("archive.json");
+        let db = Database::open_memory().unwrap();
+        db.insert_bookmarks(&[bookmark("1", "one row", "rust")])
+            .unwrap();
+        // An out-of-range timestamp fails hydration after the temp file was
+        // created and the JSON header was already written.
+        db.conn
+            .execute(
+                r#"INSERT INTO bookmarks
+                   (id, tweet_url, content, tweeted_at, imported_at, author_handle, author_name)
+                   VALUES ('bad-timestamp', 'https://x.com/export/status/bad', 'bad', ?1, ?1,
+                           'export', 'Export')"#,
+                params![i64::MAX],
+            )
+            .unwrap();
+
+        let result = db.export(&ExportRequest {
+            scope: ExportScope::All,
+            format: ExportFormat::Json,
+            path: path.clone(),
+        });
+
+        assert!(result.is_err());
+        assert!(!path.exists());
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(leftovers, 0, "failed export must remove its temp file");
+    }
+
+    #[test]
+    fn failed_export_rename_removes_its_temporary_file() {
+        let dir = tempdir().unwrap();
+        let destination = dir.path().join("existing-directory");
+        std::fs::create_dir(&destination).unwrap();
+        let db = Database::open_memory().unwrap();
+        db.insert_bookmarks(&[bookmark("1", "one row", "rust")])
+            .unwrap();
+
+        let result = db.export(&ExportRequest {
+            scope: ExportScope::All,
+            format: ExportFormat::Csv,
+            path: destination,
+        });
+
+        assert!(result.is_err());
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(leftovers, 0, "failed rename must remove the temp file");
     }
 }

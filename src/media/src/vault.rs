@@ -98,6 +98,15 @@ impl MediaVault {
         self.store.insert(key, bytes)
     }
 
+    /// Remove one stored image, returning whether an entry was removed.
+    ///
+    /// The vault never evicts on its own, but a caller that discovers a stored
+    /// payload is unusable (for example a later decode failure) can remove it
+    /// so the next request refetches the URL.
+    pub fn remove(&self, key: &CacheKey) -> bool {
+        self.store.remove(key)
+    }
+
     /// Snapshot of occupancy.
     pub fn stats(&self) -> VaultStats {
         let stats = self.store.stats();

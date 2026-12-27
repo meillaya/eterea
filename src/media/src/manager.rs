@@ -1,6 +1,7 @@
 //! Bounded, cancellable image fetch worker pool.
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -98,6 +99,22 @@ impl MediaManagerConfig {
     }
 }
 
+/// State of the optional bounded image disk cache at manager start.
+///
+/// The manager still opens the vault and thumbnails when a configured cache
+/// cannot be opened; this status lets the shell distinguish "not configured"
+/// from "configured but unavailable" and report the latter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheStatus {
+    /// No disk cache was configured.
+    Disabled,
+    /// The configured cache opened normally.
+    Ready,
+    /// A cache was configured but could not be opened; the manager runs with
+    /// the cache disabled.
+    Unavailable,
+}
+
 /// Fixed worker pool that fetches images over HTTPS.
 ///
 /// The manager owns [`MediaManagerConfig::worker_count`] blocking threads and
@@ -114,6 +131,7 @@ pub struct MediaManager {
     events: Receiver<MediaEvent>,
     shared: Arc<Shared>,
     cache: Option<Arc<DiskCache>>,
+    cache_status: CacheStatus,
     vault: Option<Arc<MediaVault>>,
     thumbs: Option<Arc<MediaThumbs>>,
     config: MediaManagerConfig,
@@ -126,6 +144,7 @@ impl std::fmt::Debug for MediaManager {
             .field("worker_count", &self.worker_count())
             .field("pending", &self.shared.pending_count())
             .field("cache", &self.cache)
+            .field("cache_status", &self.cache_status)
             .field("vault", &self.vault)
             .field("thumbs", &self.thumbs)
             .finish_non_exhaustive()
@@ -135,9 +154,11 @@ impl std::fmt::Debug for MediaManager {
 impl MediaManager {
     /// Build a manager with the real HTTPS fetcher.
     ///
-    /// Fails with [`MediaError::Io`] when the configured disk cache cannot be
-    /// opened, and with [`MediaError::InvalidConfig`] when a worker thread
-    /// cannot be spawned.
+    /// A configured disk cache that cannot be opened does not fail the
+    /// manager: it is reported through [`Self::cache_status`] as
+    /// [`CacheStatus::Unavailable`] and the vault and thumbnails still open.
+    /// Returns [`MediaError::InvalidConfig`] only when a worker thread cannot
+    /// be spawned.
     pub fn new(config: MediaManagerConfig) -> Result<Self, MediaError> {
         // Normalize first: the HTTP client must see the same clamped timeout
         // that the rest of the manager records.
@@ -150,11 +171,12 @@ impl MediaManager {
 
     fn build(config: MediaManagerConfig, fetcher: Arc<dyn Fetcher>) -> Result<Self, MediaError> {
         let config = config.normalized();
-        let cache = match &config.cache {
-            Some(cache_config) => Some(Arc::new(
-                DiskCache::open(cache_config.clone()).map_err(|_| MediaError::Io)?,
-            )),
-            None => None,
+        let (cache, cache_status) = match &config.cache {
+            Some(cache_config) => match DiskCache::open(cache_config.clone()) {
+                Ok(cache) => (Some(Arc::new(cache)), CacheStatus::Ready),
+                Err(_) => (None, CacheStatus::Unavailable),
+            },
+            None => (None, CacheStatus::Disabled),
         };
         // The vault is an enhancement: a data directory that cannot be created
         // or written must never take image loading down with it.
@@ -203,6 +225,7 @@ impl MediaManager {
             events,
             shared,
             cache,
+            cache_status,
             vault,
             thumbs,
             config,
@@ -296,6 +319,24 @@ impl MediaManager {
     /// Disk cache occupancy, or `None` when the cache is disabled (default).
     pub fn cache_stats(&self) -> Option<CacheStats> {
         self.cache.as_ref().map(|cache| cache.stats())
+    }
+
+    /// Whether the opt-in disk cache is enabled, disabled, or unavailable
+    /// because it could not be opened.
+    pub fn cache_status(&self) -> CacheStatus {
+        self.cache_status
+    }
+
+    /// Remove one image from both the vault and the bounded cache.
+    ///
+    /// Returns whether any stored entry was removed. The shell can call this
+    /// after its own decoder reports a failure so the next request refetches
+    /// the URL instead of serving the same unusable bytes forever.
+    pub fn invalidate_image(&self, kind: ImageKind, url: &str) -> bool {
+        let key = CacheKey::for_request(kind, url);
+        let vault_removed = self.vault.as_ref().is_some_and(|vault| vault.remove(&key));
+        let cache_removed = self.cache.as_ref().is_some_and(|cache| cache.remove(&key));
+        vault_removed || cache_removed
     }
 
     /// Empty the opt-in disk cache. The offline vault is untouched.
@@ -474,7 +515,15 @@ fn worker_loop(
             shared.unregister_if_current(id, &job.cancel);
             continue;
         }
-        let outcome = load(&job, fetcher.as_ref(), &stores, max_response_bytes);
+        // Keep the pool alive if a fetch or decode panics; the id is
+        // unregistered and reported as a typed failure below. The shipped
+        // release profile uses unwind so this also applies in release.
+        let outcome = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            load(&job, fetcher.as_ref(), &stores, max_response_bytes)
+        })) {
+            Ok(outcome) => outcome,
+            Err(_) => Err(MediaError::Internal),
+        };
         // Remove the id before emitting: if `cancel` won the race, the entry is
         // already gone and the late result is dropped.
         if !shared.unregister_if_current(id, &job.cancel) {
@@ -516,32 +565,61 @@ fn load(
     // permanent on its next view. Network bytes are written to the vault first;
     // the cache is only used when there is no vault, because keeping a second
     // copy of bytes the vault already owns wastes disk without a read win.
-    let (bytes, source) =
-        if let Some(bytes) = stores.vault.as_ref().and_then(|vault| vault.get(&key)) {
-            (bytes, ImageSource::Vault)
-        } else if let Some(bytes) = stores.cache.as_ref().and_then(|cache| cache.get(&key)) {
-            if let Some(vault) = stores.vault.as_ref() {
-                // Best effort: a failed promotion still serves the bytes.
-                vault.insert(&key, &bytes);
+    let mut stored = None;
+    let mut source = ImageSource::Network;
+    if let Some(vault) = stores.vault.as_ref() {
+        if let Some(bytes) = vault.get(&key) {
+            if image_decode::is_recognized_image(&bytes) {
+                stored = Some(bytes);
+                source = ImageSource::Vault;
+            } else {
+                // A poisoned legacy entry must not be served forever.
+                vault.remove(&key);
             }
-            (bytes, ImageSource::DiskCache)
-        } else {
+        }
+    }
+    if stored.is_none() {
+        if let Some(cache) = stores.cache.as_ref() {
+            if let Some(bytes) = cache.get(&key) {
+                if image_decode::is_recognized_image(&bytes) {
+                    if let Some(vault) = stores.vault.as_ref() {
+                        // Best effort: a failed promotion still serves the bytes.
+                        vault.insert(&key, &bytes);
+                    }
+                    stored = Some(bytes);
+                    source = ImageSource::DiskCache;
+                } else {
+                    cache.remove(&key);
+                }
+            }
+        }
+    }
+    let bytes = match stored {
+        Some(bytes) => bytes,
+        None => {
             let bytes = fetcher.fetch(&job.request, &job.cancel, max_response_bytes)?;
             if bytes.is_empty() {
                 return Err(MediaError::EmptyResponse);
             }
-            let stored = stores
+            // Validate before promotion: a generic Content-Type (for example
+            // application/octet-stream) proves nothing about the body.
+            if !image_decode::is_recognized_image(&bytes) {
+                return Err(MediaError::UnsupportedType);
+            }
+            let saved = stores
                 .vault
                 .as_ref()
                 .is_some_and(|vault| vault.insert(&key, &bytes));
-            if !stored {
+            if !saved {
                 if let Some(cache) = stores.cache.as_ref() {
                     // Best effort: a cache write failure never fails a fetch.
                     cache.insert(&key, &bytes);
                 }
             }
-            (bytes, ImageSource::Network)
-        };
+            source = ImageSource::Network;
+            bytes
+        }
+    };
     // Decoding is the expensive part: skip it when the request was cancelled
     // while fetching, and let the resized-or-encoded decision never fail the
     // request.
@@ -582,12 +660,12 @@ fn load(
 
 #[cfg(test)]
 mod tests {
-    use super::{Fetcher, MediaManager, MediaManagerConfig};
+    use super::{CacheStatus, Fetcher, MediaManager, MediaManagerConfig};
     use crate::cache::{CacheKey, DiskCache, DiskCacheConfig};
     use crate::request::{
         ImageKind, ImagePayload, ImageRequest, ImageSource, MediaEvent, RequestId,
     };
-    use crate::test_support::{png_bytes, ScratchDir};
+    use crate::test_support::{avif_header, png_bytes, ScratchDir};
     use crate::{MediaError, MAX_WORKERS};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender};
@@ -653,8 +731,12 @@ mod tests {
         }
     }
 
+    fn sample_png() -> Vec<u8> {
+        png_bytes(8, 4, [10, 20, 30, 255])
+    }
+
     fn echo_bytes() -> Behavior {
-        Box::new(|request| Ok(request.url.clone().into_bytes()))
+        Box::new(|_| Ok(sample_png()))
     }
 
     fn test_config() -> MediaManagerConfig {
@@ -758,10 +840,7 @@ mod tests {
         assert_eq!(ready.id, RequestId(1));
         assert_eq!(ready.kind, ImageKind::Avatar);
         assert_eq!(ready.source, ImageSource::Network);
-        assert_eq!(
-            encoded_bytes(&ready.payload),
-            b"https://pbs.twimg.com/media/a.jpg"
-        );
+        assert_eq!(encoded_bytes(&ready.payload), sample_png());
         assert_eq!(fetcher.calls(), 1);
         assert_eq!(manager.pending(), 0);
         assert_eq!(manager.try_recv(), None);
@@ -914,16 +993,10 @@ mod tests {
         release.send(()).expect("release c");
         let first = expect_ready(next_event(&manager));
         assert_eq!(first.id, RequestId(1));
-        assert_eq!(
-            encoded_bytes(&first.payload),
-            b"https://pbs.twimg.com/media/a.jpg"
-        );
+        assert_eq!(encoded_bytes(&first.payload), sample_png());
         let second = expect_ready(next_event(&manager));
         assert_eq!(second.id, RequestId(2));
-        assert_eq!(
-            encoded_bytes(&second.payload),
-            b"https://pbs.twimg.com/media/c.jpg"
-        );
+        assert_eq!(encoded_bytes(&second.payload), sample_png());
         assert_eq!(manager.try_recv(), None);
         assert_eq!(
             fetcher.calls(),
@@ -987,19 +1060,21 @@ mod tests {
         let scratch = ScratchDir::new("manager-cache-hit");
         let url = "https://pbs.twimg.com/media/cached.jpg";
         let key = CacheKey::for_request(ImageKind::Image, url);
+        let image = sample_png();
         let disk = DiskCache::open(DiskCacheConfig::new(scratch.path())).expect("open cache");
-        assert!(disk.insert(&key, b"cached bytes"));
+        assert!(disk.insert(&key, &image));
         drop(disk);
 
         let fetcher = FakeFetcher::new(Box::new(|_| Err(MediaError::Connection)));
         let config = test_config().with_cache(DiskCacheConfig::new(scratch.path()));
         let manager = manager_with(Arc::clone(&fetcher), config);
+        assert_eq!(manager.cache_status(), CacheStatus::Ready);
         manager
             .enqueue(1_u64, url, ImageKind::Image)
             .expect("enqueue");
         let ready = expect_ready(next_event(&manager));
         assert_eq!(ready.source, ImageSource::DiskCache);
-        assert_eq!(encoded_bytes(&ready.payload), b"cached bytes");
+        assert_eq!(encoded_bytes(&ready.payload), image);
         assert_eq!(fetcher.calls(), 0);
     }
 
@@ -1042,7 +1117,9 @@ mod tests {
     fn fetches_populate_the_cache_and_clear_empties_it() {
         let scratch = ScratchDir::new("manager-cache-write");
         let url = "https://pbs.twimg.com/media/written.jpg";
-        let fetcher = FakeFetcher::new(Box::new(|_| Ok(b"network bytes".to_vec())));
+        let image = sample_png();
+        let fetched = image.clone();
+        let fetcher = FakeFetcher::new(Box::new(move |_| Ok(fetched.clone())));
         let config = test_config().with_cache(DiskCacheConfig::new(scratch.path()));
         let manager = manager_with(Arc::clone(&fetcher), config);
 
@@ -1051,7 +1128,7 @@ mod tests {
             .expect("enqueue");
         let ready = expect_ready(next_event(&manager));
         assert_eq!(ready.source, ImageSource::Network);
-        assert_eq!(encoded_bytes(&ready.payload), b"network bytes");
+        assert_eq!(encoded_bytes(&ready.payload), image);
         let stats = manager.cache_stats().expect("cache stats");
         assert_eq!(stats.entries, 1);
         assert!(stats.bytes > 0);
@@ -1084,6 +1161,7 @@ mod tests {
         })
         .expect("manager without cache");
         assert_eq!(manager.cache_stats(), None);
+        assert_eq!(manager.cache_status(), CacheStatus::Disabled);
         assert_eq!(manager.clear_cache(), Ok(false));
         assert_eq!(manager.try_recv(), None);
     }
@@ -1142,14 +1220,16 @@ mod tests {
 
     #[test]
     fn debug_output_does_not_dump_image_bytes() {
-        let fetcher = FakeFetcher::new(Box::new(|_| Ok(vec![9, 9, 9, 9])));
+        let image = sample_png();
+        let expected_len = image.len();
+        let fetcher = FakeFetcher::new(Box::new(move |_| Ok(image.clone())));
         let manager = manager_with(Arc::clone(&fetcher), test_config());
         manager
             .enqueue(1_u64, "https://pbs.twimg.com/media/a.jpg", ImageKind::Image)
             .expect("enqueue");
         let event = next_event(&manager);
         let text = format!("{event:?}");
-        assert!(text.contains("bytes_len: 4"));
+        assert!(text.contains(&format!("bytes_len: {expected_len}")));
         let manager_text = format!("{manager:?}");
         assert!(manager_text.contains("worker_count"));
     }
@@ -1279,8 +1359,9 @@ mod tests {
         let vault_dir = scratch.path().join("vault");
         let url = "https://pbs.twimg.com/media/vaulted.jpg";
         let key = CacheKey::for_request(ImageKind::Image, url);
+        let image = sample_png();
         let vault = crate::MediaVault::open(&vault_dir).expect("vault");
-        assert!(vault.insert(&key, b"vaulted bytes"));
+        assert!(vault.insert(&key, &image));
         drop(vault);
 
         let fetcher = FakeFetcher::new(echo_bytes());
@@ -1290,7 +1371,7 @@ mod tests {
             .expect("enqueue");
         let ready = expect_ready(next_event(&manager));
         assert_eq!(ready.source, ImageSource::Vault);
-        assert_eq!(encoded_bytes(&ready.payload), b"vaulted bytes");
+        assert_eq!(encoded_bytes(&ready.payload), image);
         assert_eq!(fetcher.calls(), 0, "the vault must answer without a fetch");
         assert_eq!(manager.vault_stats().map(|stats| stats.entries), Some(1));
     }
@@ -1301,7 +1382,9 @@ mod tests {
         let vault_dir = scratch.path().join("vault");
         let cache_dir = scratch.path().join("cache");
         let url = "https://pbs.twimg.com/media/fresh.jpg";
-        let fetcher = FakeFetcher::new(Box::new(|_| Ok(b"fresh image".to_vec())));
+        let image = sample_png();
+        let fetched = image.clone();
+        let fetcher = FakeFetcher::new(Box::new(move |_| Ok(fetched.clone())));
         let manager = manager_with(
             Arc::clone(&fetcher),
             test_config()
@@ -1313,14 +1396,11 @@ mod tests {
             .expect("enqueue");
         let ready = expect_ready(next_event(&manager));
         assert_eq!(ready.source, ImageSource::Network);
-        assert_eq!(encoded_bytes(&ready.payload), b"fresh image");
+        assert_eq!(encoded_bytes(&ready.payload), image);
 
         let key = CacheKey::for_request(ImageKind::Image, url);
         let reopened = crate::MediaVault::open(&vault_dir).expect("reopen vault");
-        assert_eq!(
-            reopened.get(&key).as_deref(),
-            Some(b"fresh image".as_slice())
-        );
+        assert_eq!(reopened.get(&key).as_deref(), Some(image.as_slice()));
         let cache = DiskCache::open(DiskCacheConfig::new(&cache_dir).with_max_bytes(1024 * 1024))
             .expect("cache");
         assert_eq!(cache.entry_count(), 0, "the vault owns the only copy");
@@ -1333,9 +1413,10 @@ mod tests {
         let cache_dir = scratch.path().join("cache");
         let url = "https://pbs.twimg.com/media/legacy.jpg";
         let key = CacheKey::for_request(ImageKind::Image, url);
+        let image = sample_png();
         let cache = DiskCache::open(DiskCacheConfig::new(&cache_dir).with_max_bytes(1024 * 1024))
             .expect("cache");
-        assert!(cache.insert(&key, b"legacy bytes"));
+        assert!(cache.insert(&key, &image));
 
         let fetcher = FakeFetcher::new(echo_bytes());
         let manager = manager_with(
@@ -1349,14 +1430,11 @@ mod tests {
             .expect("enqueue");
         let ready = expect_ready(next_event(&manager));
         assert_eq!(ready.source, ImageSource::DiskCache);
-        assert_eq!(encoded_bytes(&ready.payload), b"legacy bytes");
+        assert_eq!(encoded_bytes(&ready.payload), image);
         assert_eq!(fetcher.calls(), 0);
 
         let reopened = crate::MediaVault::open(&vault_dir).expect("reopen vault");
-        assert_eq!(
-            reopened.get(&key).as_deref(),
-            Some(b"legacy bytes".as_slice())
-        );
+        assert_eq!(reopened.get(&key).as_deref(), Some(image.as_slice()));
     }
 
     #[test]
@@ -1366,11 +1444,12 @@ mod tests {
         let cache_dir = scratch.path().join("cache");
         let url = "https://pbs.twimg.com/media/both.jpg";
         let key = CacheKey::for_request(ImageKind::Image, url);
+        let image = sample_png();
         let cache = DiskCache::open(DiskCacheConfig::new(&cache_dir).with_max_bytes(1024 * 1024))
             .expect("cache");
-        assert!(cache.insert(&key, b"bytes"));
+        assert!(cache.insert(&key, &image));
         let vault = crate::MediaVault::open(&vault_dir).expect("vault");
-        assert!(vault.insert(&key, b"bytes"));
+        assert!(vault.insert(&key, &image));
         drop(vault);
 
         let fetcher = FakeFetcher::new(echo_bytes());
@@ -1384,5 +1463,239 @@ mod tests {
         assert_eq!(manager.vault_stats().map(|stats| stats.entries), Some(1));
         assert_eq!(manager.clear_vault(), Ok(true));
         assert_eq!(manager.vault_stats().map(|stats| stats.entries), Some(0));
+    }
+
+    #[test]
+    fn octet_stream_html_and_garbage_are_rejected_before_storage() {
+        let bodies: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "html",
+                b"<html><body>502 Bad Gateway</body></html>".to_vec(),
+            ),
+            (
+                "truncated-png",
+                vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            ),
+            ("jpeg-magic", b"\xff\xd8\xff\xe0not an image".to_vec()),
+        ];
+        for (index, (label, body)) in bodies.into_iter().enumerate() {
+            let scratch = ScratchDir::new("manager-invalid-image");
+            let vault_dir = scratch.path().join("vault");
+            let cache_dir = scratch.path().join("cache");
+            let url = format!("https://pbs.twimg.com/media/invalid-{label}.jpg");
+            let fetched = body.clone();
+            let fetcher = FakeFetcher::new(Box::new(move |_| Ok(fetched.clone())));
+            let manager = manager_with(
+                Arc::clone(&fetcher),
+                test_config()
+                    .with_cache(DiskCacheConfig::new(&cache_dir))
+                    .with_vault(vault_dir),
+            );
+            manager
+                .enqueue(10_u64 + index as u64, &url, ImageKind::Image)
+                .expect("enqueue");
+            let (_, error) = expect_failed(next_event(&manager));
+            assert_eq!(error, MediaError::UnsupportedType, "{label}");
+            assert_eq!(manager.vault_stats().expect("vault").entries, 0, "{label}");
+            assert_eq!(manager.cache_stats().expect("cache").entries, 0, "{label}");
+            assert_eq!(fetcher.calls(), 1);
+
+            manager
+                .enqueue(20_u64 + index as u64, &url, ImageKind::Image)
+                .expect("retry enqueue");
+            let (_, error) = expect_failed(next_event(&manager));
+            assert_eq!(error, MediaError::UnsupportedType, "{label}");
+            assert_eq!(
+                fetcher.calls(),
+                2,
+                "{label}: an invalid body must not be cached"
+            );
+        }
+    }
+
+    #[test]
+    fn poisoned_vault_or_cache_entry_is_evicted_on_read_and_refetched() {
+        // Vault poisoning: a legacy/pre-fix entry with a non-image body must be
+        // discarded and the URL fetched again, not served forever.
+        let scratch = ScratchDir::new("manager-vault-poison");
+        let vault_dir = scratch.path().join("vault");
+        let url = "https://pbs.twimg.com/media/poisoned-vault.jpg";
+        let key = CacheKey::for_request(ImageKind::Image, url);
+        let image = sample_png();
+        let vault = crate::MediaVault::open(&vault_dir).expect("vault");
+        assert!(vault.insert(&key, b"<html>poison</html>"));
+        drop(vault);
+        let fetched = image.clone();
+        let fetcher = FakeFetcher::new(Box::new(move |_| Ok(fetched.clone())));
+        let manager = manager_with(
+            Arc::clone(&fetcher),
+            test_config().with_vault(vault_dir.clone()),
+        );
+        manager
+            .enqueue(1_u64, url, ImageKind::Image)
+            .expect("enqueue");
+        let ready = expect_ready(next_event(&manager));
+        assert_eq!(ready.source, ImageSource::Network);
+        assert_eq!(encoded_bytes(&ready.payload), image);
+        assert_eq!(fetcher.calls(), 1);
+        let reopened = crate::MediaVault::open(&vault_dir).expect("reopen vault");
+        assert_eq!(reopened.get(&key).as_deref(), Some(image.as_slice()));
+
+        // Cache poisoning: same contract for the bounded cache.
+        let scratch = ScratchDir::new("manager-cache-poison");
+        let cache_dir = scratch.path().join("cache");
+        let url = "https://pbs.twimg.com/media/poisoned-cache.jpg";
+        let key = CacheKey::for_request(ImageKind::Image, url);
+        let cache = DiskCache::open(DiskCacheConfig::new(&cache_dir).with_max_bytes(1024 * 1024))
+            .expect("cache");
+        assert!(cache.insert(&key, b"not an image"));
+        drop(cache);
+        let fetched = image.clone();
+        let fetcher = FakeFetcher::new(Box::new(move |_| Ok(fetched.clone())));
+        let manager = manager_with(
+            Arc::clone(&fetcher),
+            test_config().with_cache(DiskCacheConfig::new(&cache_dir)),
+        );
+        manager
+            .enqueue(2_u64, url, ImageKind::Image)
+            .expect("enqueue");
+        let ready = expect_ready(next_event(&manager));
+        assert_eq!(ready.source, ImageSource::Network);
+        assert_eq!(encoded_bytes(&ready.payload), image);
+        assert_eq!(fetcher.calls(), 1);
+    }
+
+    #[test]
+    fn unopenable_cache_is_unavailable_and_does_not_disable_the_vault() {
+        let scratch = ScratchDir::new("manager-cache-unavailable");
+        let blocked = scratch.path().join("blocked");
+        std::fs::write(&blocked, b"a regular file blocks <blocked>/media").expect("blocker");
+        let vault_dir = scratch.path().join("vault");
+        let url = "https://pbs.twimg.com/media/offline.jpg";
+        let key = CacheKey::for_request(ImageKind::Image, url);
+        let image = sample_png();
+        let vault = crate::MediaVault::open(&vault_dir).expect("vault");
+        assert!(vault.insert(&key, &image));
+        drop(vault);
+        let fetcher = FakeFetcher::new(Box::new(|_| Err(MediaError::Connection)));
+        let manager = MediaManager::with_fetcher(
+            test_config()
+                .with_cache(DiskCacheConfig::new(&blocked))
+                .with_vault(vault_dir),
+            fetcher.clone(),
+        )
+        .expect("manager must open with the cache unavailable");
+        assert_eq!(manager.cache_status(), CacheStatus::Unavailable);
+        assert_eq!(manager.cache_stats(), None);
+        manager
+            .enqueue(1_u64, url, ImageKind::Image)
+            .expect("enqueue");
+        let ready = expect_ready(next_event(&manager));
+        assert_eq!(ready.source, ImageSource::Vault);
+        assert_eq!(encoded_bytes(&ready.payload), image);
+        assert_eq!(fetcher.calls(), 0, "the populated vault still serves");
+    }
+
+    #[test]
+    fn avif_is_validated_stored_and_never_resized_or_thumbnailed() {
+        let scratch = ScratchDir::new("manager-avif");
+        let vault_dir = scratch.path().join("vault");
+        let thumbs_dir = scratch.path().join("thumbs");
+        let avif = avif_header(1200, 800);
+        let fetched = avif.clone();
+        let fetcher = FakeFetcher::new(Box::new(move |_| Ok(fetched.clone())));
+        let manager = manager_with(
+            Arc::clone(&fetcher),
+            test_config().with_vault(vault_dir).with_thumbs(thumbs_dir),
+        );
+        let url = "https://pbs.twimg.com/media/picture.avif";
+        manager
+            .enqueue_image(
+                ImageRequest::new(1_u64, url, ImageKind::Image)
+                    .with_target(512)
+                    .with_thumb(),
+            )
+            .expect("enqueue");
+        let ready = expect_ready(next_event(&manager));
+        assert_eq!(ready.source, ImageSource::Network);
+        assert!(ready.payload.is_encoded());
+        assert_eq!(encoded_bytes(&ready.payload), avif);
+        assert_eq!(encoded_estimate(&ready.payload), 1200 * 800 * 4);
+        assert_eq!(manager.vault_stats().expect("vault").entries, 1);
+        assert_eq!(
+            manager.thumbs_stats().expect("thumbs").entries,
+            0,
+            "AVIF must not be falsely decoded into a JPEG thumbnail"
+        );
+        // A later full-size request reuses the stored AVIF.
+        manager
+            .enqueue(2_u64, url, ImageKind::Image)
+            .expect("enqueue second");
+        let ready = expect_ready(next_event(&manager));
+        assert_eq!(ready.source, ImageSource::Vault);
+        assert_eq!(encoded_estimate(&ready.payload), 1200 * 800 * 4);
+        assert_eq!(fetcher.calls(), 1);
+    }
+
+    #[test]
+    fn invalidate_image_removes_vault_and_cache_entries() {
+        let scratch = ScratchDir::new("manager-invalidate");
+        let vault_dir = scratch.path().join("vault");
+        let cache_dir = scratch.path().join("cache");
+        let url = "https://pbs.twimg.com/media/invalidate.jpg";
+        let key = CacheKey::for_request(ImageKind::Image, url);
+        let image = sample_png();
+        let cache = DiskCache::open(DiskCacheConfig::new(&cache_dir).with_max_bytes(1024 * 1024))
+            .expect("cache");
+        assert!(cache.insert(&key, &image));
+        drop(cache);
+        let vault = crate::MediaVault::open(&vault_dir).expect("vault");
+        assert!(vault.insert(&key, &image));
+        drop(vault);
+        let fetcher = FakeFetcher::new(echo_bytes());
+        let manager = manager_with(
+            Arc::clone(&fetcher),
+            test_config()
+                .with_cache(DiskCacheConfig::new(&cache_dir))
+                .with_vault(vault_dir),
+        );
+        assert!(manager.invalidate_image(ImageKind::Image, url));
+        assert!(!manager.invalidate_image(ImageKind::Image, url));
+        assert_eq!(manager.vault_stats().expect("vault").entries, 0);
+        assert_eq!(manager.cache_stats().expect("cache").entries, 0);
+    }
+
+    #[test]
+    fn worker_panic_is_reported_and_the_pending_id_is_cleaned_up() {
+        let fetcher = FakeFetcher::new(Box::new(|request| {
+            if request.id == RequestId(1) {
+                panic!("simulated media worker panic");
+            }
+            Ok(sample_png())
+        }));
+        let manager = manager_with(Arc::clone(&fetcher), test_config());
+        manager
+            .enqueue(
+                1_u64,
+                "https://pbs.twimg.com/media/panic.jpg",
+                ImageKind::Image,
+            )
+            .expect("enqueue panicking request");
+        let (id, error) = expect_failed(next_event(&manager));
+        assert_eq!(id, RequestId(1));
+        assert_eq!(error, MediaError::Internal);
+        assert_eq!(manager.pending(), 0, "pending id must be removed");
+
+        // In unwind builds the worker loop survives and serves later jobs.
+        manager
+            .enqueue(
+                2_u64,
+                "https://pbs.twimg.com/media/after-panic.jpg",
+                ImageKind::Image,
+            )
+            .expect("enqueue after panic");
+        let ready = expect_ready(next_event(&manager));
+        assert_eq!(ready.id, RequestId(2));
+        assert_eq!(encoded_bytes(&ready.payload), sample_png());
     }
 }

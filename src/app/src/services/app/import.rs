@@ -1,31 +1,30 @@
-use super::import_preview::{build_import_preview_with_duplicates, import_error_preview};
+use super::import_preview::{
+    build_import_preview_with_duplicates, import_error_preview, skipped_samples,
+};
 use super::AppServices;
 use crate::types::{
     ImportBatchPreview, ImportBatchSummary, ImportFileResult, ImportPhase, ImportPreview,
     ImportProgress, ImportSummary,
 };
 use anyhow::{bail, Context, Result};
-use eterea_core::{Bookmark, Ingester};
+use eterea_core::{Bookmark, Ingester, ParseReport};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 impl AppServices {
     pub fn import_file(&self, path: &Path) -> Result<usize> {
-        let ingester = Ingester::new();
-        let bookmarks = ingester
-            .parse_file(path)
-            .with_context(|| format!("failed to parse import file at {}", path.display()))?;
+        let report = self.parse_import_file_report(path)?;
         self.db
-            .insert_bookmarks(&bookmarks)
+            .insert_bookmarks(&report.bookmarks)
             .with_context(|| format!("failed to store imported bookmarks from {}", path.display()))
     }
 
     pub fn preview_import_file(&self, path: &Path) -> Result<ImportPreview> {
-        let bookmarks = self.parse_import_file(path)?;
-        let duplicates = self.duplicate_count(&bookmarks)?;
+        let report = self.parse_import_file_report(path)?;
+        let duplicates = self.duplicate_count(&report.bookmarks)?;
         Ok(build_import_preview_with_duplicates(
-            path, &bookmarks, duplicates,
+            path, &report, duplicates,
         ))
     }
 
@@ -44,11 +43,11 @@ impl AppServices {
             .and_then(|value| value.to_str())
             .unwrap_or_default();
         let ingester = Ingester::new();
-        let bookmarks = ingester
-            .parse_content(extension, content)
+        let report = ingester
+            .parse_content_report(extension, content)
             .with_context(|| format!("failed to parse imported content for {filename}"))?;
         self.db
-            .insert_bookmarks(&bookmarks)
+            .insert_bookmarks(&report.bookmarks)
             .with_context(|| format!("failed to store imported bookmarks for {filename}"))
     }
 
@@ -59,12 +58,12 @@ impl AppServices {
             .and_then(|value| value.to_str())
             .unwrap_or_default();
         let ingester = Ingester::new();
-        let bookmarks = ingester
-            .parse_content(extension, content)
+        let report = ingester
+            .parse_content_report(extension, content)
             .with_context(|| format!("failed to preview imported content for {filename}"))?;
-        let duplicates = self.duplicate_count(&bookmarks)?;
+        let duplicates = self.duplicate_count(&report.bookmarks)?;
         Ok(build_import_preview_with_duplicates(
-            path, &bookmarks, duplicates,
+            path, &report, duplicates,
         ))
     }
 
@@ -90,10 +89,10 @@ impl AppServices {
         if paths.is_empty() {
             anyhow::bail!("choose at least one file to import");
         }
-        let mut parsed: Vec<Result<Vec<Bookmark>, String>> = Vec::with_capacity(paths.len());
+        let mut parsed: Vec<Result<ParseReport, String>> = Vec::with_capacity(paths.len());
         for path in paths {
-            match self.parse_import_file(path) {
-                Ok(bookmarks) => parsed.push(Ok(bookmarks)),
+            match self.parse_import_file_report(path) {
+                Ok(report) => parsed.push(Ok(report)),
                 Err(error) => parsed.push(Err(format!("{error:#}"))),
             }
         }
@@ -107,21 +106,28 @@ impl AppServices {
         }
         let parsed_slices: Vec<&[Bookmark]> = parsed
             .iter()
-            .filter_map(|entry| entry.as_ref().ok().map(Vec::as_slice))
+            .filter_map(|entry| {
+                entry
+                    .as_ref()
+                    .ok()
+                    .map(|report| report.bookmarks.as_slice())
+            })
             .collect();
         let counts = self.batch_duplicate_counts(&parsed_slices)?;
         let mut counts = counts.into_iter();
         let mut files = Vec::with_capacity(paths.len());
         let mut total_parsed = 0usize;
         let mut total_duplicates = 0usize;
+        let mut total_skipped = 0usize;
         for (path, entry) in paths.iter().zip(parsed) {
             match entry {
-                Ok(bookmarks) => {
+                Ok(report) => {
                     let duplicates = counts.next().unwrap_or(0);
-                    total_parsed += bookmarks.len();
+                    total_parsed += report.bookmarks.len();
                     total_duplicates += duplicates;
+                    total_skipped += report.rejected;
                     files.push(build_import_preview_with_duplicates(
-                        path, &bookmarks, duplicates,
+                        path, &report, duplicates,
                     ));
                 }
                 Err(error) => {
@@ -135,6 +141,7 @@ impl AppServices {
             files,
             total_parsed,
             total_duplicates,
+            total_skipped,
         })
     }
 
@@ -159,7 +166,7 @@ impl AppServices {
             bail!("choose at least one file to import");
         }
         let total_files = paths.len();
-        let mut parsed_files: Vec<(String, String, Vec<Bookmark>)> = Vec::new();
+        let mut parsed_files: Vec<(String, String, ParseReport)> = Vec::new();
         let mut failures: Vec<ImportFileResult> = Vec::new();
         let mut total_parsed = 0usize;
 
@@ -171,18 +178,20 @@ impl AppServices {
                 rows: total_parsed,
             });
             if cancel.load(Ordering::Relaxed) {
-                return Ok(cancelled_summary(parsed_files, failures, total_parsed));
+                return self.cancelled_batch_summary(parsed_files, failures, total_parsed);
             }
-            match self.parse_import_file(path) {
-                Ok(bookmarks) => {
-                    total_parsed += bookmarks.len();
-                    parsed_files.push((source_label(path), file_format(path), bookmarks));
+            match self.parse_import_file_report(path) {
+                Ok(report) => {
+                    total_parsed += report.bookmarks.len();
+                    parsed_files.push((source_label(path), file_format(path), report));
                 }
                 Err(error) => {
                     failures.push(ImportFileResult {
                         source_label: source_label(path),
                         format: file_format(path),
                         parsed: 0,
+                        skipped: 0,
+                        skipped_samples: Vec::new(),
                         inserted: 0,
                         duplicates: 0,
                         error: Some(format!("{error:#}")),
@@ -206,52 +215,61 @@ impl AppServices {
                         .collect(),
                     total_parsed: 0,
                     total_duplicates: 0,
+                    total_skipped: 0,
                 },
                 inserted: 0,
                 duplicates: 0,
+                skipped: 0,
                 files: failures,
                 history_id: None,
                 cancelled: false,
             });
         }
         if cancel.load(Ordering::Relaxed) {
-            return Ok(cancelled_summary(parsed_files, failures, total_parsed));
+            return self.cancelled_batch_summary(parsed_files, failures, total_parsed);
         }
 
         // Duplicate estimate with the exact rules `INSERT OR IGNORE` applies:
         // conflicts on the existing archive or on an earlier row of this batch.
         let parsed_slices: Vec<&[Bookmark]> = parsed_files
             .iter()
-            .map(|(_, _, bookmarks)| bookmarks.as_slice())
+            .map(|(_, _, report)| report.bookmarks.as_slice())
             .collect();
         let duplicate_counts = self.batch_duplicate_counts(&parsed_slices)?;
         let mut previews = Vec::with_capacity(parsed_files.len());
         let mut files = Vec::with_capacity(parsed_files.len() + failures.len());
         let mut batch = Vec::with_capacity(parsed_files.len());
         let mut total_duplicates = 0usize;
-        for ((label, format, bookmarks), file_duplicates) in
-            parsed_files.iter().zip(duplicate_counts)
+        let mut total_skipped = 0usize;
+        for ((label, format, report), file_duplicates) in
+            parsed_files.iter().zip(duplicate_counts.iter().copied())
         {
             total_duplicates += file_duplicates;
+            total_skipped += report.rejected;
             previews.push(build_import_preview_with_duplicates(
                 Path::new(label),
-                bookmarks,
+                report,
                 file_duplicates,
             ));
             files.push(ImportFileResult {
                 source_label: label.clone(),
                 format: format.clone(),
-                parsed: bookmarks.len(),
+                parsed: report.bookmarks.len(),
+                skipped: report.rejected,
+                skipped_samples: skipped_samples(&report.skipped),
                 inserted: 0,
                 duplicates: file_duplicates,
                 error: None,
             });
-            batch.push((label.clone(), bookmarks.clone()));
+            batch.push((label.clone(), report.bookmarks.clone()));
         }
-        files.extend(failures);
-
         if cancel.load(Ordering::Relaxed) {
-            return Ok(cancelled_summary(parsed_files, files, total_parsed));
+            return Ok(cancelled_summary(
+                parsed_files,
+                failures,
+                total_parsed,
+                &duplicate_counts,
+            ));
         }
         progress(ImportProgress {
             phase: ImportPhase::Saving,
@@ -259,6 +277,18 @@ impl AppServices {
             files_total: total_files,
             rows: total_parsed,
         });
+        // A cancel set by the Saving progress callback still lands before the
+        // write begins (the insert is the write); after this point the batch
+        // commits and is reported as not cancelled.
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(cancelled_summary(
+                parsed_files,
+                failures,
+                total_parsed,
+                &duplicate_counts,
+            ));
+        }
+        files.extend(failures);
         let outcome = self
             .db
             .insert_bookmarks_batch(&batch)
@@ -280,19 +310,21 @@ impl AppServices {
                 files: previews,
                 total_parsed,
                 total_duplicates,
+                total_skipped,
             },
             inserted: outcome.inserted,
             duplicates: outcome.duplicates,
+            skipped: total_skipped,
             files,
             history_id: outcome.history_id,
             cancelled: false,
         })
     }
 
-    fn parse_import_file(&self, path: &Path) -> Result<Vec<Bookmark>> {
+    fn parse_import_file_report(&self, path: &Path) -> Result<ParseReport> {
         let ingester = Ingester::new();
         ingester
-            .parse_file(path)
+            .parse_file_report(path)
             .with_context(|| format!("failed to parse import file at {}", path.display()))
     }
 
@@ -341,38 +373,71 @@ impl AppServices {
         let counts = self.batch_duplicate_counts(&[bookmarks])?;
         Ok(counts.first().copied().unwrap_or(0))
     }
+
+    /// A cancelled batch summary with the same truthful duplicate estimate as
+    /// the dry-run preview. Parsed files are counted with the shared batch
+    /// rules; failed files are passed separately and included once.
+    fn cancelled_batch_summary(
+        &self,
+        parsed_files: Vec<(String, String, ParseReport)>,
+        failures: Vec<ImportFileResult>,
+        total_parsed: usize,
+    ) -> Result<ImportBatchSummary> {
+        let parsed_slices: Vec<&[Bookmark]> = parsed_files
+            .iter()
+            .map(|(_, _, report)| report.bookmarks.as_slice())
+            .collect();
+        let duplicate_counts = self.batch_duplicate_counts(&parsed_slices)?;
+        Ok(cancelled_summary(
+            parsed_files,
+            failures,
+            total_parsed,
+            &duplicate_counts,
+        ))
+    }
 }
 
 fn cancelled_summary(
-    parsed_files: Vec<(String, String, Vec<Bookmark>)>,
+    parsed_files: Vec<(String, String, ParseReport)>,
     failures: Vec<ImportFileResult>,
     total_parsed: usize,
+    duplicate_counts: &[usize],
 ) -> ImportBatchSummary {
-    let mut previews = Vec::new();
-    let mut files = failures;
-    for (label, format, bookmarks) in &parsed_files {
+    let mut previews = Vec::with_capacity(parsed_files.len());
+    let mut files = Vec::with_capacity(parsed_files.len() + failures.len());
+    let mut total_duplicates = 0usize;
+    let mut total_skipped = 0usize;
+    for (index, (label, format, report)) in parsed_files.iter().enumerate() {
+        let duplicates = duplicate_counts.get(index).copied().unwrap_or(0);
+        total_duplicates += duplicates;
+        total_skipped += report.rejected;
         previews.push(build_import_preview_with_duplicates(
             Path::new(label),
-            bookmarks,
-            0,
+            report,
+            duplicates,
         ));
         files.push(ImportFileResult {
             source_label: label.clone(),
             format: format.clone(),
-            parsed: bookmarks.len(),
+            parsed: report.bookmarks.len(),
+            skipped: report.rejected,
+            skipped_samples: skipped_samples(&report.skipped),
             inserted: 0,
-            duplicates: 0,
+            duplicates,
             error: None,
         });
     }
+    files.extend(failures);
     ImportBatchSummary {
         preview: ImportBatchPreview {
             files: previews,
             total_parsed,
-            total_duplicates: 0,
+            total_duplicates,
+            total_skipped,
         },
         inserted: 0,
         duplicates: 0,
+        skipped: total_skipped,
         files,
         history_id: None,
         cancelled: true,

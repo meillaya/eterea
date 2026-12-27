@@ -11,6 +11,12 @@
 //! never be mistaken for a complete video. Partial files are removed on every
 //! failure path and swept on [`VideoCache::open`].
 //!
+//! A completed entry is verified as a structurally valid progressive MP4
+//! (ISO-BMFF `ftyp`, `moov` and `mdat` boxes whose sizes fit the file) before
+//! promotion and again on every lookup. A corrupt or truncated file is removed
+//! so the next request refetches it, and callers that observe a decode failure
+//! can remove the entry explicitly with [`VideoCache::invalidate`].
+//!
 //! The cache is bounded by [`VideoCacheConfig::max_bytes`] (2 GiB by default).
 //! Reading an entry touches its modification time, and when an insert would
 //! exceed the budget the least recently used entries are removed first.
@@ -23,6 +29,7 @@
 //! of inheriting the leader's failure.
 
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -241,18 +248,48 @@ impl VideoCache {
     }
 
     /// Remove every cached video, keeping the owned directory.
+    ///
+    /// Only completed `.media` entries are removed. In-progress downloads
+    /// (`.part` temp files) and unknown files in the owned directory are left
+    /// alone, and an entry whose download has not published its result yet is
+    /// also skipped, so clearing while a download is running cannot corrupt or
+    /// discard it.
     pub fn clear(&self) -> std::io::Result<()> {
         let mut state = self.state.lock().expect("video cache state lock poisoned");
+        let active: Vec<PathBuf> = self
+            .inflight
+            .lock()
+            .map(|inflight| inflight.keys().map(|key| self.entry_path(key)).collect())
+            .unwrap_or_default();
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_file() {
+            if path.is_file() && is_entry_file(&path) && !active.contains(&path) {
                 std::fs::remove_file(&path)?;
             }
         }
-        state.total_bytes = 0;
-        state.entries = 0;
+        let (bytes, entries) = scan_stats(&self.root)?;
+        state.total_bytes = bytes;
+        state.entries = entries;
         Ok(())
+    }
+
+    /// Remove one cached entry for `url` regardless of its contents.
+    ///
+    /// Returns `true` when an entry existed and was removed. The player uses
+    /// this after ffmpeg reports a decode failure so a corrupt cached file is
+    /// not reused forever.
+    pub fn invalidate(&self, url: &str) -> bool {
+        if !is_allowed_media_url(url) {
+            return false;
+        }
+        let key = sha256(url.as_bytes());
+        let path = self.entry_path(&key);
+        let existed = path.is_file();
+        if existed {
+            self.remove_file_accounted(&path);
+        }
+        existed && !path.exists()
     }
 
     /// Cache key for a URL: lowercase SHA-256 hex, also the file stem.
@@ -350,6 +387,10 @@ impl VideoCache {
             self.remove_file_accounted(&path);
             return None;
         }
+        if !validate_mp4_file(&path) {
+            self.remove_file_accounted(&path);
+            return None;
+        }
         // Touch the entry so the LRU order reflects this use; failure to touch
         // only weakens the heuristic, so it is ignored.
         if let Ok(file) = std::fs::File::open(&path) {
@@ -409,6 +450,10 @@ impl VideoCache {
                 if byte_len > self.max_bytes {
                     let _ = std::fs::remove_file(&temp);
                     return Err(MediaError::TooLarge);
+                }
+                if !validate_mp4_file(&temp) {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(MediaError::DecodeFailed);
                 }
                 if std::fs::rename(&temp, &destination).is_err() {
                     let _ = std::fs::remove_file(&temp);
@@ -609,6 +654,77 @@ fn is_partial_file(path: &Path) -> bool {
         .is_some_and(|name| name.contains(PARTIAL_MARKER))
 }
 
+/// Structural validation of a progressive MP4 / ISO-BMFF file.
+///
+/// Walks the top-level boxes without decoding media: every box size must fit
+/// inside the file, and the file must carry `ftyp`, `moov` and `mdat` boxes.
+/// A truncated or mislabeled body fails here before it can poison the cache,
+/// and a file corrupted on disk is detected on the next lookup.
+pub(crate) fn validate_mp4_file(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let len = metadata.len();
+    if len < 16 {
+        return false;
+    }
+    let mut offset = 0_u64;
+    let mut saw_ftyp = false;
+    let mut saw_moov = false;
+    let mut saw_mdat = false;
+    while offset < len {
+        if len - offset < 8 {
+            return false;
+        }
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return false;
+        }
+        let mut header = [0_u8; 8];
+        if file.read_exact(&mut header).is_err() {
+            return false;
+        }
+        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let kind = &header[4..8];
+        let (box_len, header_len) = match size32 {
+            0 => (len - offset, 8_u64),
+            1 => {
+                if len - offset < 16 {
+                    return false;
+                }
+                let mut large = [0_u8; 8];
+                if file.read_exact(&mut large).is_err() {
+                    return false;
+                }
+                (u64::from_be_bytes(large), 16_u64)
+            }
+            size => (u64::from(size), 8_u64),
+        };
+        if box_len < header_len {
+            return false;
+        }
+        let Some(box_end) = offset.checked_add(box_len) else {
+            return false;
+        };
+        if box_end > len {
+            return false;
+        }
+        match kind {
+            b"ftyp" => saw_ftyp = true,
+            b"moov" => saw_moov = true,
+            b"mdat" => saw_mdat = true,
+            _ => {}
+        }
+        offset = box_end;
+    }
+    offset == len && saw_ftyp && saw_moov && saw_mdat
+}
+
 fn remove_partial_files(root: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
@@ -650,7 +766,7 @@ fn oldest_entry(root: &Path) -> Option<PathBuf> {
 mod tests {
     use super::{VideoCache, VideoCacheConfig, VideoFetcher};
     use crate::error::MediaError;
-    use crate::test_support::ScratchDir;
+    use crate::test_support::{mp4_bytes, mp4_bytes_of_len, ScratchDir};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, Sender};
@@ -682,13 +798,15 @@ mod tests {
         fn blocking() -> (Arc<Self>, Sender<()>, std::sync::mpsc::Receiver<()>) {
             let (started_tx, started_rx) = channel();
             let (release_tx, release_rx) = channel();
+            let fixture = mp4_bytes(b"blocked-video");
+            let len = fixture.len() as u64;
             let fetcher = Arc::new(Self {
                 calls: AtomicUsize::new(0),
                 started: Some(started_tx),
                 release: Some(Mutex::new(release_rx)),
-                behavior: Box::new(|destination| {
-                    std::fs::write(destination, b"blocked-video").map_err(|_| MediaError::Io)?;
-                    Ok(11)
+                behavior: Box::new(move |destination| {
+                    std::fs::write(destination, &fixture).map_err(|_| MediaError::Io)?;
+                    Ok(len)
                 }),
             });
             (fetcher, release_tx, started_rx)
@@ -729,6 +847,40 @@ mod tests {
         }
     }
 
+    struct InFlightFetcher {
+        fixture: Vec<u8>,
+        started: Mutex<Option<Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl VideoFetcher for InFlightFetcher {
+        fn fetch_to(
+            &self,
+            _url: &str,
+            destination: &Path,
+            _max_bytes: u64,
+            _cancel: &AtomicBool,
+        ) -> Result<u64, MediaError> {
+            use std::io::Write;
+            std::fs::write(destination, &self.fixture[..4]).map_err(|_| MediaError::Io)?;
+            if let Some(started) = self.started.lock().expect("started lock").take() {
+                let _ = started.send(());
+            }
+            self.release
+                .lock()
+                .expect("release lock")
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test must release the in-flight download");
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(destination)
+                .map_err(|_| MediaError::Io)?;
+            file.write_all(&self.fixture[4..])
+                .map_err(|_| MediaError::Io)?;
+            Ok(self.fixture.len() as u64)
+        }
+    }
+
     fn cache(scratch: &ScratchDir, max_bytes: u64) -> VideoCache {
         VideoCache::open(VideoCacheConfig::new(scratch.path()).with_max_bytes(max_bytes))
             .expect("open video cache")
@@ -741,7 +893,8 @@ mod tests {
     #[test]
     fn miss_downloads_then_hit_reuses_the_file() {
         let scratch = ScratchDir::new("video-cache-hit");
-        let fetcher = FakeFetcher::writing(b"video-bytes".to_vec());
+        let fixture = mp4_bytes(b"video-bytes");
+        let fetcher = FakeFetcher::writing(fixture.clone());
         let cache = VideoCache::open_with_fetcher(
             VideoCacheConfig::new(scratch.path()).with_max_bytes(1024 * 1024),
             fetcher.clone(),
@@ -752,7 +905,7 @@ mod tests {
 
         let first = cache.ensure(&target, 1024).expect("download");
         assert!(!first.from_cache);
-        assert_eq!(first.byte_len, 11);
+        assert_eq!(first.byte_len, fixture.len() as u64);
         assert!(first.path.is_file());
         assert_eq!(fetcher.calls(), 1);
 
@@ -767,6 +920,7 @@ mod tests {
     struct ResumeFetcher {
         calls: AtomicUsize,
         offsets: Mutex<Vec<u64>>,
+        fixture: Vec<u8>,
     }
 
     impl VideoFetcher for ResumeFetcher {
@@ -794,7 +948,7 @@ mod tests {
                 .expect("resume offsets lock")
                 .push(resume_from);
             if resume_from == 0 {
-                std::fs::write(destination, b"1234").map_err(|_| MediaError::Io)?;
+                std::fs::write(destination, &self.fixture[..4]).map_err(|_| MediaError::Io)?;
                 return Err(MediaError::Connection);
             }
             use std::io::Write;
@@ -802,17 +956,20 @@ mod tests {
                 .append(true)
                 .open(destination)
                 .map_err(|_| MediaError::Io)?;
-            file.write_all(b"5678").map_err(|_| MediaError::Io)?;
-            Ok(8)
+            file.write_all(&self.fixture[4..])
+                .map_err(|_| MediaError::Io)?;
+            Ok(self.fixture.len() as u64)
         }
     }
 
     #[test]
     fn interrupted_download_resumes_from_the_partial_file() {
         let scratch = ScratchDir::new("video-cache-resume");
+        let fixture = mp4_bytes(b"resumed-video");
         let fetcher = Arc::new(ResumeFetcher {
             calls: AtomicUsize::new(0),
             offsets: Mutex::new(Vec::new()),
+            fixture: fixture.clone(),
         });
         let cache = VideoCache::open_with_fetcher(
             VideoCacheConfig::new(scratch.path()).with_max_bytes(1024 * 1024),
@@ -823,11 +980,8 @@ mod tests {
             .ensure("https://video.twimg.com/resume-fixture.mp4", 1024 * 1024)
             .expect("resumed download should complete");
         assert!(!cached.from_cache);
-        assert_eq!(cached.byte_len, 8);
-        assert_eq!(
-            std::fs::read(&cached.path).expect("cached bytes"),
-            b"12345678"
-        );
+        assert_eq!(cached.byte_len, fixture.len() as u64);
+        assert_eq!(std::fs::read(&cached.path).expect("cached bytes"), fixture);
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
         assert_eq!(
             *fetcher.offsets.lock().expect("resume offsets lock"),
@@ -843,6 +997,7 @@ mod tests {
     struct HttpClientShapedFetcher {
         calls: AtomicUsize,
         offsets: Mutex<Vec<u64>>,
+        fixture: Vec<u8>,
     }
 
     impl VideoFetcher for HttpClientShapedFetcher {
@@ -873,7 +1028,7 @@ mod tests {
                 .push(resume_from);
             let result = match resume_from {
                 0 => {
-                    std::fs::write(destination, b"abcd").map_err(|_| MediaError::Io)?;
+                    std::fs::write(destination, &self.fixture[..4]).map_err(|_| MediaError::Io)?;
                     Err(MediaError::Connection)
                 }
                 4 => {
@@ -881,7 +1036,8 @@ mod tests {
                         .append(true)
                         .open(destination)
                         .map_err(|_| MediaError::Io)?;
-                    file.write_all(b"efgh").map_err(|_| MediaError::Io)?;
+                    file.write_all(&self.fixture[4..8])
+                        .map_err(|_| MediaError::Io)?;
                     Err(MediaError::Connection)
                 }
                 _ => {
@@ -889,8 +1045,9 @@ mod tests {
                         .append(true)
                         .open(destination)
                         .map_err(|_| MediaError::Io)?;
-                    file.write_all(b"ijkl").map_err(|_| MediaError::Io)?;
-                    Ok(12)
+                    file.write_all(&self.fixture[8..])
+                        .map_err(|_| MediaError::Io)?;
+                    Ok(self.fixture.len() as u64)
                 }
             };
             match result {
@@ -909,9 +1066,11 @@ mod tests {
     #[test]
     fn resume_works_with_the_real_client_cleanup_policy() {
         let scratch = ScratchDir::new("video-cache-http-shaped-resume");
+        let fixture = mp4_bytes(b"http-shaped");
         let fetcher = Arc::new(HttpClientShapedFetcher {
             calls: AtomicUsize::new(0),
             offsets: Mutex::new(Vec::new()),
+            fixture: fixture.clone(),
         });
         let cache = VideoCache::open_with_fetcher(
             VideoCacheConfig::new(scratch.path()).with_max_bytes(1024 * 1024),
@@ -921,11 +1080,8 @@ mod tests {
         let cached = cache
             .ensure("https://video.twimg.com/http-shaped.mp4", 1024)
             .expect("resumed download should complete");
-        assert_eq!(cached.byte_len, 12);
-        assert_eq!(
-            std::fs::read(&cached.path).expect("cached bytes"),
-            b"abcdefghijkl"
-        );
+        assert_eq!(cached.byte_len, fixture.len() as u64);
+        assert_eq!(std::fs::read(&cached.path).expect("cached bytes"), fixture);
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 3);
         assert_eq!(
             *fetcher.offsets.lock().expect("resume offsets lock"),
@@ -936,7 +1092,7 @@ mod tests {
     #[test]
     fn downloaded_entry_name_is_a_sha256_digest() {
         let scratch = ScratchDir::new("video-cache-digest-name");
-        let fetcher = FakeFetcher::writing(b"bytes".to_vec());
+        let fetcher = FakeFetcher::writing(mp4_bytes(b"bytes"));
         let cache = VideoCache::open_with_fetcher(
             VideoCacheConfig::new(scratch.path()).with_max_bytes(1024 * 1024),
             fetcher,
@@ -954,7 +1110,7 @@ mod tests {
     #[test]
     fn budget_evicts_least_recently_used_entries() {
         let scratch = ScratchDir::new("video-cache-lru");
-        let fetcher = FakeFetcher::writing(vec![7_u8; 100]);
+        let fetcher = FakeFetcher::writing(mp4_bytes_of_len(100));
         let cache = VideoCache::open_with_fetcher(
             VideoCacheConfig::new(scratch.path()).with_max_bytes(250),
             fetcher,
@@ -980,7 +1136,7 @@ mod tests {
     #[test]
     fn clear_removes_entries_and_keeps_the_directory() {
         let scratch = ScratchDir::new("video-cache-clear");
-        let fetcher = FakeFetcher::writing(b"clear-me".to_vec());
+        let fetcher = FakeFetcher::writing(mp4_bytes(b"clear-me"));
         let cache = VideoCache::open_with_fetcher(
             VideoCacheConfig::new(scratch.path()).with_max_bytes(1024 * 1024),
             fetcher,
@@ -993,6 +1149,149 @@ mod tests {
         assert_eq!(cache.stats().bytes, 0);
         assert!(cache.dir().is_dir());
         assert_eq!(std::fs::read_dir(cache.dir()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn clear_skips_partials_and_unknown_files_and_does_not_break_inflight_download() {
+        let scratch = ScratchDir::new("video-cache-clear-inflight");
+        let fixture = mp4_bytes(b"in-flight-video");
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let fetcher = Arc::new(InFlightFetcher {
+            fixture: fixture.clone(),
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(release_rx),
+        });
+        let cache = Arc::new(
+            VideoCache::open_with_fetcher(
+                VideoCacheConfig::new(scratch.path()).with_max_bytes(1024 * 1024),
+                fetcher,
+            )
+            .expect("cache"),
+        );
+        let target = url("clear-inflight");
+        let waiter = {
+            let cache = Arc::clone(&cache);
+            let target = target.clone();
+            std::thread::spawn(move || cache.ensure(&target, 1024))
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("download started");
+        let partials: Vec<_> = std::fs::read_dir(cache.dir())
+            .expect("read cache dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".part."))
+            })
+            .collect();
+        assert_eq!(partials.len(), 1, "the download temp file must exist");
+
+        cache.clear().expect("clear while downloading");
+        assert!(
+            partials[0].is_file(),
+            "clear must not remove an in-progress download"
+        );
+        assert_eq!(cache.stats().entries, 0);
+
+        release_tx.send(()).expect("release download");
+        let completed = waiter
+            .join()
+            .expect("download thread")
+            .expect("in-flight download must survive clear");
+        assert_eq!(std::fs::read(&completed.path).expect("cached"), fixture);
+        assert_eq!(cache.stats().entries, 1);
+
+        let stray = cache.dir().join("notes.txt");
+        let manual_partial = cache.dir().join(".manual.part.1.0");
+        std::fs::write(&stray, b"keep me").expect("stray");
+        std::fs::write(&manual_partial, b"partial").expect("manual partial");
+        cache.clear().expect("clear completed entries");
+        assert_eq!(cache.stats().entries, 0);
+        assert!(!completed.path.exists(), "completed entry was removed");
+        assert!(stray.is_file(), "unknown files are left alone");
+        assert!(
+            manual_partial.is_file(),
+            "partial files are left alone by clear"
+        );
+    }
+
+    #[test]
+    fn truncated_or_corrupt_mp4_is_rejected_before_promotion() {
+        let scratch = ScratchDir::new("video-cache-corrupt-mp4");
+        let mut truncated = mp4_bytes(b"truncated-video");
+        truncated.truncate(truncated.len() - 5);
+        let bodies: Vec<Vec<u8>> = vec![
+            truncated,
+            b"<html><body>not a video</body></html>".to_vec(),
+            vec![0_u8; 128],
+        ];
+        for (index, body) in bodies.into_iter().enumerate() {
+            let fetcher = FakeFetcher::writing(body);
+            let cache = VideoCache::open_with_fetcher(
+                VideoCacheConfig::new(scratch.path().join(format!("case-{index}")))
+                    .with_max_bytes(1024 * 1024),
+                fetcher.clone(),
+            )
+            .expect("cache");
+            let error = cache
+                .ensure(&url(&format!("bad-{index}")), 1024)
+                .expect_err("invalid MP4 must be rejected");
+            assert_eq!(error, MediaError::DecodeFailed, "case {index}");
+            assert_eq!(cache.stats().entries, 0, "case {index}");
+            assert_eq!(
+                std::fs::read_dir(cache.dir()).expect("cache dir").count(),
+                0,
+                "case {index}: temp file must be removed"
+            );
+            assert_eq!(fetcher.calls(), 1);
+        }
+    }
+
+    #[test]
+    fn corrupt_entry_is_removed_on_read_and_next_request_refetches() {
+        let scratch = ScratchDir::new("video-cache-corrupt-entry");
+        let fixture = mp4_bytes(b"good-video");
+        let fetcher = FakeFetcher::writing(fixture.clone());
+        let cache = VideoCache::open_with_fetcher(
+            VideoCacheConfig::new(scratch.path()).with_max_bytes(1024 * 1024),
+            fetcher.clone(),
+        )
+        .expect("cache");
+        let target = url("corrupt-entry");
+        let first = cache.ensure(&target, 1024).expect("download");
+        // Simulate on-disk truncation after promotion.
+        std::fs::write(&first.path, &fixture[..fixture.len() - 3]).expect("truncate entry");
+        assert_eq!(cache.cached(&target), None);
+        assert!(!first.path.exists(), "corrupt entry must be removed");
+        assert_eq!(cache.stats().entries, 0);
+
+        let again = cache.ensure(&target, 1024).expect("refetch");
+        assert!(!again.from_cache);
+        assert_eq!(std::fs::read(&again.path).expect("refetched"), fixture);
+        assert_eq!(fetcher.calls(), 2);
+    }
+
+    #[test]
+    fn invalidate_removes_an_entry_for_the_next_request() {
+        let scratch = ScratchDir::new("video-cache-invalidate");
+        let fetcher = FakeFetcher::writing(mp4_bytes(b"invalidate-me"));
+        let cache = VideoCache::open_with_fetcher(
+            VideoCacheConfig::new(scratch.path()).with_max_bytes(1024 * 1024),
+            fetcher.clone(),
+        )
+        .expect("cache");
+        let target = url("invalidate");
+        cache.ensure(&target, 1024).expect("download");
+        assert!(cache.invalidate(&target));
+        assert!(!cache.invalidate(&target), "already removed");
+        assert_eq!(cache.stats().entries, 0);
+        assert!(cache.cached(&target).is_none());
+        cache.ensure(&target, 1024).expect("refetch");
+        assert_eq!(fetcher.calls(), 2);
     }
 
     #[test]
@@ -1169,8 +1468,10 @@ mod tests {
                 }
                 return Err(MediaError::Cancelled);
             }
-            std::fs::write(destination, b"follower-download").map_err(|_| MediaError::Io)?;
-            Ok(b"follower-download".len() as u64)
+            let fixture = mp4_bytes(b"follower-download");
+            let len = fixture.len() as u64;
+            std::fs::write(destination, fixture).map_err(|_| MediaError::Io)?;
+            Ok(len)
         }
     }
 
@@ -1221,7 +1522,7 @@ mod tests {
         assert!(!follower.from_cache);
         assert_eq!(
             std::fs::read(&follower.path).expect("follower bytes"),
-            b"follower-download"
+            mp4_bytes(b"follower-download")
         );
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
         assert_eq!(cache.stats().entries, 1);

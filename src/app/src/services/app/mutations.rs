@@ -1,6 +1,7 @@
 use super::AppServices;
-use crate::types::{BookmarkSelection, BulkResult, TagColor, TagMutation};
+use crate::types::{BookmarkSelection, BulkResult, TagColor, TagMutation, TrashRestoreOutcome};
 use anyhow::{Context, Result};
+use eterea_core::storage::TRASH_LIMIT;
 
 impl AppServices {
     pub fn toggle_favorite(&self, id: &str) -> Result<bool> {
@@ -24,8 +25,26 @@ impl AppServices {
         Ok(self.db.list_trash(offset, limit)?)
     }
 
-    pub fn restore_trash(&self, trash_id: i64) -> Result<Option<eterea_core::Bookmark>> {
-        Ok(self.db.restore_trash(trash_id)?)
+    /// Restore one trashed post, distinguishing a missing id from a conflict
+    /// with a post that is already live.
+    ///
+    /// The storage layer returns `None` for both "no such trash row" and
+    /// "the bookmark already exists" (it rolls the restore back and keeps the
+    /// trash entry). After a `None`, the trash listing still contains the row
+    /// in the conflict case, which tells the two apart.
+    pub fn restore_trash(&self, trash_id: i64) -> Result<TrashRestoreOutcome> {
+        if let Some(bookmark) = self.db.restore_trash(trash_id)? {
+            return Ok(TrashRestoreOutcome::Restored(Box::new(bookmark)));
+        }
+        let (entries, _total) = self.db.list_trash(0, TRASH_LIMIT as usize)?;
+        Ok(
+            match entries.into_iter().find(|entry| entry.id == trash_id) {
+                Some(entry) => TrashRestoreOutcome::AlreadyPresent {
+                    bookmark_id: entry.bookmark_id,
+                },
+                None => TrashRestoreOutcome::NotFound,
+            },
+        )
     }
 
     pub fn rename_tag(&self, from: &str, to: &str) -> Result<eterea_core::TagRenameReport> {

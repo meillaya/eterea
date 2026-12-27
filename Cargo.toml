@@ -15,14 +15,15 @@ edition = "2021"
 license = "MIT"
 
 # Ship one optimized binary: fat LTO and a single codegen unit trade build
-# time for runtime speed, panic abort removes unwind tables, and strip removes
-# symbols that a desktop app never reads at runtime.
+# time for runtime speed, strip removes symbols that a desktop app never reads
+# at runtime, and unwind is kept so store/media panic containment applies in
+# the shipped build as well as tests.
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
-panic = "abort"
+panic = "unwind"
 incremental = false
 debug = false
 overflow-checks = false

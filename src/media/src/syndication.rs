@@ -160,6 +160,9 @@ impl SyndicationClient {
             .timeout_global(Some(HTTP_TIMEOUT))
             .https_only(https_only)
             .max_redirects(0)
+            // Explicit policy shared with the media client: environment proxy
+            // variables are not consulted.
+            .proxy(None)
             .user_agent(USER_AGENT)
             .build();
         Ok(Self {
@@ -219,14 +222,54 @@ fn endpoint_url_with_base(base: &str, tweet_id: &str) -> Result<String, MediaErr
 }
 
 /// Extract the decimal post id from an `x.com`/`twitter.com` status URL.
+///
+/// The host is part of the match: any other host with a `/status/<digits>`
+/// path (for example `https://example.com/status/123456`) is rejected so a
+/// repair pass never merges an unrelated row with an X payload. `x.com`,
+/// `twitter.com`, their `www.`/`mobile.`/`m.` variants and upper-case hosts
+/// are accepted.
 pub fn tweet_id_from_url(url: &str) -> Option<String> {
-    let (_, after) = url.split_once("/status/")?;
-    let digits: String = after.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-    if (5..=25).contains(&digits.len()) && digits.chars().all(|ch| ch.is_ascii_digit()) {
-        Some(digits)
-    } else {
-        None
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
     }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = authority.split(':').next().unwrap_or(authority);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if !matches!(
+        host.as_str(),
+        "x.com"
+            | "www.x.com"
+            | "mobile.x.com"
+            | "m.x.com"
+            | "twitter.com"
+            | "www.twitter.com"
+            | "mobile.twitter.com"
+            | "m.twitter.com"
+    ) {
+        return None;
+    }
+    let path = &rest[authority_end..];
+    let (_, after) = path.split_once("/status/")?;
+    let digits: String = after.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if !(5..=25).contains(&digits.len()) {
+        return None;
+    }
+    // A status id must end at a path/query delimiter or the end of the URL,
+    // not continue into another token.
+    let remainder = after.get(digits.len()..)?;
+    if remainder
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return None;
+    }
+    Some(digits)
 }
 
 /// The `token` query parameter X's embed widget sends for a post id.
@@ -1073,6 +1116,51 @@ mod tests {
         );
         assert!(tweet_id_from_url("https://x.com/a").is_none());
         assert!(tweet_id_from_url("https://x.com/a/status/").is_none());
+    }
+
+    #[test]
+    fn tweet_ids_require_an_x_or_twitter_host() {
+        for url in [
+            "https://example.com/status/123456",
+            "https://x.com.evil.example/status/123456",
+            "https://evil.example/x.com/status/123456",
+            "https://x.com@evil.example/status/123456",
+            "https://notx.com/status/123456",
+            "ftp://x.com/a/status/123456",
+            "https://x.com/a/status/123456abc",
+        ] {
+            assert_eq!(tweet_id_from_url(url), None, "{url}");
+        }
+        for (url, expected) in [
+            (
+                "https://x.com/a/status/2122399349695303865",
+                "2122399349695303865",
+            ),
+            ("https://www.x.com/a/status/123456", "123456"),
+            (
+                "https://mobile.twitter.com/a/status/123456?ref=abc",
+                "123456",
+            ),
+            ("https://m.twitter.com/a/status/123456", "123456"),
+            ("https://www.twitter.com/a/status/123456/photo/1", "123456"),
+            ("HTTPS://X.COM/a/status/123456", "123456"),
+        ] {
+            assert_eq!(tweet_id_from_url(url).as_deref(), Some(expected), "{url}");
+        }
+    }
+
+    #[test]
+    fn syndication_client_ignores_environment_proxies() {
+        let _process = crate::test_support::process_test_lock();
+        let previous = std::env::var_os("ALL_PROXY");
+        std::env::set_var("ALL_PROXY", "http://127.0.0.1:9");
+        let client = SyndicationClient::with_base("https://example.invalid/tweet-result", true)
+            .expect("client");
+        assert!(client.agent.config().proxy().is_none());
+        match previous {
+            Some(value) => std::env::set_var("ALL_PROXY", value),
+            None => std::env::remove_var("ALL_PROXY"),
+        }
     }
 
     #[test]

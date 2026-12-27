@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package eterea as a runnable, self-contained Linux x86_64 bundle.
+# Package eterea as a runnable Linux x86_64 bundle.
 #
 # Why this exists: `target/release/eterea` built in the devenv shell runs only
 # inside that shell. winit dlopens Wayland/X11/xkbcommon/fontconfig libraries by
@@ -32,27 +32,27 @@
 #   --no-tar            do not create the .tar.gz
 #   -h, --help          show this help
 #
-# Layout produced under <dist>/<bundle-name>/:
+# Layout produced under <dist>/<bundle-name>/ (plus .tar.gz and .sha256):
 #   eterea                    ELF binary, RUNPATH=$ORIGIN/lib (direct launch)
-#   eterea-launcher           POSIX sh: runs the binary through the bundled
-#                             dynamic loader, for hosts without the build
-#                             environment's loader path (portable launch)
-#   lib/                      collected runtime libraries + ld-linux-x86-64.so.2
-#   share/applications/       eterea.desktop
+#   eterea-launcher           POSIX sh, host loader + lib/ (bundled loader
+#                             only with --bundle-glibc); optional, not what
+#                             the desktop entry runs
+#   lib/                      runtime libraries (glibc+loader only with
+#                             --bundle-glibc)
+#   share/applications/       eterea.desktop (Exec=eterea %U)
 #   share/icons/hicolor/      eterea.png at each size + scalable SVG
 #   PROVENANCE.md             build metadata (no personal paths or URLs)
 #   SHA256SUMS                checksum of every file in the bundle
-# plus <bundle-name>.tar.gz and its .sha256 next to the directory.
 #
 # Notes:
-#   * The bundle intentionally carries glibc + the dynamic loader so that
-#     `eterea-launcher` works on non-Nix distributions. `eterea` itself keeps
-#     the build interpreter (Nix store path); it is the artifact that runs on
-#     the build host and in environments where that store path exists.
-#   * No launcher fallback is needed for the direct ELF: RUNPATH=$ORIGIN/lib
-#     fixes the winit dlopen failure. The launcher only exists because an ELF
-#     interpreter path cannot be made relative; it is documented, optional, and
-#     not used by the desktop entry.
+#   * By default the bundle carries neither glibc nor the dynamic loader. It
+#     uses the host glibc; eterea's ELF interpreter is rewritten to
+#     /lib64/ld-linux-x86-64.so.2, and RUNPATH is $ORIGIN/lib.
+#     --bundle-glibc instead ships the build interpreter and glibc in lib/.
+#   * eterea-launcher is optional: it prefers a host dynamic loader and runs
+#     eterea with the libraries in lib/, falling back to a bundled loader
+#     only with --bundle-glibc. The desktop entry runs eterea directly
+#     (Exec=eterea %U), not the launcher.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

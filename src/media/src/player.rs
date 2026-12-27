@@ -9,8 +9,8 @@
 //! [`PLAYBACK_WIDTH`]×[`PLAYBACK_HEIGHT`] frames and delivered through a
 //! bounded channel; the decoder thread paces itself, so a slow UI applies
 //! backpressure instead of a dropped-frame storm. Sound is optional and muted
-//! by default: when unmuted, `ffplay -nodisp -vn -autoexit` plays the same
-//! local file in parallel. Pause, mute, loop, stop and volume changes are
+//! by default: when unmuted, `ffplay -nodisp -vn -autoexit -nostdin` plays the
+//! same local file in parallel. Pause, mute, loop, stop and volume changes are
 //! handled without ever letting a child process outlive the player.
 //!
 //! Sound and picture always share one media timeline. The offset handed to
@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::digest::{hex_encode, sha256};
 use crate::error::MediaError;
 use crate::tools::MediaTools;
 use crate::url::is_allowed_media_url;
@@ -87,7 +88,10 @@ impl VideoFrame {
 #[derive(Debug, Clone)]
 pub struct VideoPlayerOptions {
     /// Optional persistent cache. `None` uses a private fallback directory
-    /// under [`VideoPlayerOptions::scratch_dir`] (or the OS temp dir).
+    /// under [`VideoPlayerOptions::scratch_dir`] (or
+    /// [`fallback_video_cache_dir`]). The chosen store is reported through
+    /// [`PlaybackState::cache`] as [`VideoCacheChoice::Configured`] or
+    /// [`VideoCacheChoice::Fallback`] so the shell can surface a fallback.
     pub cache: Option<Arc<VideoCache>>,
     /// Download byte cap applied when a URL must be fetched.
     pub max_bytes: u64,
@@ -102,7 +106,8 @@ pub struct VideoPlayerOptions {
     pub tools: Option<MediaTools>,
     /// Directory used when [`Self::cache`] is `None`; the player creates a
     /// bounded cache in `<scratch_dir>/video`. `None` uses
-    /// `<os temp>/eterea-media`.
+    /// a private per-user directory under the OS temp directory (see
+    /// [`fallback_video_cache_dir`]).
     pub scratch_dir: Option<PathBuf>,
     /// Probe the file duration with ffmpeg before playing. Default `true`.
     pub probe_duration: bool,
@@ -218,6 +223,83 @@ pub struct PlaybackState {
     pub audio_active: bool,
     /// Last sound failure, if any (for example ffplay missing).
     pub audio_error: Option<String>,
+    /// Video cache that served this playback, once a URL source has resolved.
+    ///
+    /// `Some(VideoCacheChoice::Fallback(..))` means no cache was supplied and
+    /// the player created its own private directory; the shell can surface
+    /// that instead of silently switching stores.
+    pub cache: Option<VideoCacheChoice>,
+}
+
+/// Where a [`VideoPlayer`] got the video cache it used to resolve a URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoCacheChoice {
+    /// The caller supplied a persistent cache; this is the cache's owned
+    /// directory (`<caller dir>/video`).
+    Configured(PathBuf),
+    /// No cache was supplied and the player opened a private fallback cache
+    /// here, under `scratch_dir` or the per-user temp fallback directory.
+    Fallback(PathBuf),
+}
+
+impl VideoCacheChoice {
+    /// The directory the chosen cache owns.
+    pub fn dir(&self) -> &Path {
+        match self {
+            Self::Configured(dir) | Self::Fallback(dir) => dir,
+        }
+    }
+}
+
+/// Base directory of the player's private per-user fallback video cache.
+///
+/// Used only when [`VideoPlayerOptions::cache`] is `None` and no
+/// [`VideoPlayerOptions::scratch_dir`] was supplied. The directory lives under
+/// the OS temp directory, is named from a hash of the user's home/profile
+/// identity (so different users do not share it) and is created with mode
+/// `0700` on Unix. The chosen directory is reported through
+/// [`PlaybackState::cache`] as [`VideoCacheChoice::Fallback`] so the shell can
+/// surface the fallback instead of silently switching stores.
+pub fn fallback_video_cache_dir() -> PathBuf {
+    let identity = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .or_else(|| std::env::var_os("USER"))
+        .or_else(|| std::env::var_os("USERNAME"));
+    let tag = match identity {
+        Some(value) => hex_encode(&sha256(value.to_string_lossy().as_bytes()))[..16].to_string(),
+        None => format!("pid-{}", std::process::id()),
+    };
+    std::env::temp_dir().join(format!("eterea-media-{tag}"))
+}
+
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "fallback video cache path is not a directory",
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(dir)?;
+        }
+        Err(error) => return Err(error),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 struct Control {
@@ -241,6 +323,7 @@ enum PlaybackEvent {
         path: PathBuf,
         duration: Option<Duration>,
         from_cache: Option<bool>,
+        cache: Option<VideoCacheChoice>,
     },
     Frame(VideoFrame),
     Looped {
@@ -267,12 +350,14 @@ pub struct VideoPlayer {
     events: Option<Receiver<PlaybackEvent>>,
     control: Arc<Control>,
     decoder: Arc<Mutex<Option<Child>>>,
+    probe: Arc<Mutex<Option<Child>>>,
     thread: Option<JoinHandle<()>>,
     audio: AudioController,
     frame: Option<VideoFrame>,
     frames: u64,
     duration: Option<Duration>,
     from_cache: Option<bool>,
+    cache_choice: Option<VideoCacheChoice>,
     loop_count: u32,
     ended: bool,
     error: Option<String>,
@@ -331,10 +416,12 @@ impl VideoPlayer {
 
         let control = Arc::new(Control::new(options.looping));
         let decoder: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let probe: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = sync_channel(EVENT_QUEUE);
         let thread_options = options.clone();
         let thread_control = Arc::clone(&control);
         let thread_decoder = Arc::clone(&decoder);
+        let thread_probe = Arc::clone(&probe);
         let handle = std::thread::Builder::new()
             .name("eterea-video".into())
             .spawn(move || {
@@ -345,6 +432,7 @@ impl VideoPlayer {
                     tx,
                     thread_control,
                     thread_decoder,
+                    thread_probe,
                 );
             })
             .map_err(|_| MediaError::Io)?;
@@ -354,12 +442,14 @@ impl VideoPlayer {
             events: Some(rx),
             control,
             decoder,
+            probe,
             thread: Some(handle),
             audio: AudioController::new(ffplay),
             frame: None,
             frames: 0,
             duration: None,
             from_cache: None,
+            cache_choice: None,
             loop_count: 0,
             ended: false,
             error: None,
@@ -515,6 +605,11 @@ impl VideoPlayer {
         self.duration
     }
 
+    /// Cache used to resolve a URL source, once playback has resolved it.
+    pub fn cache_choice(&self) -> Option<&VideoCacheChoice> {
+        self.cache_choice.as_ref()
+    }
+
     /// Number of completed loops.
     pub fn loop_count(&self) -> u32 {
         self.loop_count
@@ -544,6 +639,7 @@ impl VideoPlayer {
             position: self.position(),
             duration: self.duration,
             from_cache: self.from_cache,
+            cache: self.cache_choice.clone(),
             loop_count: self.loop_count,
             audio_active: self.audio.is_active(),
             audio_error: self.audio.error().map(str::to_owned),
@@ -566,6 +662,7 @@ impl VideoPlayer {
                 let _ = child.wait();
             }
         }
+        kill_probe(&self.probe);
         self.audio.stop();
         self.ended = true;
         // Detach rather than join: the worker may still be inside a blocking
@@ -584,10 +681,12 @@ impl VideoPlayer {
                     path,
                     duration,
                     from_cache,
+                    cache,
                 }) => {
                     self.local_path = Some(path);
                     self.duration = duration;
                     self.from_cache = from_cache;
+                    self.cache_choice = cache;
                     self.audio.set_file(self.local_path.clone());
                     if !self.muted {
                         let position = self.position();
@@ -692,7 +791,11 @@ impl AudioController {
             return Ok(());
         };
         let mut child = Command::new(command);
-        child.arg("-nodisp").arg("-vn").arg("-autoexit");
+        child
+            .arg("-nodisp")
+            .arg("-vn")
+            .arg("-autoexit")
+            .arg("-nostdin");
         if position > Duration::ZERO {
             child
                 .arg("-ss")
@@ -757,8 +860,9 @@ fn video_thread(
     events: SyncSender<PlaybackEvent>,
     control: Arc<Control>,
     decoder: Arc<Mutex<Option<Child>>>,
+    probe: Arc<Mutex<Option<Child>>>,
 ) {
-    let (path, from_cache) = match resolve_source(&source, &options, &control) {
+    let resolved = match resolve_source(&source, &options, &control) {
         Ok(resolved) => resolved,
         Err(error) => {
             if !control.stop.load(Ordering::SeqCst) {
@@ -770,18 +874,29 @@ fn video_thread(
             return;
         }
     };
+    let ResolvedSource {
+        path,
+        from_cache,
+        cache,
+        cache_choice,
+        url,
+    } = resolved;
     if control.stop.load(Ordering::SeqCst) {
         return;
     }
     let duration = if options.probe_duration {
-        probe_duration(&ffmpeg, &path)
+        probe_duration(&ffmpeg, &path, &control, &probe)
     } else {
         None
     };
+    if control.stop.load(Ordering::SeqCst) {
+        return;
+    }
     let started = events.send(PlaybackEvent::Started {
         path: path.clone(),
         duration,
         from_cache,
+        cache: cache_choice,
     });
     if started.is_err() {
         return;
@@ -870,6 +985,12 @@ fn video_thread(
         let exit_failed = status.map(|status| !status.success()).unwrap_or(true);
         let detail = join_stderr(stderr);
         if exit_failed || frames_in_run == 0 {
+            // A decoder failure on a URL-backed file means the cached bytes
+            // may be corrupt or truncated. Evict them so the next play
+            // refetches instead of repeating the same failure forever.
+            if let (Some(cache), Some(url)) = (cache.as_ref(), url.as_ref()) {
+                cache.invalidate(url);
+            }
             let _ = events.send(PlaybackEvent::Failed {
                 error: MediaError::DecodeFailed,
                 message: decode_failure_message(frames_in_run, status, detail),
@@ -892,31 +1013,66 @@ fn video_thread(
     kill_decoder(&decoder);
 }
 
+struct ResolvedSource {
+    path: PathBuf,
+    from_cache: Option<bool>,
+    cache: Option<Arc<VideoCache>>,
+    cache_choice: Option<VideoCacheChoice>,
+    url: Option<String>,
+}
+
+fn open_cache(
+    options: &VideoPlayerOptions,
+) -> Result<(Arc<VideoCache>, VideoCacheChoice), MediaError> {
+    match &options.cache {
+        Some(cache) => Ok((
+            Arc::clone(cache),
+            VideoCacheChoice::Configured(cache.dir().to_path_buf()),
+        )),
+        None => {
+            let dir = match &options.scratch_dir {
+                Some(dir) => dir.clone(),
+                None => {
+                    let dir = fallback_video_cache_dir();
+                    ensure_private_dir(&dir).map_err(|_| MediaError::Io)?;
+                    dir
+                }
+            };
+            let cache = Arc::new(
+                VideoCache::open(
+                    VideoCacheConfig::new(dir).with_max_bytes(options.max_bytes.max(1)),
+                )
+                .map_err(|_| MediaError::Io)?,
+            );
+            let choice = VideoCacheChoice::Fallback(cache.dir().to_path_buf());
+            Ok((cache, choice))
+        }
+    }
+}
+
 fn resolve_source(
     source: &Source,
     options: &VideoPlayerOptions,
     control: &Control,
-) -> Result<(PathBuf, Option<bool>), MediaError> {
+) -> Result<ResolvedSource, MediaError> {
     match source {
-        Source::LocalFile(path) => Ok((path.clone(), None)),
+        Source::LocalFile(path) => Ok(ResolvedSource {
+            path: path.clone(),
+            from_cache: None,
+            cache: None,
+            cache_choice: None,
+            url: None,
+        }),
         Source::Url(url) => {
-            let cache = match &options.cache {
-                Some(cache) => Arc::clone(cache),
-                None => {
-                    let dir = options
-                        .scratch_dir
-                        .clone()
-                        .unwrap_or_else(|| std::env::temp_dir().join("eterea-media"));
-                    Arc::new(
-                        VideoCache::open(
-                            VideoCacheConfig::new(dir).with_max_bytes(options.max_bytes.max(1)),
-                        )
-                        .map_err(|_| MediaError::Io)?,
-                    )
-                }
-            };
+            let (cache, cache_choice) = open_cache(options)?;
             let cached = cache.ensure_cancellable(url, options.max_bytes, &control.stop)?;
-            Ok((cached.path, Some(cached.from_cache)))
+            Ok(ResolvedSource {
+                path: cached.path,
+                from_cache: Some(cached.from_cache),
+                cache: Some(cache),
+                cache_choice: Some(cache_choice),
+                url: Some(url.clone()),
+            })
         }
     }
 }
@@ -1062,15 +1218,122 @@ fn decode_failure_message(
     message
 }
 
-fn probe_duration(ffmpeg: &Path, path: &Path) -> Option<Duration> {
-    let output = Command::new(ffmpeg)
+/// Bound for the duration probe so a hung ffmpeg cannot sit before `Started`.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Banner bytes kept from the probe's stderr (the `Duration:` line is near the
+/// start of ffmpeg's banner).
+const PROBE_STDERR_BYTES: usize = 64 * 1024;
+
+/// Kill and reap the tracked probe child, if any.
+fn kill_probe(probe: &Mutex<Option<Child>>) {
+    if let Ok(mut slot) = probe.lock() {
+        if let Some(mut child) = slot.take() {
+            kill_child(&mut child);
+        }
+    }
+}
+
+fn probe_duration(
+    ffmpeg: &Path,
+    path: &Path,
+    control: &Control,
+    probe: &Mutex<Option<Child>>,
+) -> Option<Duration> {
+    probe_duration_bounded(ffmpeg, path, control, probe, PROBE_TIMEOUT)
+}
+
+fn probe_duration_bounded(
+    ffmpeg: &Path,
+    path: &Path,
+    control: &Control,
+    probe: &Mutex<Option<Child>>,
+    timeout: Duration,
+) -> Option<Duration> {
+    let mut command = Command::new(ffmpeg);
+    command
         .args(["-hide_banner", "-nostdin", "-i"])
         .arg(path)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-    parse_ffmpeg_duration(&String::from_utf8_lossy(&output.stderr))
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().ok()?;
+    let stderr = child.stderr.take().and_then(drain_probe_stderr);
+    {
+        let Ok(mut slot) = probe.lock() else {
+            kill_child(&mut child);
+            return None;
+        };
+        if slot.is_some() {
+            kill_child(&mut child);
+            return None;
+        }
+        *slot = Some(child);
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if control.stop.load(Ordering::SeqCst) {
+            kill_probe(probe);
+            break;
+        }
+        let finished = {
+            let Ok(mut slot) = probe.lock() else {
+                break;
+            };
+            match slot.as_mut() {
+                // `stop()` took and killed the probe.
+                None => break,
+                Some(child) => match child.try_wait() {
+                    Ok(Some(_)) => {
+                        slot.take();
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(_) => {
+                        slot.take();
+                        true
+                    }
+                },
+            }
+        };
+        if finished {
+            break;
+        }
+        if Instant::now() >= deadline {
+            kill_probe(probe);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let text = join_probe_stderr(stderr)?;
+    parse_ffmpeg_duration(&text)
+}
+
+/// Drain a probe's stderr, keeping a bounded prefix for banner parsing.
+fn drain_probe_stderr(mut stderr: ChildStderr) -> Option<JoinHandle<Vec<u8>>> {
+    std::thread::Builder::new()
+        .name("eterea-video-probe-stderr".into())
+        .spawn(move || {
+            let mut kept = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let room = PROBE_STDERR_BYTES.saturating_sub(kept.len());
+                        if room > 0 {
+                            kept.extend_from_slice(&chunk[..read.min(room)]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            kept
+        })
+        .ok()
+}
+
+fn join_probe_stderr(handle: Option<JoinHandle<Vec<u8>>>) -> Option<String> {
+    let bytes = handle?.join().ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Parse `Duration: HH:MM:SS.ff` from ffmpeg's banner. Pure and unit-tested.
@@ -1104,8 +1367,8 @@ pub(crate) fn parse_ffmpeg_duration(text: &str) -> Option<Duration> {
 #[cfg(test)]
 mod playback_tests {
     use super::{
-        parse_ffmpeg_duration, VideoPlayer, VideoPlayerOptions, PLAYBACK_FPS, PLAYBACK_HEIGHT,
-        PLAYBACK_WIDTH,
+        parse_ffmpeg_duration, probe_duration_bounded, VideoPlayer, VideoPlayerOptions,
+        PLAYBACK_FPS, PLAYBACK_HEIGHT, PLAYBACK_WIDTH,
     };
     use crate::error::MediaError;
     use crate::test_support::{write_script, ScratchDir};
@@ -1586,6 +1849,107 @@ mod playback_tests {
 
     #[cfg(unix)]
     #[test]
+    fn ffplay_is_spawned_with_nostdin() {
+        let _process = crate::test_support::process_test_lock();
+        let scratch = ScratchDir::new("player-ffplay-nostdin");
+        let decoder = fake_decoder_script(&scratch, 150);
+        let log = scratch.path().join("ffplay-argv.log");
+        let sound = logging_sound_script(&scratch, &log);
+        let file = local_video(&scratch);
+        let options = VideoPlayerOptions::new()
+            .with_tools(MediaTools::from_paths(decoder, Some(sound)))
+            .with_probe_duration(false)
+            .with_muted(false);
+        let mut player = VideoPlayer::start_local_file(&file, options).expect("start");
+        let spawns = wait_for_audio_spawns(&mut player, &log, 1);
+        assert!(
+            spawns[0].split_whitespace().any(|arg| arg == "-nostdin"),
+            "ffplay must not inherit stdin: {:?}",
+            spawns[0]
+        );
+        player.stop();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_kills_a_hung_duration_probe() {
+        let _process = crate::test_support::process_test_lock();
+        let scratch = ScratchDir::new("player-probe-kill");
+        let pid_file = scratch.path().join("probe.pid");
+        let script = write_script(
+            scratch.path(),
+            "slow-probe",
+            &format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let file = local_video(&scratch);
+        let options = VideoPlayerOptions::new().with_tools(MediaTools::from_paths(script, None));
+        let mut player = VideoPlayer::start_local_file(&file, options).expect("start");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            pid_file.exists(),
+            "duration probe did not start: {:?}",
+            player.error()
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("probe pid")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let proc_path = format!("/proc/{pid}");
+        assert!(std::path::Path::new(&proc_path).exists());
+        player.stop();
+        assert!(
+            !std::path::Path::new(&proc_path).exists(),
+            "stop/Drop must kill the duration probe child"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unresponsive_probe_is_bounded_and_killed() {
+        let _process = crate::test_support::process_test_lock();
+        let scratch = ScratchDir::new("player-probe-timeout");
+        let pid_file = scratch.path().join("probe-timeout.pid");
+        let script = write_script(
+            scratch.path(),
+            "hung-probe",
+            &format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let file = local_video(&scratch);
+        let control = super::Control::new(false);
+        let probe = std::sync::Mutex::new(None);
+        let started = Instant::now();
+        let result =
+            probe_duration_bounded(&script, &file, &control, &probe, Duration::from_millis(150));
+        assert_eq!(result, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "probe must be bounded, took {:?}",
+            started.elapsed()
+        );
+        assert!(probe.lock().expect("probe slot").is_none());
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("probe pid")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "timed-out probe must be killed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unmuting_without_ffplay_is_a_typed_error() {
         let _process = crate::test_support::process_test_lock();
         let scratch = ScratchDir::new("player-no-ffplay");
@@ -1932,9 +2296,12 @@ mod network_playback_smoke {
 
 #[cfg(test)]
 mod cache_playback_tests {
-    use super::{VideoPlayer, VideoPlayerOptions};
+    use super::{
+        ensure_private_dir, fallback_video_cache_dir, open_cache, VideoCacheChoice, VideoPlayer,
+        VideoPlayerOptions,
+    };
     use crate::error::MediaError;
-    use crate::test_support::{write_script, ScratchDir};
+    use crate::test_support::{mp4_bytes, write_script, ScratchDir};
     use crate::tools::MediaTools;
     use crate::video_cache::{VideoCache, VideoCacheConfig, VideoFetcher};
     use std::path::Path;
@@ -1957,8 +2324,10 @@ mod cache_playback_tests {
             _cancel: &AtomicBool,
         ) -> Result<u64, MediaError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            std::fs::write(destination, b"fake video bytes").map_err(|_| MediaError::Io)?;
-            Ok(16)
+            let fixture = mp4_bytes(b"fake video bytes");
+            let len = fixture.len() as u64;
+            std::fs::write(destination, fixture).map_err(|_| MediaError::Io)?;
+            Ok(len)
         }
     }
 
@@ -1998,6 +2367,11 @@ mod cache_playback_tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(player.state().from_cache, Some(expected_from_cache));
+            assert_eq!(
+                player.state().cache,
+                Some(VideoCacheChoice::Configured(cache.dir().to_path_buf())),
+                "a caller-supplied cache must be reported as configured"
+            );
             while !player.is_ended() && Instant::now() < deadline {
                 let _ = player.poll();
                 std::thread::sleep(Duration::from_millis(5));
@@ -2012,5 +2386,90 @@ mod cache_playback_tests {
             "one download total"
         );
         assert_eq!(cache.stats().entries, 1);
+    }
+
+    #[test]
+    fn fallback_cache_is_private_and_reported() {
+        let scratch = ScratchDir::new("player-fallback-cache");
+        let options = VideoPlayerOptions::new().with_scratch_dir(scratch.path().join("fallback"));
+        let (cache, choice) = open_cache(&options).expect("fallback cache");
+        assert_eq!(
+            choice,
+            VideoCacheChoice::Fallback(cache.dir().to_path_buf())
+        );
+        assert_eq!(choice.dir(), cache.dir());
+        assert!(cache.dir().is_dir());
+
+        let private = scratch.path().join("private-fallback");
+        ensure_private_dir(&private).expect("private fallback dir");
+        assert!(private.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&private)
+                .expect("private dir metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "fallback cache directory must be private");
+        }
+
+        let default_dir = fallback_video_cache_dir();
+        let name = default_dir
+            .file_name()
+            .expect("fallback dir name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(name.starts_with("eterea-media-"), "{name}");
+        assert!(
+            !name.contains('/'),
+            "fallback dir must be a single component"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_failure_invalidates_the_cached_url_entry() {
+        let _process = crate::test_support::process_test_lock();
+        let scratch = ScratchDir::new("player-decode-invalidates-cache");
+        let fetcher = Arc::new(FakeVideoFetcher {
+            calls: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(
+            VideoCache::open_with_fetcher(
+                VideoCacheConfig::new(scratch.path()).with_max_bytes(1024 * 1024),
+                fetcher.clone(),
+            )
+            .expect("cache"),
+        );
+        let decoder = write_script(
+            scratch.path(),
+            "failing-ffmpeg-cache",
+            "#!/bin/sh\nexit 1\n",
+        );
+        let url = "https://video.twimg.com/ext_tw_video/decode-fails.mp4";
+        for expected_calls in [1_usize, 2] {
+            let options = VideoPlayerOptions::new()
+                .with_cache(Arc::clone(&cache))
+                .with_tools(MediaTools::from_paths(decoder.clone(), None))
+                .with_max_bytes(1024)
+                .with_probe_duration(false);
+            let mut player = VideoPlayer::start_with_options(url, options).expect("start");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !player.is_ended() && Instant::now() < deadline {
+                let _ = player.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(player.is_ended(), "failing decoder must end the player");
+            assert_eq!(player.error_kind(), Some(MediaError::DecodeFailed));
+            assert_eq!(
+                fetcher.calls.load(Ordering::SeqCst),
+                expected_calls,
+                "a failed decode must evict the cached entry so the next play refetches"
+            );
+            assert_eq!(cache.stats().entries, 0);
+            assert!(cache.cached(url).is_none());
+            player.stop();
+        }
     }
 }

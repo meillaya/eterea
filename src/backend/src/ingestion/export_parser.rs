@@ -7,6 +7,7 @@
 //! quoted posts, URL entities, favorite, and read state.
 
 use super::date_parse::parse_epoch_candidate;
+use super::ParseReport;
 use crate::models::{
     Bookmark, BookmarkBuilder, LinkEntity, Media, QuotedTweet, MAX_MEDIA_PER_BOOKMARK,
 };
@@ -89,6 +90,11 @@ impl ExportCsvParser {
     }
 
     pub fn parse<R: Read>(&self, reader: R) -> Result<Vec<Bookmark>> {
+        Ok(self.parse_report(reader)?.bookmarks)
+    }
+
+    /// Parse an eterea CSV export and report rejected rows.
+    pub fn parse_report<R: Read>(&self, reader: R) -> Result<ParseReport> {
         let mut reader = csv::ReaderBuilder::new()
             .has_headers(true)
             .flexible(true)
@@ -99,31 +105,41 @@ impl ExportCsvParser {
             return Err(Error::InvalidFormat("not an eterea CSV export".to_string()));
         }
 
-        let mut bookmarks = Vec::new();
+        let mut report = ParseReport::default();
         for (index, record) in reader.records().enumerate() {
+            let location = format!("row {}", index + 2);
             let record = match record {
                 Ok(record) => record,
                 Err(error) => {
                     warn!("CSV export row {} is malformed: {error}", index + 2);
+                    report.reject(location, error.to_string());
                     continue;
                 }
             };
             match bookmark_from_record(&record, &header_index) {
-                Ok(Some(bookmark)) => bookmarks.push(bookmark),
-                Ok(None) => {}
-                Err(error) => warn!("Skipping CSV export row {}: {error}", index + 2),
+                Ok(Some(bookmark)) => report.bookmarks.push(bookmark),
+                Ok(None) => report.reject(location, "missing tweet_url"),
+                Err(error) => {
+                    warn!("Skipping CSV export row {}: {error}", index + 2);
+                    report.reject(location, error.to_string());
+                }
             }
         }
 
         debug!(
             "Parsed {} bookmarks from eterea CSV export",
-            bookmarks.len()
+            report.bookmarks.len()
         );
-        Ok(bookmarks)
+        Ok(report)
     }
 
     pub fn parse_str(&self, content: &str) -> Result<Vec<Bookmark>> {
-        self.parse(Cursor::new(content.as_bytes()))
+        Ok(self.parse_str_report(content)?.bookmarks)
+    }
+
+    /// Parse an eterea CSV export string and report rejected rows.
+    pub fn parse_str_report(&self, content: &str) -> Result<ParseReport> {
+        self.parse_report(Cursor::new(content.as_bytes()))
     }
 
     /// Peek at a header row to detect this format.

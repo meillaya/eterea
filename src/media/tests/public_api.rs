@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eterea_media::{
-    is_allowed_media_url, CacheKey, DiskCache, DiskCacheConfig, ImageKind, ImageSource, MediaError,
-    MediaManager, MediaManagerConfig, RequestId, VideoJob, DEFAULT_CACHE_BYTES,
-    DEFAULT_VIDEO_BYTES, HTTP_TIMEOUT, MAX_RESPONSE_BYTES, USER_AGENT,
+    fallback_video_cache_dir, is_allowed_media_url, CacheKey, CacheStatus, DiskCache,
+    DiskCacheConfig, ImageKind, ImageSource, MediaError, MediaManager, MediaManagerConfig,
+    RequestId, VideoCacheChoice, VideoJob, DEFAULT_CACHE_BYTES, DEFAULT_VIDEO_BYTES, HTTP_TIMEOUT,
+    MAX_RESPONSE_BYTES, USER_AGENT,
 };
 
 struct Scratch(PathBuf);
@@ -69,6 +70,7 @@ fn manager_defaults_are_opt_in_for_the_cache() {
     .expect("manager starts without a cache");
     assert_eq!(manager.worker_count(), 1);
     assert_eq!(manager.cache_stats(), None);
+    assert_eq!(manager.cache_status(), CacheStatus::Disabled);
     assert_eq!(manager.clear_cache(), Ok(false));
     assert_eq!(manager.try_recv(), None);
     assert_eq!(manager.pending(), 0);
@@ -333,11 +335,14 @@ fn playback_state_is_constructible_from_the_public_api() {
         loop_count: 0,
         audio_active: false,
         audio_error: None,
+        cache: None,
     };
     assert_eq!(state.duration, Some(Duration::from_secs(1)));
     assert_eq!(PLAYBACK_FPS, 30);
     assert_eq!(eterea_media::PLAYBACK_WIDTH, 960);
     assert_eq!(eterea_media::PLAYBACK_HEIGHT, 540);
+    let choice = VideoCacheChoice::Fallback(fallback_video_cache_dir());
+    assert_eq!(choice.dir(), fallback_video_cache_dir().as_path());
 }
 
 #[test]

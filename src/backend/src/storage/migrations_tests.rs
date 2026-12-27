@@ -260,6 +260,29 @@ fn rejects_future_user_version_without_schema_mutation() -> crate::Result<()> {
 }
 
 #[test]
+fn newer_database_is_not_mutated_by_open_pragmas() -> crate::Result<()> {
+    let temp_dir = TempDir::new()?;
+    let db_path = temp_dir.path().join("future-byte-identical.db");
+    create_future_version_database(&db_path)?;
+    let before = std::fs::read(&db_path)?;
+
+    let result = Database::open(&db_path);
+
+    assert!(result.is_err());
+    let after = std::fs::read(&db_path)?;
+    assert_eq!(
+        before, after,
+        "a rejected newer archive must not be rewritten by journal pragmas"
+    );
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+    assert!(
+        !wal_path.exists(),
+        "version rejection must happen before WAL mode is requested"
+    );
+    Ok(())
+}
+
+#[test]
 fn rejects_incompatible_media_shape_without_has_media_partial_state() -> crate::Result<()> {
     let temp_dir = TempDir::new()?;
     let db_path = temp_dir.path().join("bad-media-shape.db");
@@ -287,6 +310,106 @@ fn repairs_stale_has_media_values_on_retry() -> crate::Result<()> {
         |row| row.get(0),
     )?;
     assert_eq!(has_media, 1);
+    Ok(())
+}
+
+#[test]
+fn reopening_current_archive_does_not_rewrite_has_media() -> crate::Result<()> {
+    let temp_dir = TempDir::new()?;
+    let db_path = temp_dir.path().join("no-has-media-rewrite.db");
+    let bookmark_id = {
+        let db = Database::open(&db_path)?;
+        let bookmark = crate::models::BookmarkBuilder::new()
+            .tweet_url("https://x.com/rewrite/status/1")
+            .content("media row")
+            .tweeted_at(chrono::Utc::now())
+            .author_handle("rewrite")
+            .author_name("Rewrite")
+            .add_media("https://pbs.twimg.com/media/one.jpg")
+            .build()
+            .map_err(|error| crate::Error::Other(error.to_string()))?;
+        let id = bookmark.id.clone();
+        db.insert_bookmarks(&[bookmark])?;
+        id
+    };
+
+    // Install a trigger before reopening that counts any UPDATE of has_media.
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE update_probe (count INTEGER NOT NULL);
+             INSERT INTO update_probe VALUES (0);
+             CREATE TRIGGER probe_has_media_update
+             AFTER UPDATE OF has_media ON bookmarks BEGIN
+                 UPDATE update_probe SET count = count + 1;
+             END;",
+        )?;
+    }
+
+    let reopened = Database::open(&db_path)?;
+    let rewrites: i64 = reopened
+        .conn
+        .query_row("SELECT count FROM update_probe", [], |row| row.get(0))?;
+    assert_eq!(
+        rewrites, 0,
+        "reopening a current archive must not rewrite has_media"
+    );
+    let has_media: i64 = reopened.conn.query_row(
+        "SELECT has_media FROM bookmarks WHERE id = ?1",
+        params![bookmark_id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(has_media, 1);
+    Ok(())
+}
+
+#[test]
+fn migrates_pre_v11_duplicate_unicode_tags_into_one_row() -> crate::Result<()> {
+    let temp_dir = TempDir::new()?;
+    let db_path = temp_dir.path().join("unicode-tag-migration.db");
+    {
+        let db = Database::open(&db_path)?;
+        db.conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_tags_name_key;
+             ALTER TABLE tags DROP COLUMN name_key;",
+        )?;
+        db.conn.execute(
+            r#"INSERT INTO bookmarks
+               (id, tweet_url, content, tweeted_at, imported_at, author_handle, author_name)
+               VALUES ('unicode-1', 'https://x.com/u/status/1', 'unicode tags',
+                       1717243200, 1717243200, 'u', 'U')"#,
+            [],
+        )?;
+        db.conn
+            .execute("INSERT INTO tags (name) VALUES ('Ärger')", [])?;
+        let first_id = db.conn.last_insert_rowid();
+        db.conn
+            .execute("INSERT INTO tags (name) VALUES ('ärger')", [])?;
+        let second_id = db.conn.last_insert_rowid();
+        db.conn.execute(
+            "INSERT INTO bookmark_tags (bookmark_id, tag_id) VALUES ('unicode-1', ?1), ('unicode-1', ?2)",
+            params![first_id, second_id],
+        )?;
+        db.conn.execute_batch("PRAGMA user_version = 10;")?;
+    }
+
+    let reopened = Database::open(&db_path)?;
+
+    assert_eq!(
+        current_user_version(&reopened.conn)?,
+        CURRENT_SCHEMA_USER_VERSION
+    );
+    let tag_count: i64 = reopened.conn.query_row(
+        "SELECT COUNT(*) FROM tags WHERE name_key = 'ärger'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(tag_count, 1, "duplicate Unicode tags merge on migration");
+    assert_eq!(
+        reopened.load_bookmark_tags("unicode-1")?,
+        vec!["Ärger".to_string()]
+    );
+    assert_eq!(reopened.count_bookmarks()?, 1);
     Ok(())
 }
 

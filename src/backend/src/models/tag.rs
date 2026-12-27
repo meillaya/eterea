@@ -3,6 +3,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// Canonical comparison key for a tag name.
+///
+/// SQLite's `NOCASE` collation folds ASCII letters only, while Rust's
+/// [`str::to_lowercase`] folds every Unicode scalar. Tag identity, uniqueness
+/// and comparisons use this key (stored in `tags.name_key`) so both layers
+/// agree on whether two differently-cased tags are the same tag.
+pub fn tag_key(name: &str) -> String {
+    name.to_lowercase()
+}
+
 /// One tag edit applied to a bookmark selection.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "mutation", content = "tags", rename_all = "snake_case")]
@@ -33,8 +43,8 @@ impl TagMutation {
     }
 
     /// Trim, drop empty tags, and deduplicate case-insensitively while keeping
-    /// the first spelling. The tag tables are `COLLATE NOCASE`, so this keeps
-    /// the mutation idempotent.
+    /// the first spelling. Uses the same Unicode-aware key as `tags.name_key`,
+    /// so this keeps the mutation idempotent for every script, not only ASCII.
     pub fn normalized(self) -> Self {
         fn clean(tags: Vec<String>) -> Vec<String> {
             let mut seen = BTreeSet::new();
@@ -44,7 +54,7 @@ impl TagMutation {
                 if trimmed.is_empty() {
                     continue;
                 }
-                if seen.insert(trimmed.to_lowercase()) {
+                if seen.insert(tag_key(trimmed)) {
                     cleaned.push(trimmed.to_string());
                 }
             }
@@ -92,5 +102,22 @@ mod tests {
         assert_eq!(mutation.kind_str(), "add");
         assert!(!mutation.is_empty());
         assert!(TagMutation::Set(Vec::new()).normalized().is_empty());
+    }
+
+    #[test]
+    fn unicode_tag_keys_dedupe_like_the_database() {
+        let mutation = TagMutation::Add(vec![
+            "Ärger".to_string(),
+            "ärger".to_string(),
+            "Übung".to_string(),
+        ])
+        .normalized();
+        assert_eq!(
+            mutation,
+            TagMutation::Add(vec!["Ärger".to_string(), "Übung".to_string()])
+        );
+        assert_eq!(tag_key("ÄRGER"), tag_key("ärger"));
+        assert_eq!(tag_key("Ärger"), "ärger");
+        assert_ne!("Ärger", "ärger");
     }
 }

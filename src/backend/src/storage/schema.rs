@@ -33,10 +33,14 @@ CREATE TABLE IF NOT EXISTS author_stats (
     favorite_count INTEGER NOT NULL DEFAULT 0
 );
 
--- Tags table (normalized for efficient filtering)
+-- Tags table (normalized for efficient filtering). `name_key` is the
+-- Unicode-lowercased identity key written by the application; the unique
+-- index on it (created during schema initialization) gives every script the
+-- same case-insensitive uniqueness that SQLite's ASCII-only NOCASE gives ASCII.
 CREATE TABLE IF NOT EXISTS tags (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT UNIQUE NOT NULL COLLATE NOCASE
+    name TEXT UNIQUE NOT NULL COLLATE NOCASE,
+    name_key TEXT
 );
 
 -- Bookmark-Tag junction table

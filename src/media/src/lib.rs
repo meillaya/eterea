@@ -23,6 +23,9 @@
 //! formats, missing targets and payloads that cannot be resized stay encoded;
 //! those carry a conservative decoded-footprint estimate so the caller can
 //! budget its own decoder. The disk cache always keeps the raw encoded bytes.
+//! AVIF is recognized from its ISO-BMFF header for budgeting, but this crate
+//! has no AVIF decoder, so AVIF payloads are always delivered encoded and are
+//! never resized or thumbnailed.
 //!
 //! HTTP goes through `ureq` with rustls, no cookie jar (the crate is compiled
 //! without the `cookies` feature), no `Referer` header, a stable user agent, a
@@ -30,6 +33,8 @@
 //! and at most four validated redirect hops. Video bodies are not capped by
 //! the stall timeout alone: each bounded exchange has a wall-clock budget
 //! derived from its byte cap, so a large video can finish on a slow link.
+//! Environment proxy variables are ignored: every client is built with no
+//! proxy, so media requests always connect directly (no proxy/SOCKS support).
 //!
 //! Images use an opt-in, bounded, SHA-256-addressed disk cache. A caller that
 //! wants the archive to keep working offline can also supply a
@@ -38,19 +43,29 @@
 //! the vault before the cache and writes network fetches there first, so a
 //! fetched image stays available permanently; `MediaVault::adopt` moves an
 //! existing bounded cache in without re-downloading it.
+//! Bodies are validated as recognized image headers before they are promoted
+//! into either store, and an unusable legacy entry is removed on read so the
+//! next request refetches it. A configured cache that cannot be opened is
+//! reported as [`CacheStatus::Unavailable`] while the vault and thumbnails still
+//! open.
 //!
 //! Video downloads use [`VideoCache`]: a caller-supplied, persistent,
 //! content-addressed cache (2 GiB by default) with atomic temp+rename
 //! downloads, least-recently-used eviction, partial-file cleanup and
 //! duplicate-download suppression. Video files are reused across plays and are
-//! kept when playback stops. Media bytes are never written to SQLite, and no UI
-//! or Rune dependency lives here.
+//! kept when playback stops. Completed video entries are checked as
+//! structurally valid MP4 files before promotion and on lookup; a decode
+//! failure evicts the entry so the next play refetches. Media bytes are never
+//! written to SQLite, and no UI or Rune dependency lives here.
 //!
 //! Playback is local-only: [`VideoPlayer`] resolves a URL into a local file
 //! through [`VideoCache`] (or a caller-supplied fallback directory), then
 //! decodes frames with the external `ffmpeg` binary and plays sound with
 //! `ffplay`. ffmpeg and ffplay never receive a remote URL. [`MediaTools`]
-//! reports typed, actionable availability for the UI; sound is muted by
+//! reports typed, actionable tool availability for the UI; when no cache is
+//! supplied the player opens a private per-user fallback cache whose path is
+//! exposed through [`PlaybackState::cache`] so the shell can surface the store
+//! change. Sound is muted by
 //! default, looping is optional, and pause/mute/volume/stop/ended/error state
 //! plus current position and duration are exposed for polling. A decoder that
 //! exits without producing frames is reported as [`MediaError::DecodeFailed`]
@@ -77,6 +92,9 @@
 //! - Sound requires the external `ffplay` binary; there is no native audio
 //!   backend dependency. Unmuting without ffplay returns
 //!   [`MediaError::AudioUnavailable`].
+//! - The image worker pool catches panics around one job. The shipped release
+//!   profile uses unwind, so a worker panic is reported as a typed failure and
+//!   does not take down the pool.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -107,10 +125,10 @@ pub use index::{
     analyse_image, analyse_image_bytes, decode_rgb_center_square, decode_rgb_square,
     fetch_image_bytes, IndexFetcher, MediaAnalysis, MAX_INDEX_IMAGE_BYTES, PALETTE_SAMPLE_SIDE,
 };
-pub use manager::{MediaManager, MediaManagerConfig};
+pub use manager::{CacheStatus, MediaManager, MediaManagerConfig};
 pub use player::{
-    PlaybackState, VideoFrame, VideoPlayer, VideoPlayerOptions, PLAYBACK_FPS, PLAYBACK_HEIGHT,
-    PLAYBACK_WIDTH,
+    fallback_video_cache_dir, PlaybackState, VideoCacheChoice, VideoFrame, VideoPlayer,
+    VideoPlayerOptions, PLAYBACK_FPS, PLAYBACK_HEIGHT, PLAYBACK_WIDTH,
 };
 pub use request::{ImageKind, ImagePayload, ImageRequest, ImageSource, MediaEvent, RequestId};
 pub use syndication::{

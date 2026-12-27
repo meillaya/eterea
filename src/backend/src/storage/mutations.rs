@@ -8,7 +8,7 @@
 
 use super::database::Database;
 use super::query::BookmarkSelection;
-use crate::models::{HistorySummary, TagMutation};
+use crate::models::{tag_key, HistorySummary, TagMutation};
 use crate::Result;
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter};
@@ -156,6 +156,7 @@ impl Database {
     /// undo covers imports, deletes, and tag edits only.
     pub fn bulk_set_read(&self, selection: &BookmarkSelection, read: bool) -> Result<BulkResult> {
         let requested = requested_count(selection);
+        let target = i64::from(read);
 
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let result = (|| -> Result<BulkResult> {
@@ -168,19 +169,56 @@ impl Database {
                 return Ok(BulkResult::default());
             }
 
-            let mut sql = String::from("UPDATE bookmarks SET is_read = ?");
-            if !where_clause.is_empty() {
-                sql.push_str(" WHERE ");
-                sql.push_str(&where_clause);
+            // A row only changed when its state differs from the target. Resolve
+            // those ids first so `affected`/`affected_ids` report real changes
+            // instead of every matched row (SQLite `changes()` counts matched
+            // rows even when the new value equals the old one).
+            let predicate = if where_clause.is_empty() {
+                "1".to_string()
+            } else {
+                where_clause.clone()
+            };
+            let mut changed_params = where_params.clone();
+            changed_params.push(Value::Integer(target));
+            let changed_ids: Vec<String> = {
+                let sql = format!(
+                    "SELECT id FROM bookmarks WHERE ({predicate}) AND is_read IS NOT ? \
+                     ORDER BY tweeted_at DESC, id DESC"
+                );
+                let mut statement = self.conn.prepare(&sql)?;
+                let rows = statement.query_map(params_from_iter(changed_params.iter()), |row| {
+                    row.get::<_, String>(0)
+                })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            if changed_ids.is_empty() {
+                return Ok(BulkResult {
+                    affected: 0,
+                    skipped: requested,
+                    affected_ids: Vec::new(),
+                    history_id: None,
+                });
             }
-            let mut params: Vec<Value> = vec![Value::Integer(if read { 1 } else { 0 })];
-            params.extend(where_params);
-            let changed = self.conn.execute(&sql, params_from_iter(params.iter()))?;
+
+            let mut update_params: Vec<Value> = vec![Value::Integer(target)];
+            update_params.extend(where_params);
+            let update_sql = format!(
+                "UPDATE bookmarks SET is_read = ?1 \
+                 WHERE ({predicate}) AND is_read IS NOT ?1"
+            );
+            let changed = self
+                .conn
+                .execute(&update_sql, params_from_iter(update_params.iter()))?;
+            debug_assert_eq!(
+                changed,
+                changed_ids.len(),
+                "changed-id query and UPDATE must agree"
+            );
 
             Ok(BulkResult {
-                affected: changed,
-                skipped: requested.saturating_sub(changed),
-                affected_ids: ids,
+                affected: changed_ids.len(),
+                skipped: requested.saturating_sub(changed_ids.len()),
+                affected_ids: changed_ids,
                 history_id: None,
             })
         })();
@@ -202,13 +240,13 @@ impl Database {
         )?;
         for tag in tags {
             self.conn.execute(
-                "INSERT OR IGNORE INTO tags (name) VALUES (?1)",
-                params![tag],
+                "INSERT OR IGNORE INTO tags (name, name_key) VALUES (?1, ?2)",
+                params![tag, tag_key(tag)],
             )?;
             self.conn.execute(
                 r#"INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id)
-                   SELECT ?1, id FROM tags WHERE name = ?2"#,
-                params![bookmark_id, tag],
+                   SELECT ?1, id FROM tags WHERE name_key = ?2"#,
+                params![bookmark_id, tag_key(tag)],
             )?;
         }
         self.conn.execute(
@@ -256,28 +294,30 @@ impl Database {
         match mutation {
             TagMutation::Add(tags) => {
                 self.ensure_tags_exist(tags)?;
+                let keys = tags.iter().map(|tag| tag_key(tag)).collect::<Vec<_>>();
                 let placeholders = vec!["?"; tags.len()].join(", ");
                 let sql = format!(
                     r#"INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id)
                        SELECT b.id, t.id FROM bookmarks b, tags t
                        WHERE b.id IN ({selection})
-                         AND t.name IN ({placeholders})"#
+                         AND t.name_key IN ({placeholders})"#
                 );
                 self.conn
-                    .execute(&sql, params_from_iter(tags.iter().map(|tag| tag.as_str())))?;
+                    .execute(&sql, params_from_iter(keys.iter().map(|key| key.as_str())))?;
             }
             TagMutation::Remove(tags) => {
                 if tags.is_empty() {
                     return Ok(());
                 }
+                let keys = tags.iter().map(|tag| tag_key(tag)).collect::<Vec<_>>();
                 let placeholders = vec!["?"; tags.len()].join(", ");
                 let sql = format!(
                     r#"DELETE FROM bookmark_tags
                        WHERE bookmark_id IN ({selection})
-                         AND tag_id IN (SELECT id FROM tags WHERE name IN ({placeholders}))"#
+                         AND tag_id IN (SELECT id FROM tags WHERE name_key IN ({placeholders}))"#
                 );
                 self.conn
-                    .execute(&sql, params_from_iter(tags.iter().map(|tag| tag.as_str())))?;
+                    .execute(&sql, params_from_iter(keys.iter().map(|key| key.as_str())))?;
             }
             TagMutation::Set(tags) => {
                 let delete_sql =
@@ -285,16 +325,17 @@ impl Database {
                 self.conn.execute(&delete_sql, [])?;
                 if !tags.is_empty() {
                     self.ensure_tags_exist(tags)?;
+                    let keys = tags.iter().map(|tag| tag_key(tag)).collect::<Vec<_>>();
                     let placeholders = vec!["?"; tags.len()].join(", ");
                     let insert_sql = format!(
                         r#"INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id)
                            SELECT b.id, t.id FROM bookmarks b, tags t
                            WHERE b.id IN ({selection})
-                             AND t.name IN ({placeholders})"#
+                             AND t.name_key IN ({placeholders})"#
                     );
                     self.conn.execute(
                         &insert_sql,
-                        params_from_iter(tags.iter().map(|tag| tag.as_str())),
+                        params_from_iter(keys.iter().map(|key| key.as_str())),
                     )?;
                 }
             }
@@ -305,9 +346,9 @@ impl Database {
     fn ensure_tags_exist(&self, tags: &[String]) -> Result<()> {
         let mut statement = self
             .conn
-            .prepare_cached("INSERT OR IGNORE INTO tags (name) VALUES (?1)")?;
+            .prepare_cached("INSERT OR IGNORE INTO tags (name, name_key) VALUES (?1, ?2)")?;
         for tag in tags {
-            statement.execute(params![tag])?;
+            statement.execute(params![tag, tag_key(tag)])?;
         }
         Ok(())
     }
@@ -367,6 +408,7 @@ impl Database {
             "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM bookmark_tags)",
             [],
         )?;
+        self.delete_orphan_tag_colors()?;
         Ok(())
     }
 
@@ -400,20 +442,20 @@ fn apply_mutation_to_tags(before: &[String], mutation: &TagMutation) -> Vec<Stri
         TagMutation::Set(tags) => tags.clone(),
         TagMutation::Add(tags) => {
             let mut result = before.to_vec();
-            let existing: HashSet<String> = before.iter().map(|tag| tag.to_lowercase()).collect();
+            let existing: HashSet<String> = before.iter().map(|tag| tag_key(tag)).collect();
             for tag in tags {
-                if !existing.contains(&tag.to_lowercase()) && !result.contains(tag) {
+                if !existing.contains(&tag_key(tag)) && !result.contains(tag) {
                     result.push(tag.clone());
                 }
             }
-            result.sort_by_key(|tag| tag.to_lowercase());
+            result.sort_by_key(|tag| tag_key(tag));
             result
         }
         TagMutation::Remove(tags) => {
-            let remove: HashSet<String> = tags.iter().map(|tag| tag.to_lowercase()).collect();
+            let remove: HashSet<String> = tags.iter().map(|tag| tag_key(tag)).collect();
             before
                 .iter()
-                .filter(|tag| !remove.contains(&tag.to_lowercase()))
+                .filter(|tag| !remove.contains(&tag_key(tag)))
                 .cloned()
                 .collect()
         }
@@ -421,14 +463,8 @@ fn apply_mutation_to_tags(before: &[String], mutation: &TagMutation) -> Vec<Stri
 }
 
 fn same_tags_ci(left: &[String], right: &[String]) -> bool {
-    let left = left
-        .iter()
-        .map(|tag| tag.to_lowercase())
-        .collect::<HashSet<_>>();
-    let right = right
-        .iter()
-        .map(|tag| tag.to_lowercase())
-        .collect::<HashSet<_>>();
+    let left = left.iter().map(|tag| tag_key(tag)).collect::<HashSet<_>>();
+    let right = right.iter().map(|tag| tag_key(tag)).collect::<HashSet<_>>();
     left == right
 }
 
@@ -686,6 +722,155 @@ mod tests {
             })
             .unwrap();
         assert_eq!(unread.1, 2);
+    }
+
+    #[test]
+    fn bulk_set_read_counts_only_rows_whose_state_changed() {
+        let db = Database::open_memory().unwrap();
+        db.insert_bookmarks(&fixture()).unwrap();
+        let ids: Vec<String> = db
+            .get_bookmarks(0, 10)
+            .unwrap()
+            .into_iter()
+            .map(|bookmark| bookmark.id)
+            .collect();
+        let selection = BookmarkSelection::Ids(ids.clone());
+
+        let marked = db.bulk_set_read(&selection, true).unwrap();
+        assert_eq!(marked.affected, 3);
+        assert_eq!(marked.affected_ids.len(), 3);
+        assert_eq!(marked.skipped, 0);
+
+        let repeated = db.bulk_set_read(&selection, true).unwrap();
+        assert_eq!(repeated.affected, 0);
+        assert!(repeated.affected_ids.is_empty());
+        assert_eq!(repeated.skipped, 3);
+
+        let unread = db.bulk_set_read(&selection, false).unwrap();
+        assert_eq!(unread.affected, 3);
+        let repeated_unread = db.bulk_set_read(&selection, false).unwrap();
+        assert_eq!(repeated_unread.affected, 0);
+        assert!(repeated_unread.affected_ids.is_empty());
+
+        // Only the row whose state actually differs is reported as changed.
+        db.set_read(&ids[0], true).unwrap();
+        let partial = db
+            .bulk_set_read(
+                &BookmarkSelection::Ids(vec![ids[0].clone(), ids[1].clone()]),
+                true,
+            )
+            .unwrap();
+        assert_eq!(partial.affected, 1);
+        assert_eq!(partial.affected_ids, vec![ids[1].clone()]);
+    }
+
+    #[test]
+    fn unicode_tags_do_not_duplicate_or_journal_no_op_removals() {
+        let db = Database::open_memory().unwrap();
+        let first = BookmarkBuilder::new()
+            .tweet_url("https://x.com/unicode/status/1")
+            .content("first unicode tag post")
+            .tweeted_at(Utc.with_ymd_and_hms(2024, 5, 1, 12, 0, 0).unwrap())
+            .author_handle("unicode")
+            .author_name("Unicode")
+            .add_tag("Ärger")
+            .build()
+            .unwrap();
+        let second = BookmarkBuilder::new()
+            .tweet_url("https://x.com/unicode/status/2")
+            .content("second unicode tag post")
+            .tweeted_at(Utc.with_ymd_and_hms(2024, 5, 1, 13, 0, 0).unwrap())
+            .author_handle("unicode")
+            .author_name("Unicode")
+            .build()
+            .unwrap();
+        db.insert_bookmarks(&[first.clone(), second.clone()])
+            .unwrap();
+
+        // Adding a differently-cased Unicode spelling links the existing tag
+        // instead of creating a second tag row.
+        let added = db
+            .apply_tag_mutation(
+                &BookmarkSelection::single(&second.id),
+                &TagMutation::Add(vec!["ärger".to_string()]),
+            )
+            .unwrap();
+        assert_eq!(added.affected, 1);
+        let stored_names: Vec<String> = {
+            let mut statement = db
+                .conn
+                .prepare("SELECT name FROM tags WHERE name_key = 'ärger'")
+                .unwrap();
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap();
+            rows.collect::<std::result::Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(stored_names, vec!["Ärger".to_string()]);
+        assert_eq!(
+            db.load_bookmark_tags(&second.id).unwrap(),
+            vec!["Ärger".to_string()]
+        );
+
+        // The same tag in another case is a no-op and is not journaled.
+        let events_before = db.history_list(0, 10, true).unwrap().1;
+        let noop = db
+            .apply_tag_mutation(
+                &BookmarkSelection::single(&second.id),
+                &TagMutation::Add(vec!["ÄRGER".to_string()]),
+            )
+            .unwrap();
+        assert_eq!(noop.affected, 0);
+        assert!(noop.history_id.is_none());
+        assert_eq!(db.history_list(0, 10, true).unwrap().1, events_before);
+
+        // Removing with a differently-cased Unicode spelling actually removes
+        // the association (no fake change with rows left behind).
+        let removed = db
+            .apply_tag_mutation(
+                &BookmarkSelection::single(&first.id),
+                &TagMutation::Remove(vec!["ärger".to_string()]),
+            )
+            .unwrap();
+        assert_eq!(removed.affected, 1);
+        assert!(db.load_bookmark_tags(&first.id).unwrap().is_empty());
+        assert_eq!(
+            db.load_bookmark_tags(&second.id).unwrap(),
+            vec!["Ärger".to_string()],
+            "the other post keeps its tag"
+        );
+
+        // Removing an absent tag is a no-op that does not journal.
+        let events_before = db.history_list(0, 10, true).unwrap().1;
+        let missing = db
+            .apply_tag_mutation(
+                &BookmarkSelection::single(&first.id),
+                &TagMutation::Remove(vec!["Ärger".to_string()]),
+            )
+            .unwrap();
+        assert_eq!(missing.affected, 0);
+        assert!(missing.history_id.is_none());
+        assert_eq!(db.history_list(0, 10, true).unwrap().1, events_before);
+
+        // Removing the last reference with different casing prunes the tag and
+        // its junction rows as a real change.
+        let last = db
+            .apply_tag_mutation(
+                &BookmarkSelection::single(&second.id),
+                &TagMutation::Remove(vec!["ärger".to_string()]),
+            )
+            .unwrap();
+        assert_eq!(last.affected, 1);
+        assert!(db.load_bookmark_tags(&second.id).unwrap().is_empty());
+        let remaining: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM tags WHERE name_key = 'ärger'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0, "the orphan tag row is removed");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use super::database::Database;
 use super::query::{BookmarkQuery, BookmarkSelection};
-use crate::models::Bookmark;
+use crate::models::{tag_key, Bookmark};
 use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::params_from_iter;
@@ -274,10 +274,10 @@ impl Database {
             // Tag via subquery: no outer JOIN, no row multiplication
             conditions.push(
                 "id IN (SELECT bt.bookmark_id FROM bookmark_tags bt \
-                 JOIN tags t ON t.id = bt.tag_id WHERE t.name = ?)"
+                 JOIN tags t ON t.id = bt.tag_id WHERE t.name_key = ?)"
                     .to_string(),
             );
-            params.push(Value::Text(t.to_string()));
+            params.push(Value::Text(tag_key(t)));
         }
 
         for extra in tags {
@@ -287,10 +287,10 @@ impl Database {
             }
             conditions.push(
                 "id IN (SELECT bt.bookmark_id FROM bookmark_tags bt \
-                 JOIN tags t ON t.id = bt.tag_id WHERE t.name = ?)"
+                 JOIN tags t ON t.id = bt.tag_id WHERE t.name_key = ?)"
                     .to_string(),
             );
-            params.push(Value::Text(extra.to_string()));
+            params.push(Value::Text(tag_key(extra)));
         }
 
         if let Some(a) = author {

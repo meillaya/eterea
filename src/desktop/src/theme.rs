@@ -1,6 +1,8 @@
 //! Daylight palette and type styles.
-
-use std::sync::atomic::{AtomicU32, Ordering};
+//!
+//! The chrome styles are fixed. The text-size setting scales post and detail
+//! body copy only, so the scaled helpers are used at those call sites and the
+//! plain `serif`/`ui`/`mono` styles stay in chrome points.
 
 use rune::color;
 use rune::{Color, Family, TextStyle};
@@ -24,7 +26,7 @@ pub fn light() -> Palette {
     Palette {
         bg: color::hex("#f7f6f3").unwrap(),
         ink: color::hex("#1a1a18").unwrap(),
-        muted: color::hex("#706f68").unwrap(),
+        muted: color::hex("#6c6b64").unwrap(),
         line: color::hex("#dedcd6").unwrap(),
         accent: color::hex("#2447b8").unwrap(),
         progress: color::hex("#b3a4e8").unwrap(),
@@ -49,26 +51,31 @@ pub fn night() -> Palette {
     }
 }
 
-static TEXT_SCALE: AtomicU32 = AtomicU32::new(f32::to_bits(1.0));
-
-pub fn set_text_scale(scale: f32) {
-    TEXT_SCALE.store(f32::to_bits(scale), Ordering::Relaxed);
-}
-
-fn scaled(size: f32) -> f32 {
-    size * f32::from_bits(TEXT_SCALE.load(Ordering::Relaxed))
-}
-
 pub fn serif(size: f32) -> TextStyle {
-    TextStyle::new(scaled(size), 400.0).family(Family::Named("Newsreader"))
+    TextStyle::new(size, 400.0).family(Family::Named("Newsreader"))
 }
 
 pub fn ui(size: f32, weight: f32) -> TextStyle {
-    TextStyle::new(scaled(size), weight).family(Family::Named("Instrument Sans"))
+    TextStyle::new(size, weight).family(Family::Named("Instrument Sans"))
 }
 
 pub fn mono(size: f32) -> TextStyle {
-    TextStyle::new(scaled(size), 400.0).family(Family::Named("IBM Plex Mono"))
+    TextStyle::new(size, 400.0).family(Family::Named("IBM Plex Mono"))
+}
+
+/// A post/detail body size multiplied by the reader's text-size factor.
+pub fn scaled_size(size: f32, factor: f32) -> f32 {
+    size * factor
+}
+
+/// Newsreader at the reader's text-size factor (post and detail body copy).
+pub fn serif_scaled(size: f32, factor: f32) -> TextStyle {
+    serif(scaled_size(size, factor))
+}
+
+/// Instrument Sans at the reader's text-size factor (quote and note copy).
+pub fn ui_scaled(size: f32, weight: f32, factor: f32) -> TextStyle {
+    ui(scaled_size(size, factor), weight)
 }
 
 #[cfg(test)]
@@ -94,5 +101,44 @@ mod tests {
                 "ink/bg contrast {ink_ratio:.2} is below 7"
             );
         }
+    }
+
+    #[test]
+    fn band_text_clears_the_contrast_gate() {
+        // `band` carries muted placeholders and hovered author rows (name is
+        // ink, handle and count are muted), so both pairs must clear the gate.
+        for palette in [light(), night()] {
+            let muted_ratio = contrast(palette.muted, palette.band);
+            assert!(
+                muted_ratio >= 4.5,
+                "muted/band contrast {muted_ratio:.2} is below 4.5"
+            );
+            let ink_ratio = contrast(palette.ink, palette.band);
+            assert!(
+                ink_ratio >= 7.0,
+                "ink/band contrast {ink_ratio:.2} is below 7"
+            );
+            let accent_ratio = contrast(palette.accent, palette.band);
+            assert!(
+                accent_ratio >= 4.5,
+                "accent/band contrast {accent_ratio:.2} is below 4.5"
+            );
+        }
+    }
+
+    #[test]
+    fn chrome_styles_stay_at_their_point_sizes() {
+        assert_eq!(serif(20.0).size, 20.0);
+        assert_eq!(ui(12.5, 400.0).size, 12.5);
+        assert_eq!(mono(10.5).size, 10.5);
+    }
+
+    #[test]
+    fn body_styles_scale_by_the_reader_factor() {
+        assert_eq!(scaled_size(21.0, 1.0), 21.0);
+        assert_eq!(scaled_size(21.0, 1.12), 23.52);
+        assert_eq!(scaled_size(22.0, 1.25), 27.5);
+        assert_eq!(serif_scaled(21.0, 1.25).size, 26.25);
+        assert_eq!(ui_scaled(14.0, 400.0, 1.25).size, 17.5);
     }
 }

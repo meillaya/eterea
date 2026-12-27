@@ -75,7 +75,15 @@ Signal's keyboard-first behavior inside the Daylight surface.
 | Command | `:` | Palette overlay, filter, arrow keys, Enter, Esc. |
 | Search | `/` | Header search field. Typing filters the feed. Enter opens the first result. Esc clears and closes. |
 
-No visual/multi-select mode. One selected post at a time.
+Selection mode adds multi-select to the current-post selection: `x` toggles the
+current post into the set and enters selection mode, `Shift-j`/`Shift-k` extend a
+contiguous range, `Cmd/Ctrl-A` selects the loaded page and
+`Shift-Cmd/Ctrl-A` selects everything matching the current filter. Selected posts
+take the full-accent rule instead of the pale one, and a 36px bar above the
+footer shows `<n> selected` with `tag`, `delete`, `read`, `unread` and `clear`;
+`t`, `d`, `u` and `r` act on the whole selection, bulk delete keeps the
+confirmation step, and `Esc` clears the selection. Export can use the selection
+as its scope.
 
 ### Keys
 

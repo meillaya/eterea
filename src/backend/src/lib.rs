@@ -65,16 +65,16 @@ pub fn media_cache_dir() -> std::path::PathBuf {
         .join("eterea")
 }
 
-pub use ingestion::Ingester;
+pub use ingestion::{IngestReport, Ingester, ParseReport, SkippedRow};
 pub use models::{
     Bookmark, BookmarkBuilder, HistoryDetail, HistoryEvent, HistoryItem, HistoryKind, HistoryState,
     HistorySummary, LinkEntity, LinkKind, Media, MediaType, QuotedTweet, TagColor, TagMutation,
     UndoResult,
 };
 pub use storage::{
-    BackupInfo, BookmarkQuery, BookmarkSelection, Database, ExportFormat, ExportRequest,
-    ExportScope, ExportSummary, GalleryItem, GalleryOrder, HashtagBridgeItem, HashtagBridgeReport,
-    IntegrityReport, MediaEmbedding, MediaHit, PendingMedia, RestoreSummary, TagRenameReport,
-    TagSuggestion, VaultTarget, VaultTargetKind, DEFAULT_MODEL, HYBRID_CANDIDATES,
-    IMAGE_MIN_SIMILARITY, IMAGE_WEIGHT, RRF_RANK_CONSTANT, SEMANTIC_WEIGHT,
+    media_lookup_keys, BackupInfo, BookmarkQuery, BookmarkSelection, Database, ExportFormat,
+    ExportRequest, ExportScope, ExportSummary, GalleryItem, GalleryOrder, HashtagBridgeItem,
+    HashtagBridgeReport, IntegrityReport, MediaByteStore, MediaEmbedding, MediaHit, PendingMedia,
+    RestoreSummary, TagRenameReport, TagSuggestion, VaultTarget, VaultTargetKind, DEFAULT_MODEL,
+    HYBRID_CANDIDATES, IMAGE_MIN_SIMILARITY, IMAGE_WEIGHT, RRF_RANK_CONSTANT, SEMANTIC_WEIGHT,
 };

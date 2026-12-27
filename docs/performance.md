@@ -6,7 +6,8 @@ The reference host is x86_64 Linux with a rustup-free Rust 1.99.1 toolchain.
 ## Build profile
 
 The workspace ships one release profile with `lto = "fat"`, one codegen unit,
-`strip = true`, `panic = "abort"` and no incremental compilation. That profile
+`strip = true`, `panic = "unwind"` (kept so store/media panic containment also
+applies in the shipped build) and no incremental compilation. That profile
 trades compile time for runtime speed and a smaller installed binary.
 
 ## mbx build space
@@ -37,7 +38,7 @@ user's global mbx configuration; the repository only carries workspace policy.
 ## Release-fast profile
 
 `release-fast` inherits the shipped `release` profile (same `opt-level`,
-`panic = "abort"`, `strip`, overflow checks) and changes only the two expensive
+`panic = "unwind"`, `strip`, overflow checks) and changes only the two expensive
 knobs: `lto = "thin"` and 16 codegen units instead of fat LTO and one. It is for
 local performance checks, not for shipping. Measured on the reference host on
 2026-11-29:

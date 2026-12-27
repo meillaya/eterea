@@ -52,6 +52,7 @@ impl MediaThumbs {
     pub fn open(dir: impl Into<PathBuf>) -> std::io::Result<Self> {
         let root = dir.into();
         std::fs::create_dir_all(&root)?;
+        sweep_temp_files(&root)?;
         Ok(Self { root })
     }
 
@@ -79,28 +80,32 @@ impl MediaThumbs {
     pub fn ensure(&self, url: &str, source: &[u8]) -> Option<Vec<u8>> {
         let path = self.path_for(url);
         if let Ok(bytes) = std::fs::read(&path) {
-            if is_jpeg(&bytes) {
+            if is_valid_thumbnail(&bytes) {
                 return Some(bytes);
             }
             // A truncated or foreign file is derived data: drop and rebuild.
             let _ = std::fs::remove_file(&path);
         }
         let thumbnail = make_thumbnail(source)?;
-        write_atomically(&path, &thumbnail);
+        if !write_atomically(&path, &thumbnail) {
+            return None;
+        }
         Some(thumbnail)
     }
 
     /// Read an existing thumbnail without generating one (for index passes).
     pub fn get(&self, url: &str) -> Option<Vec<u8>> {
         let bytes = std::fs::read(self.path_for(url)).ok()?;
-        is_jpeg(&bytes).then_some(bytes)
+        is_valid_thumbnail(&bytes).then_some(bytes)
     }
 
     /// Make and store one thumbnail from source bytes.
     pub fn insert(&self, url: &str, source: &[u8]) -> Option<usize> {
         let thumbnail = make_thumbnail(source)?;
         let length = thumbnail.len();
-        write_atomically(&self.path_for(url), &thumbnail);
+        if !write_atomically(&self.path_for(url), &thumbnail) {
+            return None;
+        }
         Some(length)
     }
 
@@ -114,10 +119,8 @@ impl MediaThumbs {
             let Ok(metadata) = entry.metadata() else {
                 continue;
             };
-            if metadata.is_file()
-                && entry.path().extension().and_then(|value| value.to_str())
-                    == Some(THUMB_EXTENSION)
-            {
+            let path = entry.path();
+            if metadata.is_file() && is_thumbnail_file(&path) {
                 stats.entries += 1;
                 stats.bytes = stats.bytes.saturating_add(metadata.len());
             }
@@ -126,9 +129,56 @@ impl MediaThumbs {
     }
 }
 
-/// Whether these bytes are a JPEG (a thumbnail we can serve).
+/// Whether these bytes start with the JPEG magic bytes.
 fn is_jpeg(bytes: &[u8]) -> bool {
     bytes.len() > 4 && bytes.starts_with(&[0xff, 0xd8, 0xff])
+}
+
+/// Whether these bytes are a complete, decodable JPEG thumbnail.
+///
+/// The three magic bytes alone are not enough: a truncated or corrupt file
+/// with that prefix must be regenerated rather than served forever.
+fn is_valid_thumbnail(bytes: &[u8]) -> bool {
+    if !is_jpeg(bytes) {
+        return false;
+    }
+    let Ok(mut reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
+        return false;
+    };
+    if reader.format() != Some(ImageFormat::Jpeg) {
+        return false;
+    }
+    reader.limits(decode_limits());
+    reader.decode().is_ok()
+}
+
+fn is_thumbnail_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    if name.starts_with(".tmp-") {
+        return false;
+    }
+    path.extension().and_then(|value| value.to_str()) == Some(THUMB_EXTENSION)
+}
+
+/// Remove stale temp files left by an interrupted atomic write.
+fn sweep_temp_files(root: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_temp = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .is_some_and(|name| name.starts_with(".tmp-"));
+        if is_temp {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(())
 }
 
 /// Decode a source image and encode a bounded JPEG thumbnail.
@@ -186,10 +236,10 @@ pub fn make_thumbnail(source: &[u8]) -> Option<Vec<u8>> {
 
 /// Write `bytes` to `path` through a temp file and a rename, so a concurrent
 /// reader never sees a half-written thumbnail.
-fn write_atomically(path: &Path, bytes: &[u8]) {
+fn write_atomically(path: &Path, bytes: &[u8]) -> bool {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let Some(parent) = path.parent() else {
-        return;
+        return false;
     };
     let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = parent.join(format!(
@@ -199,11 +249,13 @@ fn write_atomically(path: &Path, bytes: &[u8]) {
     ));
     if std::fs::write(&temp, bytes).is_err() {
         let _ = std::fs::remove_file(&temp);
-        return;
+        return false;
     }
     if std::fs::rename(&temp, path).is_err() {
         let _ = std::fs::remove_file(&temp);
+        return false;
     }
+    true
 }
 
 #[cfg(test)]
@@ -271,5 +323,62 @@ mod tests {
         let second = thumbs.ensure(url, b"garbage now").unwrap();
         assert_eq!(first, second, "the stored file wins over new source bytes");
         assert_eq!(thumbs.stats().entries, 1);
+    }
+
+    #[test]
+    fn truncated_jpeg_with_magic_prefix_is_rejected_and_rebuilt() {
+        let scratch = ScratchDir::new("thumbs-truncated");
+        let thumbs = MediaThumbs::open(scratch.path()).unwrap();
+        let url = "https://pbs.twimg.com/media/truncated.jpg";
+        let source = png(800, 600, [30, 160, 90]);
+        let good = make_thumbnail(&source).expect("thumbnail");
+        let path = thumbs.path_for(url);
+        let mut truncated = good.clone();
+        truncated.truncate(24);
+        assert!(truncated.starts_with(&[0xff, 0xd8, 0xff]));
+        std::fs::write(&path, &truncated).expect("write truncated thumbnail");
+        assert_eq!(
+            thumbs.get(url),
+            None,
+            "magic bytes alone are not a valid thumbnail"
+        );
+        let rebuilt = thumbs.ensure(url, &source).expect("rebuild thumbnail");
+        assert_ne!(rebuilt, truncated);
+        assert!(image::load_from_memory(&rebuilt).is_ok());
+        assert_eq!(std::fs::read(&path).expect("rebuilt file"), rebuilt);
+    }
+
+    #[test]
+    fn open_sweeps_stale_temps_and_stats_ignore_temp_files() {
+        let scratch = ScratchDir::new("thumbs-temp");
+        let dir = scratch.path();
+        let good = make_thumbnail(&png(40, 20, [10, 90, 200])).expect("thumbnail");
+        let stale = dir.join(".tmp-123-0.jpg");
+        std::fs::write(&stale, &good).expect("stale temp");
+        let thumbs = MediaThumbs::open(dir).unwrap();
+        assert!(!stale.exists(), "stale temp must be swept on open");
+
+        std::fs::write(dir.join(".tmp-456-0.jpg"), &good).expect("live temp name");
+        thumbs
+            .insert(
+                "https://pbs.twimg.com/media/temp-stats.jpg",
+                &png(40, 20, [1, 2, 3]),
+            )
+            .expect("insert");
+        let stats = thumbs.stats();
+        assert_eq!(stats.entries, 1, "temp names must not be counted");
+        assert!(stats.bytes > 0);
+    }
+
+    #[test]
+    fn write_failures_are_reported_by_insert_and_ensure() {
+        let scratch = ScratchDir::new("thumbs-write-failure");
+        let thumbs = MediaThumbs::open(scratch.path()).unwrap();
+        let url = "https://pbs.twimg.com/media/blocked.jpg";
+        let source = png(40, 20, [10, 90, 200]);
+        // Make the destination path a directory so the atomic rename fails.
+        std::fs::create_dir(thumbs.path_for(url)).expect("blocking directory");
+        assert!(thumbs.insert(url, &source).is_none());
+        assert!(thumbs.ensure(url, &source).is_none());
     }
 }

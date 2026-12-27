@@ -69,9 +69,10 @@ The tarball contains `eterea`, `eterea-launcher`, non-GPU runtime libraries in
 `lib/`, a desktop entry and hicolor icons in `share/`, plus `PROVENANCE.md` and
 `SHA256SUMS`. It requires x86_64 Linux with glibc 2.39 or newer and the host's
 Vulkan/GL drivers; glibc and the GPU stack are deliberately not bundled. It is
-not signed. Run `./eterea` (or `./eterea-launcher` on a distribution whose loader
-path differs) from the unpacked directory; the launcher is also what the desktop
-entry uses. Video playback needs `ffmpeg` and `ffplay` on `PATH`.
+not signed. Run `./eterea` from the unpacked directory. `./eterea-launcher` is
+an optional wrapper that locates a host dynamic loader for distributions whose
+loader path differs; the desktop entry runs `eterea` directly
+(`Exec=eterea %U`). Video playback needs `ffmpeg` and `ffplay` on `PATH`.
 
 ### From source
 

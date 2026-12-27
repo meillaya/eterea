@@ -12,6 +12,10 @@
 //! tamper-evident. A corrupt, truncated or mismatched entry is discarded on
 //! read instead of being served.
 //!
+//! Writes go through a `.tmp-*` file in the owned directory and an atomic
+//! rename. Leftover temp files from a crash are swept on open and are never
+//! counted in occupancy.
+//!
 //! The cache never stores more than [`DiskCacheConfig::max_bytes`] in total.
 //! When an insert would exceed the cap, the oldest modified entries are
 //! removed first. Entries larger than the cap are not cached.
@@ -172,6 +176,7 @@ impl DiskCache {
             ));
         }
         std::fs::create_dir_all(&root)?;
+        sweep_temp_files(&root)?;
         let mut total_bytes = 0_u64;
         let mut entries = 0_usize;
         for file in scan_entries(&root)? {
@@ -335,6 +340,18 @@ impl DiskCache {
     }
 
     /// Remove one entry by key, recomputing occupancy from the directory once.
+    /// Remove one entry by key, returning whether a file was removed.
+    ///
+    /// Used by the durable vault and by callers that detect a payload is no
+    /// longer usable (for example a later decode failure) and want the next
+    /// request to refetch it.
+    pub fn remove(&self, key: &CacheKey) -> bool {
+        let path = self.entry_path(key);
+        let existed = path.is_file();
+        self.remove_entry(&path, 0);
+        existed && !path.exists()
+    }
+
     pub(crate) fn remove_key(&self, key: &CacheKey) -> bool {
         self.remove_entry(&self.entry_path(key), 0);
         !self.entry_path(key).exists()
@@ -473,6 +490,7 @@ fn scan_entries(root: &Path) -> std::io::Result<Vec<CacheEntryFile>> {
             Err(_) => continue,
         };
         if !metadata.is_file()
+            || is_temp_name(&path)
             || path.extension().and_then(|value| value.to_str()) != Some(ENTRY_EXTENSION)
         {
             continue;
@@ -484,6 +502,25 @@ fn scan_entries(root: &Path) -> std::io::Result<Vec<CacheEntryFile>> {
         });
     }
     Ok(files)
+}
+
+/// Whether a file name belongs to an in-progress atomic write.
+fn is_temp_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|value| value.to_str())
+        .is_some_and(|name| name.starts_with(".tmp-"))
+}
+
+/// Remove stale temp files left by an interrupted atomic write.
+fn sweep_temp_files(root: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() && is_temp_name(&path) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(())
 }
 
 fn write_atomically(root: &Path, destination: &Path, bytes: &[u8]) -> bool {
@@ -730,5 +767,37 @@ mod tests {
         assert_eq!(cache.entry_count(), 1);
         assert!(cache.byte_len() <= cache.max_bytes());
         assert!(cache.byte_len() > 0);
+    }
+
+    #[test]
+    fn open_sweeps_stale_temps_and_stats_ignore_them() {
+        let scratch = ScratchDir::new("cache-temp-sweep");
+        let media_dir = scratch.path().join("media");
+        std::fs::create_dir_all(&media_dir).expect("media dir");
+        let stale = media_dir.join(".tmp-123-0-deadbeef");
+        std::fs::write(&stale, b"stale temp bytes").expect("stale temp");
+        let cache =
+            DiskCache::open(DiskCacheConfig::new(scratch.path()).with_max_bytes(1024 * 1024))
+                .expect("open cache");
+        assert!(!stale.exists(), "stale temp must be swept on open");
+
+        let fresh_temp = media_dir.join(".tmp-456-0-deadbeef");
+        std::fs::write(&fresh_temp, b"temp bytes").expect("fresh temp");
+        assert!(cache.insert(&key("kept"), b"bytes"));
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 1, "temp names must not be counted");
+        assert_eq!(stats.bytes, HEADER_LEN as u64 + 5);
+    }
+
+    #[test]
+    fn remove_drops_one_entry() {
+        let scratch = ScratchDir::new("cache-remove");
+        let cache = cache(&scratch, 1024 * 1024);
+        let key = key("remove-me");
+        assert!(cache.insert(&key, b"bytes"));
+        assert!(cache.remove(&key));
+        assert!(!cache.remove(&key));
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(cache.byte_len(), 0);
     }
 }

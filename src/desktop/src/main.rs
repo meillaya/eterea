@@ -21,8 +21,23 @@ fn main() {
     let options = window_options();
     rune::App::new(app::spec())
         .window_options(options)
-        .on_close(app::persist_window_on_close)
+        .on_close(close_hook)
         .run();
+    // The close hook normally joins the store. If a tooling/headless path
+    // bypasses it, still drain and join every live store before `main` exits.
+    eterea_app::close_all_stores();
+}
+
+/// Persist the window, then drain already-queued store work and join the actor
+/// thread before the process exits.
+///
+/// Queued writes (an import, a delete, a bulk edit) would otherwise be lost
+/// when `main` returns and kills the detached store thread. `State.store` is
+/// private to the shell module, so the app crate keeps a weak registry of live
+/// stores for this process-wide hook.
+fn close_hook(state: &mut app::State, tx: &mut rune::Tx) {
+    app::persist_window_on_close(state, tx);
+    eterea_app::close_all_stores();
 }
 
 /// Refuse a second window on the same archive/profile.
