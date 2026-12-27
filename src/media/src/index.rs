@@ -5,6 +5,7 @@
 //! palette/embedding code. Nothing here writes to SQLite or a cache.
 
 use crate::http::HttpClient;
+use crate::image_decode::{decode_limits, output_fits_budget};
 use crate::url::is_allowed_media_url;
 use crate::MediaError;
 use eterea_logic::palette::{analyse, MediaPalette, MAX_PALETTE_COLORS};
@@ -97,6 +98,8 @@ pub fn decode_rgb_square(bytes: &[u8], side: u32) -> Result<Vec<f32>, MediaError
     if side == 0 {
         return Err(MediaError::InvalidConfig);
     }
+    // Three f32 channels per output pixel.
+    ensure_output_budget(side, side, 12)?;
     let image = decode(bytes)?;
     let resized = image.resize_exact(side, side, FilterType::CatmullRom);
     let rgb = resized.to_rgb8();
@@ -117,6 +120,8 @@ pub fn decode_rgb_center_square(bytes: &[u8], side: u32) -> Result<Vec<f32>, Med
     if side == 0 {
         return Err(MediaError::InvalidConfig);
     }
+    // Three f32 channels per output pixel.
+    ensure_output_budget(side, side, 12)?;
     let image = decode(bytes)?;
     let (width, height) = (image.width(), image.height());
     if width == 0 || height == 0 {
@@ -126,6 +131,9 @@ pub fn decode_rgb_center_square(bytes: &[u8], side: u32) -> Result<Vec<f32>, Med
     let scale = f64::from(side) / f64::from(width.min(height));
     let scaled_w = ((f64::from(width) * scale).round() as u32).max(side);
     let scaled_h = ((f64::from(height) * scale).round() as u32).max(side);
+    if !output_fits_budget(scaled_w, scaled_h, 4) {
+        return Err(MediaError::DecodeFailed);
+    }
     // A cheap thumbnail to twice the target keeps the expensive filter small.
     let preview = image.thumbnail(scaled_w.min(side * 4), scaled_h.min(side * 4));
     let resized = preview.resize_exact(scaled_w, scaled_h, FilterType::Triangle);
@@ -144,15 +152,25 @@ fn decode(bytes: &[u8]) -> Result<DynamicImage, MediaError> {
     if bytes.is_empty() {
         return Err(MediaError::EmptyResponse);
     }
-    let reader = ImageReader::new(Cursor::new(bytes))
+    let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| MediaError::DecodeFailed)?;
+    reader.limits(decode_limits());
     reader.decode().map_err(|_| MediaError::DecodeFailed)
+}
+
+fn ensure_output_budget(width: u32, height: u32, bytes_per_pixel: u64) -> Result<(), MediaError> {
+    if output_fits_budget(width, height, bytes_per_pixel) {
+        Ok(())
+    } else {
+        Err(MediaError::InvalidConfig)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{analyse_image_bytes, decode_rgb_square};
+    use crate::MediaError;
     use image::{ImageFormat, RgbImage};
     use std::io::Cursor;
 
@@ -193,5 +211,33 @@ mod tests {
         assert!(analyse_image_bytes(&[]).is_err());
         assert!(analyse_image_bytes(b"not an image").is_err());
         assert!(decode_rgb_square(b"nope", 4).is_err());
+    }
+
+    #[test]
+    fn oversized_dimensions_are_rejected_by_the_shared_decode_limits() {
+        let wide = crate::test_support::png_bytes(
+            crate::image_decode::MAX_DECODE_EDGE + 1,
+            1,
+            [200, 40, 40, 255],
+        );
+        assert_eq!(
+            super::analyse_image(&wide).err(),
+            Some(MediaError::DecodeFailed)
+        );
+        assert!(decode_rgb_square(&wide, 8).is_err());
+        assert!(super::decode_rgb_center_square(&wide, 8).is_err());
+    }
+
+    #[test]
+    fn oversized_output_is_rejected_before_allocating() {
+        let source = red_png();
+        assert_eq!(
+            decode_rgb_square(&source, 100_000),
+            Err(MediaError::InvalidConfig)
+        );
+        assert_eq!(
+            super::decode_rgb_center_square(&source, 100_000),
+            Err(MediaError::InvalidConfig)
+        );
     }
 }

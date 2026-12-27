@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import re
+import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Final
 
 from scripts.validate_github_workflows_commands import commands_from_step, commands_from_steps
@@ -18,6 +20,10 @@ GH_TOKEN_RE: Final = re.compile(r"^GH_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}\s*$
 COMMENT_RE: Final = re.compile(r"(?<!\S)#.*$")
 YAML_KEY_RE: Final = re.compile(r"^(?P<indent> *)(?P<key>[A-Za-z0-9_-]+|'[^']+'|\"[^\"]+\"):(?P<value>.*)$")
 CI_COMMANDS: Final = (("real devenv install command", "nix profile add nixpkgs#devenv"), ("real cargo fmt command", "devenv shell -- cargo fmt --all -- --check"), ("real cargo clippy command", "devenv shell -- cargo clippy --workspace --all-targets -- -D warnings"), ("real cargo test command", "devenv shell -- cargo test --workspace"), ("real Rune release build command", "devenv shell -- cargo build -p eterea-desktop --release"), ("real performance baseline command", "devenv shell -- scripts/perf-baseline.sh"))
+SHELL_VARIABLE_REFERENCE_RE: Final = re.compile(
+    r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)"
+)
+SHELL_ASSIGNMENT_RE: Final = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +154,157 @@ def draft_release_semantic_failures(text: str) -> list[str]:
         failures.append("missing real PROVENANCE.md file write command")
     if not has_real_draft_release_create(steps):
         failures.append("missing real gh release create --draft command with GH_TOKEN env")
+    failures.extend(draft_release_artifact_failures(steps))
     return failures
+
+
+def draft_release_artifact_failures(steps: Sequence[Step]) -> list[str]:
+    create_index = next(
+        (
+            index
+            for index, step in enumerate(steps)
+            if step_has_release_create(step)
+        ),
+        None,
+    )
+    if create_index is None:
+        return []
+
+    produced = release_artifact_producers(steps[:create_index])
+    failures: list[str] = []
+    upload_patterns = upload_artifact_path_patterns(steps)
+    if not upload_patterns:
+        failures.append("missing upload-artifact path patterns")
+    for pattern in upload_patterns:
+        if not any(artifact_path_matches(candidate, pattern) for candidate in produced):
+            failures.append(f"upload-artifact path has no producing step: {pattern}")
+    for asset in release_create_asset_tokens(steps[create_index]):
+        if not any(artifact_path_matches(candidate, asset) for candidate in produced):
+            failures.append(f"gh release create asset has no producing step: {asset}")
+    return failures
+
+
+def upload_artifact_path_patterns(steps: Sequence[Step]) -> list[str]:
+    for step in steps:
+        if not any(line.strip() == f"uses: {UPLOAD_ARTIFACT_ACTION}" for line in step.lines):
+            continue
+        patterns: list[str] = []
+        in_path = False
+        for line in mapping_block(step.lines, "with"):
+            if in_path:
+                if YAML_KEY_RE.match(line) is not None:
+                    break
+                patterns.append(strip_yaml_scalar_quotes(line))
+                continue
+            key, separator, value = line.partition(":")
+            if separator and key.strip() == "path":
+                raw_value = value.strip()
+                if raw_value in ("|", ">"):
+                    in_path = True
+                elif raw_value:
+                    patterns.append(strip_yaml_scalar_quotes(raw_value))
+        return patterns
+    return []
+
+
+def step_has_release_create(step: Step) -> bool:
+    return any(
+        shell_tokens(command)[:3] == ["gh", "release", "create"]
+        for command in commands_from_step(step.lines)
+    )
+
+
+def release_create_asset_tokens(step: Step) -> list[str]:
+    for command in commands_from_step(step.lines):
+        tokens = shell_tokens(command)
+        if len(tokens) < 4 or tokens[:3] != ["gh", "release", "create"]:
+            continue
+        assets: list[str] = []
+        reference_seen = False
+        for token in tokens[3:]:
+            if token.startswith("-"):
+                break
+            if not reference_seen:
+                reference_seen = True
+                continue
+            assets.append(token)
+        if assets:
+            return assets
+    return []
+
+
+def release_artifact_producers(steps: Sequence[Step]) -> list[str]:
+    variables: dict[str, str] = {}
+    produced: list[str] = []
+    for step in steps:
+        for command in commands_from_step(step.lines):
+            stripped = command.strip()
+            assignment = SHELL_ASSIGNMENT_RE.match(stripped)
+            if assignment is not None:
+                variables[assignment.group(1)] = strip_yaml_scalar_quotes(
+                    expand_shell_variables(assignment.group(2), variables)
+                )
+                continue
+            produced.extend(produced_paths_from_command(expand_shell_variables(stripped, variables)))
+    return produced
+
+
+def produced_paths_from_command(command: str) -> list[str]:
+    text = command.strip()
+    base_directory = ""
+    if text.startswith("(") and text.endswith(")"):
+        text = text[1:-1].strip()
+    if "&&" in text:
+        head, tail = text.split("&&", 1)
+        head_tokens = shell_tokens(head.strip())
+        if len(head_tokens) >= 2 and head_tokens[0] == "cd":
+            base_directory = head_tokens[1]
+            text = tail.strip()
+    tokens = shell_tokens(text)
+    if not tokens:
+        return []
+    produced: list[str] = []
+    if tokens[0] == "cp" and len(tokens) >= 3:
+        sources = [token for token in tokens[1:-1] if not token.startswith("-")]
+        destination = tokens[-1]
+        if destination.endswith("/"):
+            produced.extend(
+                join_shell_path(base_directory, f"{destination}{PurePosixPath(source).name}")
+                for source in sources
+                if not source.startswith("-")
+            )
+        else:
+            produced.append(join_shell_path(base_directory, destination))
+    elif ">" in tokens:
+        redirect_index = tokens.index(">")
+        if redirect_index + 1 < len(tokens):
+            produced.append(join_shell_path(base_directory, tokens[redirect_index + 1]))
+    return produced
+
+
+def expand_shell_variables(text: str, variables: dict[str, str]) -> str:
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(2)
+        return variables.get(name, match.group(0))
+
+    return SHELL_VARIABLE_REFERENCE_RE.sub(replace, text)
+
+
+def join_shell_path(base_directory: str, path: str) -> str:
+    if not base_directory or path.startswith("/"):
+        return path
+    return f"{base_directory.rstrip('/')}/{path}"
+
+
+def artifact_path_matches(candidate: str, pattern: str) -> bool:
+    return PurePosixPath(candidate).match(pattern)
+
+
+def shell_tokens(command: str) -> list[str]:
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
 
 
 def release_steps(text: str) -> list[Step]:

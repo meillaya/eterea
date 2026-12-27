@@ -32,7 +32,7 @@ use std::net::IpAddr;
 /// ```
 pub fn is_allowed_media_url(url: &str) -> bool {
     // The shared predicate is always consulted first: it is the project-wide
-    // definition of a safe HTTPS URL and the proof target in verification/.
+    // definition of a safe HTTPS URL.
     if !eterea_logic::is_safe_https_url(url) {
         return false;
     }

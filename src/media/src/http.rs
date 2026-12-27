@@ -3,9 +3,12 @@
 //! The client is deliberately small: a shared `ureq` agent with rustls, no
 //! cookie jar (the dependency is compiled without the `cookies` feature), no
 //! `Referer` header (ureq never adds one and this crate sets none), no
-//! authorization or cookie headers, a stable user agent, one timeout, and
-//! manual redirect handling. Every URL, including every redirect target,
-//! passes [`crate::is_allowed_media_url`] before a socket is opened.
+//! authorization or cookie headers, a stable per-I/O timeout, and manual
+//! redirect handling. Every URL, including every redirect target, passes
+//! [`crate::is_allowed_media_url`] before a socket is opened. There is no
+//! whole-exchange deadline: a slow but live body is bounded by the caller's
+//! wall-clock budget and byte cap, while `timeout` bounds each connect, header
+//! wait and individual body read.
 //!
 //! Before any body byte is read, the response `Content-Type` is checked with
 //! the same media policy the rest of the crate documents: image fetches accept
@@ -57,8 +60,8 @@ pub(crate) fn video_mime_allowed(content_type: Option<&str>) -> bool {
 
 /// Return `true` when the image response's `Content-Type` may be decoded.
 ///
-/// This is the runtime half of `INV-MED-09`: the image allowlist is enforced
-/// before any body byte is read. Two generic labels are also accepted —
+/// The image allowlist is enforced before any body byte is read. Two generic
+/// labels are also accepted —
 /// `application/octet-stream` and `binary/octet-stream` — because some avatar
 /// mirrors and CDNs serve JPEG/PNG bodies that way; the decoder remains the
 /// final validator, so a wrong body fails as a typed decode failure rather
@@ -90,11 +93,23 @@ pub(crate) struct HttpClient {
 }
 
 impl HttpClient {
-    /// Build the client. `timeout` bounds each HTTP exchange; the caller is
-    /// responsible for providing a non-zero duration.
+    /// Build the client.
+    ///
+    /// `timeout` bounds connection setup, the response-header wait and each
+    /// individual read (a stalled body times out), not the total body duration.
+    /// The caller is responsible for providing a non-zero duration and for its
+    /// own total-time budget.
     pub(crate) fn new(timeout: Duration) -> Self {
         let config = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
+            // A whole-exchange budget would cap every video body at one
+            // constant (the old 20 s cap) no matter how large the file is.
+            // Bound each phase instead; body duration is bounded explicitly by
+            // the image deadline and `video_download_budget`.
+            .timeout_global(None)
+            .timeout_connect(Some(timeout))
+            .timeout_resolve(Some(timeout))
+            .timeout_recv_response(Some(timeout))
+            .timeout_per_read(Some(timeout))
             .https_only(true)
             // Redirects are followed manually so every hop can be validated.
             .max_redirects(0)
@@ -121,7 +136,8 @@ impl HttpClient {
         cancel: &AtomicBool,
         max_bytes: usize,
     ) -> Result<Vec<u8>, MediaError> {
-        let response = self.open(url, Some(cancel), None)?;
+        let deadline = deadline_after(self.timeout);
+        let response = self.open(url, Some(cancel), None, deadline)?;
         let content_type = response
             .headers()
             .get("content-type")
@@ -143,6 +159,9 @@ impl HttpClient {
         let mut buffer = [0_u8; 16 * 1024];
         loop {
             check_cancelled(Some(cancel))?;
+            if expired(deadline) {
+                return Err(MediaError::Timeout);
+            }
             match reader.read(&mut buffer) {
                 Ok(0) => return Ok(bytes),
                 Ok(read) => {
@@ -161,9 +180,11 @@ impl HttpClient {
     /// The response must be a progressive-video or generic binary type (see
     /// [`video_mime_allowed`]). Cancellation is observed between redirect hops
     /// and between body chunks. The partial file is removed on every failure
-    /// path, including cancellation, a truncated body, or a disallowed
-    /// `Content-Type`. The completed file is flushed to disk before success is
-    /// reported, so a later rename cannot promote unflushed bytes.
+    /// path after the bounded retries, including cancellation, a truncated
+    /// body, or a disallowed `Content-Type`. Each retry resumes from the bytes
+    /// already on disk when the failure was retryable. The completed file is
+    /// flushed to disk before success is reported, so a later rename cannot
+    /// promote unflushed bytes.
     pub(crate) fn download_to_cancellable(
         &self,
         url: &str,
@@ -171,16 +192,43 @@ impl HttpClient {
         max_bytes: u64,
         cancel: Option<&AtomicBool>,
     ) -> Result<u64, MediaError> {
-        self.download_to_cancellable_from(url, destination, max_bytes, cancel, 0)
+        const ATTEMPTS: u32 = 3;
+        let mut attempt = 0_u32;
+        let mut resume_from = 0_u64;
+        loop {
+            attempt += 1;
+            match self.download_to_cancellable_from(
+                url,
+                destination,
+                max_bytes,
+                cancel,
+                resume_from,
+            ) {
+                Ok(written) => return Ok(written),
+                Err(error) if is_retryable(&error) && attempt < ATTEMPTS => {
+                    resume_from = std::fs::metadata(destination)
+                        .map(|metadata| metadata.len())
+                        .unwrap_or(0);
+                    sleep_before_retry(attempt);
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_file(destination);
+                    return Err(error);
+                }
+            }
+        }
     }
 
     /// Download a video body, resuming with an HTTP `Range` request after a
     /// dropped connection instead of restarting from zero.
     ///
-    /// At most three attempts are made. A partial body is kept between attempts
-    /// and the next request asks for the remaining bytes; a server that ignores
-    /// `Range` (answers 200) restarts the file cleanly. The destination is only
-    /// promoted once the declared total length has been written.
+    /// This is one bounded exchange: it does **not** retry. A retryable failure
+    /// ([`MediaError::Connection`] / [`MediaError::Timeout`]) leaves the partial
+    /// file on disk and returns the error so the caller (for example
+    /// [`crate::VideoCache`]) can retry with a larger `resume_from`. A
+    /// non-retryable failure and cancellation remove the partial. A server that
+    /// ignores `Range` (answers 200) restarts the file cleanly. The destination
+    /// is only promoted once the declared total length has been written.
     pub(crate) fn download_to_cancellable_from(
         &self,
         url: &str,
@@ -189,135 +237,120 @@ impl HttpClient {
         cancel: Option<&AtomicBool>,
         mut resume_from: u64,
     ) -> Result<u64, MediaError> {
-        const ATTEMPTS: u32 = 3;
-        let mut attempt = 0_u32;
+        let deadline = deadline_after(video_download_budget(max_bytes));
+        let response = match self.open(
+            url,
+            cancel,
+            (resume_from > 0).then_some(resume_from),
+            deadline,
+        ) {
+            Ok(response) => response,
+            Err(error) => return Err(finish_failed_attempt(destination, error)),
+        };
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok());
+        if !video_mime_allowed(content_type) {
+            return Err(finish_failed_attempt(
+                destination,
+                MediaError::UnsupportedType,
+            ));
+        }
+        // A 200 to a ranged request means the server ignored the range:
+        // start over rather than appending duplicate bytes.
+        if resume_from > 0 && status == 200 {
+            resume_from = 0;
+        }
+        let content_range_total = response
+            .headers()
+            .get("content-range")
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_content_range_total);
+        let part_length = response.body().content_length();
+        let total = if status == 206 {
+            content_range_total.or_else(|| part_length.map(|length| resume_from + length))
+        } else {
+            part_length
+        };
+        if total.is_some_and(|total| total > max_bytes) {
+            return Err(finish_failed_attempt(destination, MediaError::TooLarge));
+        }
+        let mut reader = response
+            .into_body()
+            .into_with_config()
+            .limit(max_bytes.saturating_sub(resume_from).saturating_add(1))
+            .reader();
+        let mut file = Some(if resume_from > 0 {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(destination)
+                .map_err(|_| finish_failed_attempt(destination, MediaError::Io))?
+        } else {
+            std::fs::File::create(destination)
+                .map_err(|_| finish_failed_attempt(destination, MediaError::Io))?
+        });
+        let mut written = resume_from;
+        let mut buffer = [0_u8; 32 * 1024];
         loop {
-            attempt += 1;
-            let response = match self.open(url, cancel, (resume_from > 0).then_some(resume_from)) {
-                Ok(response) => response,
-                Err(error) if is_retryable(&error) && attempt < ATTEMPTS => {
-                    sleep_before_retry(attempt);
-                    continue;
-                }
-                Err(error) => {
-                    let _ = std::fs::remove_file(destination);
-                    return Err(error);
-                }
-            };
-            let status = response.status().as_u16();
-            let content_type = response
-                .headers()
-                .get("content-type")
-                .and_then(|value| value.to_str().ok());
-            if !video_mime_allowed(content_type) {
-                let _ = std::fs::remove_file(destination);
-                return Err(MediaError::UnsupportedType);
+            if let Err(error) = check_cancelled(cancel) {
+                drop(reader);
+                return Err(finish_failed_attempt(destination, error));
             }
-            // A 200 to a ranged request means the server ignored the range:
-            // start over rather than appending duplicate bytes.
-            if resume_from > 0 && status == 200 {
-                resume_from = 0;
-            }
-            let content_range_total = response
-                .headers()
-                .get("content-range")
-                .and_then(|value| value.to_str().ok())
-                .and_then(parse_content_range_total);
-            let part_length = response.body().content_length();
-            let total = if status == 206 {
-                content_range_total.or_else(|| part_length.map(|length| resume_from + length))
-            } else {
-                part_length
-            };
-            if total.is_some_and(|total| total > max_bytes) {
-                let _ = std::fs::remove_file(destination);
-                return Err(MediaError::TooLarge);
-            }
-            let mut reader = response
-                .into_body()
-                .into_with_config()
-                .limit(max_bytes.saturating_sub(resume_from).saturating_add(1))
-                .reader();
-            let mut file = Some(if resume_from > 0 {
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(destination)
-                    .map_err(|_| MediaError::Io)?
-            } else {
-                std::fs::File::create(destination).map_err(|_| MediaError::Io)?
-            });
-            let mut written = resume_from;
-            let mut buffer = [0_u8; 32 * 1024];
-            let retry = loop {
-                if let Err(error) = check_cancelled(cancel) {
-                    drop(reader);
-                    let _ = std::fs::remove_file(destination);
-                    return Err(error);
-                }
-                match reader.read(&mut buffer) {
-                    Ok(0) => break None,
-                    Ok(read) => {
-                        written = written.saturating_add(read as u64);
-                        if written > max_bytes {
-                            let _ = std::fs::remove_file(destination);
-                            return Err(MediaError::TooLarge);
-                        }
-                        if file
-                            .as_mut()
-                            .expect("download file is open")
-                            .write_all(&buffer[..read])
-                            .is_err()
-                        {
-                            let _ = std::fs::remove_file(destination);
-                            return Err(MediaError::Io);
-                        }
-                    }
-                    Err(error) => {
-                        if let Some(open) = file.take() {
-                            let _ = open.sync_all();
-                        }
-                        let mapped = map_body_read_error(error);
-                        if is_retryable(&mapped) && attempt < ATTEMPTS {
-                            break Some((written, mapped));
-                        }
-                        let _ = std::fs::remove_file(destination);
-                        return Err(mapped);
-                    }
-                }
-            };
-            if let Some((partial, _mapped)) = retry {
-                resume_from = partial;
-                sleep_before_retry(attempt);
-                continue;
-            }
-            // A body shorter than the declared total is a cut connection; never
-            // promote a truncated file into the cache (there is no payload
-            // digest to catch it later).
-            if total.is_some_and(|total| written != total) {
+            if expired(deadline) {
+                drop(reader);
                 if let Some(open) = file.take() {
                     let _ = open.sync_all();
                 }
-                if attempt < ATTEMPTS {
-                    resume_from = written;
-                    sleep_before_retry(attempt);
-                    continue;
+                return Err(finish_failed_attempt(destination, MediaError::Timeout));
+            }
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    written = written.saturating_add(read as u64);
+                    if written > max_bytes {
+                        return Err(finish_failed_attempt(destination, MediaError::TooLarge));
+                    }
+                    if file
+                        .as_mut()
+                        .expect("download file is open")
+                        .write_all(&buffer[..read])
+                        .is_err()
+                    {
+                        return Err(finish_failed_attempt(destination, MediaError::Io));
+                    }
                 }
-                let _ = std::fs::remove_file(destination);
-                return Err(MediaError::Connection);
+                Err(error) => {
+                    if let Some(open) = file.take() {
+                        let _ = open.sync_all();
+                    }
+                    return Err(finish_failed_attempt(
+                        destination,
+                        map_body_read_error(error),
+                    ));
+                }
             }
-            let Some(mut open) = file.take() else {
-                let _ = std::fs::remove_file(destination);
-                return Err(MediaError::Io);
-            };
-            if open.flush().is_err() || open.sync_all().is_err() {
-                let _ = std::fs::remove_file(destination);
-                return Err(MediaError::Io);
-            }
-            return Ok(written);
         }
+        // A body shorter than the declared total is a cut connection; never
+        // promote a truncated file into the cache (there is no payload digest
+        // to catch it later). The partial stays for the caller's next attempt.
+        if total.is_some_and(|total| written != total) {
+            if let Some(open) = file.take() {
+                let _ = open.sync_all();
+            }
+            return Err(finish_failed_attempt(destination, MediaError::Connection));
+        }
+        let Some(mut open) = file.take() else {
+            return Err(finish_failed_attempt(destination, MediaError::Io));
+        };
+        if open.flush().is_err() || open.sync_all().is_err() {
+            return Err(finish_failed_attempt(destination, MediaError::Io));
+        }
+        Ok(written)
     }
 
-    /// Execute a GET, following at most    /// Execute a GET, following at most [`MAX_REDIRECTS`] hops.
+    /// Execute a GET, following at most [`MAX_REDIRECTS`] hops.
     ///
     /// Every candidate URL (initial, and each `Location`) must pass the media
     /// policy. Redirects with a relative `Location` are refused because no URL
@@ -327,19 +360,16 @@ impl HttpClient {
         url: &str,
         cancel: Option<&AtomicBool>,
         range_from: Option<u64>,
+        deadline: Option<Instant>,
     ) -> Result<ureq::http::Response<ureq::Body>, MediaError> {
         if !is_allowed_media_url(url) {
             return Err(MediaError::UnsafeUrl);
         }
-        let deadline = Instant::now().checked_add(self.timeout);
         let mut current = url.to_owned();
         let mut hops = 0_usize;
         loop {
             check_cancelled(cancel)?;
-            if deadline
-                .map(|deadline| Instant::now() >= deadline)
-                .unwrap_or(false)
-            {
+            if expired(deadline) {
                 return Err(MediaError::Timeout);
             }
             if !is_allowed_media_url(&current) {
@@ -378,12 +408,50 @@ impl HttpClient {
     }
 }
 
+/// Whether a failed exchange may keep its partial bytes for a later resume.
 fn is_retryable(error: &MediaError) -> bool {
     matches!(error, MediaError::Connection | MediaError::Timeout)
 }
 
+/// Apply the partial-file cleanup policy for one failed video exchange.
+///
+/// Retryable failures leave the file for the resuming caller; every other
+/// failure (cancellation, a bad content type, an oversized body, local I/O) is
+/// terminal and removes it.
+pub(crate) fn finish_failed_attempt(destination: &Path, error: MediaError) -> MediaError {
+    if !is_retryable(&error) {
+        let _ = std::fs::remove_file(destination);
+    }
+    error
+}
+
 fn sleep_before_retry(attempt: u32) {
     std::thread::sleep(Duration::from_millis(250 * u64::from(attempt)));
+}
+
+/// Minimum sustained throughput assumed when sizing a video attempt's deadline.
+const MIN_VIDEO_THROUGHPUT_BYTES_PER_SEC: u64 = 128 * 1024;
+
+/// Floor for a video exchange's wall-clock budget.
+const MIN_VIDEO_DOWNLOAD_BUDGET: Duration = Duration::from_secs(60);
+
+/// Wall-clock ceiling for one video exchange attempt.
+///
+/// A slow link still gets a budget proportional to the caller's byte cap
+/// (assuming at least 128 KiB/s), instead of the old fixed 20 s cap that made
+/// a large video impossible to fetch.
+pub(crate) fn video_download_budget(max_bytes: u64) -> Duration {
+    MIN_VIDEO_DOWNLOAD_BUDGET.saturating_add(Duration::from_secs(
+        max_bytes / MIN_VIDEO_THROUGHPUT_BYTES_PER_SEC,
+    ))
+}
+
+fn deadline_after(duration: Duration) -> Option<Instant> {
+    Instant::now().checked_add(duration)
+}
+
+fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 /// Total resource length from a `Content-Range: bytes a-b/total` header.
@@ -422,9 +490,10 @@ fn map_body_read_error(error: std::io::Error) -> MediaError {
 #[cfg(test)]
 mod tests {
     use super::{
-        image_content_type_allowed, map_body_read_error, map_transport_error, video_mime_allowed,
-        HttpClient,
+        finish_failed_attempt, image_content_type_allowed, map_body_read_error,
+        map_transport_error, video_download_budget, video_mime_allowed, HttpClient,
     };
+    use crate::test_support::ScratchDir;
     use crate::MediaError;
     use std::time::Duration;
 
@@ -534,6 +603,46 @@ mod tests {
     fn network_io_errors_map_to_connection() {
         let io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
         assert_eq!(map_body_read_error(io), MediaError::Connection);
+    }
+
+    #[test]
+    fn retryable_failures_keep_the_partial_for_resume() {
+        let scratch = ScratchDir::new("http-partial-policy");
+        let destination = scratch.path().join("partial.mp4");
+        for error in [MediaError::Connection, MediaError::Timeout] {
+            std::fs::write(&destination, b"partial bytes").expect("write partial");
+            assert_eq!(finish_failed_attempt(&destination, error), error);
+            assert!(
+                destination.is_file(),
+                "retryable {error:?} must preserve the partial file"
+            );
+        }
+        for error in [
+            MediaError::Cancelled,
+            MediaError::UnsupportedType,
+            MediaError::TooLarge,
+            MediaError::Io,
+            MediaError::HttpStatus(404),
+        ] {
+            std::fs::write(&destination, b"partial bytes").expect("write partial");
+            assert_eq!(finish_failed_attempt(&destination, error), error);
+            assert!(
+                !destination.exists(),
+                "terminal {error:?} must remove the partial file"
+            );
+        }
+    }
+
+    #[test]
+    fn video_budget_scales_beyond_the_stall_timeout() {
+        let small = video_download_budget(1024);
+        let default_cap = video_download_budget(crate::video::DEFAULT_VIDEO_BYTES);
+        assert!(small >= Duration::from_secs(60));
+        assert!(small > crate::HTTP_TIMEOUT);
+        assert!(
+            default_cap > Duration::from_secs(30 * 60),
+            "the 512 MiB default cap must allow a slow link to finish: {default_cap:?}"
+        );
     }
 }
 

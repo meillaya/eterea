@@ -14,10 +14,29 @@ mod query;
 mod saved_searches;
 #[cfg(feature = "semantic")]
 mod semantic;
+mod semantic_fusion;
 mod suggestions;
 
 #[cfg(test)]
 mod tests;
+
+/// A private hard link (or copy) of the chosen restore source, kept outside
+/// the retention pool and removed when it goes out of scope.
+struct StagedRestoreSource {
+    path: PathBuf,
+}
+
+impl StagedRestoreSource {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagedRestoreSource {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 pub struct AppServices {
     db: Database,
@@ -114,9 +133,73 @@ impl AppServices {
     }
 
     /// Replace the live archive with a validated backup copy.
+    ///
+    /// The current archive is snapshotted first, so a failed or mis-picked
+    /// restore cannot lose what is live now. Taking that snapshot prunes the
+    /// oldest copy in the backups directory, so when the chosen source lives
+    /// there and the directory is full, restore from a staged link/copy of it:
+    /// the safety snapshot must not delete the backup being restored.
     pub fn restore_backup(&mut self, path: &Path) -> Result<RestoreSummary> {
-        let summary = self.db.restore_from(path)?;
+        let staged = self.stage_restore_source(path)?;
+        if self.db_path.is_some() {
+            self.backup_now()
+                .context("failed to snapshot the current archive before restoring")?;
+        }
+        let source = staged
+            .as_ref()
+            .map(StagedRestoreSource::path)
+            .unwrap_or(path);
+        let mut summary = self.db.restore_from(source)?;
+        summary.path = path.display().to_string();
         Ok(summary)
+    }
+
+    /// Stage the chosen restore source when the pre-restore snapshot's
+    /// retention pass could prune it from the backups directory.
+    fn stage_restore_source(&self, source: &Path) -> Result<Option<StagedRestoreSource>> {
+        let Some(db_path) = self.db_path.as_deref() else {
+            return Ok(None);
+        };
+        let backup_dir = Database::backup_dir_for(db_path);
+        let managed = match (
+            std::fs::canonicalize(source),
+            std::fs::canonicalize(&backup_dir),
+        ) {
+            (Ok(source_path), Ok(backup_dir)) => source_path.parent() == Some(backup_dir.as_path()),
+            _ => false,
+        };
+        if !managed {
+            return Ok(None);
+        }
+        let existing = Database::list_backups(db_path)
+            .context("failed to inspect backups before restoring")?;
+        if existing.len() < eterea_core::storage::AUTOMATIC_BACKUPS_KEPT {
+            return Ok(None);
+        }
+        let pid = std::process::id();
+        let mut attempt = 0u32;
+        loop {
+            let candidate = backup_dir.join(format!(".restore-source-{pid}-{attempt}.tmp"));
+            if candidate.exists() {
+                attempt += 1;
+                continue;
+            }
+            match std::fs::hard_link(source, &candidate) {
+                Ok(()) => return Ok(Some(StagedRestoreSource { path: candidate })),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    attempt += 1;
+                }
+                Err(_) => {
+                    std::fs::copy(source, &candidate).with_context(|| {
+                        format!(
+                            "failed to stage restore source {} before snapshotting",
+                            source.display()
+                        )
+                    })?;
+                    return Ok(Some(StagedRestoreSource { path: candidate }));
+                }
+            }
+        }
     }
 
     /// Number of recoverable deleted posts.

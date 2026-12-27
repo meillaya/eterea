@@ -25,10 +25,10 @@ use crate::request::ImagePayload;
 /// Twitter/X media tops out at a few thousand pixels; a larger edge means the
 /// header is lying or the payload is unusual, and the encoded fallback gives the
 /// shell its existing full-resolution path instead of risking a huge allocation.
-const MAX_DECODE_EDGE: u32 = 16_384;
+pub(crate) const MAX_DECODE_EDGE: u32 = 16_384;
 
 /// One decode may allocate at most this much (output image included).
-const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Frames beyond this are not counted in an animated fallback estimate.
 ///
@@ -82,6 +82,11 @@ pub(crate) fn decode_for_display(bytes: &[u8], target: Option<u32>) -> DecodeOut
         };
     };
     if facts.width.max(facts.height) <= target {
+        return DecodeOutcome::Encoded {
+            estimated_decoded_bytes: facts.estimate(),
+        };
+    }
+    if !dimensions_within_limits(facts.width, facts.height) {
         return DecodeOutcome::Encoded {
             estimated_decoded_bytes: facts.estimate(),
         };
@@ -153,6 +158,7 @@ enum Format {
     Png,
     Gif,
     WebP,
+    Avif,
 }
 
 impl Format {
@@ -168,6 +174,7 @@ impl Format {
             Self::Png => ImageFormat::Png,
             Self::Gif => ImageFormat::Gif,
             Self::WebP => ImageFormat::WebP,
+            Self::Avif => ImageFormat::Avif,
         }
     }
 }
@@ -201,6 +208,9 @@ fn detect_format(bytes: &[u8]) -> Option<Format> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some(Format::Jpeg);
     }
+    if is_avif_container(bytes) {
+        return Some(Format::Avif);
+    }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some(Format::WebP);
     }
@@ -214,6 +224,7 @@ fn source_dimensions(bytes: &[u8], format: Format) -> Option<(u32, u32)> {
         Format::Png => png_dimensions(bytes),
         Format::Gif => gif_dimensions(bytes),
         Format::WebP => webp_dimensions(bytes),
+        Format::Avif => avif_dimensions(bytes),
     }
 }
 
@@ -346,6 +357,127 @@ fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Whether an ISO-BMFF `ftyp` brand list contains `brand`.
+fn ftyp_has_brand(bytes: &[u8], brand: &[u8; 4]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    if &bytes[8..12] == brand {
+        return true;
+    }
+    let size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let end = size.max(12).min(bytes.len());
+    let mut offset = 16usize;
+    while offset + 4 <= end {
+        if &bytes[offset..offset + 4] == brand {
+            return true;
+        }
+        offset += 4;
+    }
+    false
+}
+
+/// Whether these bytes start an AVIF still (`avif`) or sequence (`avis`).
+fn is_avif_container(bytes: &[u8]) -> bool {
+    ftyp_has_brand(bytes, b"avif") || ftyp_has_brand(bytes, b"avis")
+}
+
+/// Read the AVIF `ispe` pixel dimensions from the `meta`/`iprp`/`ipco` boxes.
+///
+/// The crate's `image` dependency is built without an AVIF decoder, so the
+/// display path cannot resize an AVIF. Sniffing its dimensions still lets the
+/// shell budget the full-size decode it performs itself instead of charging
+/// zero bytes as it did before.
+fn avif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    find_avif_dimensions(bytes, 0, bytes.len(), 0)
+}
+
+fn find_avif_dimensions(
+    bytes: &[u8],
+    mut offset: usize,
+    end: usize,
+    depth: u32,
+) -> Option<(u32, u32)> {
+    if depth > 4 {
+        return None;
+    }
+    let end = end.min(bytes.len());
+    let mut best: Option<(u32, u32)> = None;
+    while offset.saturating_add(8) <= end {
+        let size = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]);
+        let kind = &bytes[offset + 4..offset + 8];
+        let (header_len, box_len) = match size {
+            0 => (8usize, end - offset),
+            1 => {
+                if offset + 16 > end {
+                    break;
+                }
+                let large = u64::from_be_bytes([
+                    bytes[offset + 8],
+                    bytes[offset + 9],
+                    bytes[offset + 10],
+                    bytes[offset + 11],
+                    bytes[offset + 12],
+                    bytes[offset + 13],
+                    bytes[offset + 14],
+                    bytes[offset + 15],
+                ]);
+                let Ok(box_len) = usize::try_from(large) else {
+                    break;
+                };
+                (16usize, box_len)
+            }
+            size => (8usize, size as usize),
+        };
+        if box_len < header_len {
+            break;
+        }
+        let Some(box_end) = offset.checked_add(box_len) else {
+            break;
+        };
+        if box_end > end {
+            break;
+        }
+        let payload = offset + header_len;
+        let child_start = match kind {
+            b"meta" => payload.checked_add(4),
+            b"iprp" | b"ipco" => Some(payload),
+            _ => None,
+        };
+        if let Some(child_start) = child_start {
+            if let Some((width, height)) =
+                find_avif_dimensions(bytes, child_start, box_end, depth + 1)
+            {
+                best = Some(match best {
+                    Some((best_width, best_height)) => {
+                        (best_width.max(width), best_height.max(height))
+                    }
+                    None => (width, height),
+                });
+            }
+        } else if kind == b"ispe" && box_end.saturating_sub(payload) >= 12 {
+            let data = &bytes[payload..box_end];
+            let width = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+            let height = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+            if width > 0 && height > 0 {
+                best = Some(match best {
+                    Some((best_width, best_height)) => {
+                        (best_width.max(width), best_height.max(height))
+                    }
+                    None => (width, height),
+                });
+            }
+        }
+        offset = box_end;
+    }
+    best
+}
+
 /// Detect animation and estimate the frame count from the container header.
 fn animation_state(bytes: &[u8], format: Format) -> (bool, u64) {
     match format {
@@ -353,6 +485,7 @@ fn animation_state(bytes: &[u8], format: Format) -> (bool, u64) {
         Format::Png => png_animation_state(bytes),
         Format::Gif => gif_animation_state(bytes),
         Format::WebP => webp_animation_state(bytes),
+        Format::Avif => (ftyp_has_brand(bytes, b"avis"), 1),
     }
 }
 
@@ -560,21 +693,43 @@ fn scaled_dimensions(width: u32, height: u32, target: u32) -> Option<(u32, u32)>
 /// Returns `None` on any decode error: the caller falls back to the encoded
 /// bytes, so a resize that is unavailable never fails the image.
 fn decode_resized(bytes: &[u8], format: Format, width: u32, height: u32) -> Option<Vec<u8>> {
+    if !output_fits_budget(width, height, 4) {
+        return None;
+    }
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format.image_format());
     reader.limits(decode_limits());
     let decoded = reader.decode().ok()?;
-    let rgba = decoded.to_rgba8();
-    let resized = image::imageops::resize(&rgba, width, height, FilterType::Triangle);
-    Some(resized.into_raw())
+    // Resize in the decoded pixel type first. The full-size buffer is bounded
+    // by `decode_limits`, and converting only the small resized output avoids
+    // a second full-size allocation after the decoder's limits stop applying.
+    let resized = decoded.resize_exact(width, height, FilterType::Triangle);
+    let rgba = resized.into_rgba8();
+    Some(rgba.into_raw())
 }
 
 /// Decode limits that keep one worker resize inside a predictable allocation.
-fn decode_limits() -> image::Limits {
+pub(crate) fn decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_EDGE);
     limits.max_image_height = Some(MAX_DECODE_EDGE);
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
     limits
+}
+
+/// Whether a `width x height` image of `bytes_per_pixel` fits the decode
+/// allocation budget.
+///
+/// Decoder limits bound the source buffer; this bounds the converted or
+/// resized output a caller allocates after decoding.
+pub(crate) fn output_fits_budget(width: u32, height: u32, bytes_per_pixel: u64) -> bool {
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(bytes_per_pixel)
+        <= MAX_DECODE_ALLOC_BYTES
+}
+
+fn dimensions_within_limits(width: u32, height: u32) -> bool {
+    width <= MAX_DECODE_EDGE && height <= MAX_DECODE_EDGE
 }
 
 /// Conservative decoded footprint of one static frame.
@@ -608,7 +763,8 @@ fn u24_le(bytes: &[u8]) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::test_support::{
-        animated_gif_bytes, animated_webp_bytes, apng_bytes, jpeg_bytes, png_bytes, webp_bytes,
+        animated_gif_bytes, animated_webp_bytes, apng_bytes, avif_header, jpeg_bytes, png_bytes,
+        webp_bytes,
     };
 
     fn rgba(outcome: DecodeOutcome) -> (u32, u32, Vec<u8>) {
@@ -753,6 +909,36 @@ mod tests {
         // Corrupt bodies are encoded fallbacks without a usable estimate.
         assert_eq!(estimate(decode_for_display(b"garbage", Some(2))), 0);
         assert_eq!(estimate(decode_for_display(&png[..20], Some(2))), 0);
+    }
+
+    #[test]
+    fn avif_is_sniffed_for_a_dimension_estimate_and_never_resized() {
+        let source = avif_header(1200, 800);
+        let expected = 1200u64 * 800 * 4;
+        // Still no AVIF decoder in the `image` dependency, so the payload
+        // stays encoded, but the budget estimate is no longer zero.
+        assert_eq!(estimate(decode_for_display(&source, Some(512))), expected);
+        assert_eq!(estimate(decode_for_display(&source, None)), expected);
+    }
+
+    #[test]
+    fn oversized_source_stays_encoded_instead_of_decoding() {
+        let source = png_bytes(MAX_DECODE_EDGE + 1, 1, [10, 20, 30, 255]);
+        let outcome = decode_for_display(&source, Some(512));
+        assert!(
+            matches!(outcome, DecodeOutcome::Encoded { .. }),
+            "an oversized source must not be decoded, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn shared_limits_bound_dimensions_allocation_and_output() {
+        let limits = decode_limits();
+        assert_eq!(limits.max_image_width, Some(MAX_DECODE_EDGE));
+        assert_eq!(limits.max_image_height, Some(MAX_DECODE_EDGE));
+        assert_eq!(limits.max_alloc, Some(MAX_DECODE_ALLOC_BYTES));
+        assert!(output_fits_budget(512, 512, 4));
+        assert!(!output_fits_budget(MAX_DECODE_EDGE, MAX_DECODE_EDGE, 4));
     }
 
     #[test]

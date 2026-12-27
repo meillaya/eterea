@@ -53,7 +53,7 @@ result
 /.work/
 /design-demos/
 
-# Verification tools (workspace-local)
+# Local toolchains (workspace-local)
 /.tools/
 
 /dist/

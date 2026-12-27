@@ -36,7 +36,7 @@ pub struct MediaManagerConfig {
     pub event_bound: usize,
     /// Per-response byte cap. Clamped to `1..=`[`MAX_RESPONSE_BYTES`].
     pub max_response_bytes: usize,
-    /// Per-exchange HTTP timeout. A zero duration falls back to [`HTTP_TIMEOUT`].
+    /// Per-I/O HTTP timeout. A zero duration falls back to [`HTTP_TIMEOUT`].
     pub timeout: Duration,
     /// Optional disk cache configuration. `None` disables the cache.
     pub cache: Option<DiskCacheConfig>,

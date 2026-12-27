@@ -76,7 +76,7 @@ struct Status {
     until: f64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Overlay {
     None,
     Palette,
@@ -605,6 +605,25 @@ pub(crate) struct State {
     tag_colors: HashMap<String, String>,
     graph_color_tag: Option<String>,
     pending_focus: Option<String>,
+    /// Bookmark id of the post currently open in Detail, so a feed reload can
+    /// put the reader on the same post instead of clamping an old index.
+    detail_id: Option<String>,
+    /// A detail re-read issued when a feed refresh could not find the open post
+    /// on the new page; the answer updates that row by bookmark id.
+    detail_refresh: Option<(RequestId, String)>,
+    /// The gallery tile's detail read, which opens the detail and lightbox.
+    gallery_detail_request: Option<RequestId>,
+    /// The feed page hidden while a gallery tile's detail is open, restored
+    /// when the reader leaves Detail.
+    feed_backup: Option<FeedBackup>,
+}
+
+/// The feed state a gallery-opened detail temporarily hides.
+struct FeedBackup {
+    posts: Vec<Post>,
+    selected: usize,
+    total: i64,
+    feed_has_more: bool,
 }
 
 impl State {
@@ -795,6 +814,10 @@ impl State {
             tag_colors: HashMap::new(),
             graph_color_tag: None,
             pending_focus: None,
+            detail_id: None,
+            detail_refresh: None,
+            gallery_detail_request: None,
+            feed_backup: None,
         }
     }
 
@@ -1063,10 +1086,14 @@ impl State {
             .map(|tile| tile.media_id);
         self.gallery_open = Some((bookmark_id.clone(), display_url));
         self.pending_views += 1;
-        store.detail(bookmark_id);
+        let request = store.detail(bookmark_id);
+        self.gallery_detail_request = Some(request);
     }
 
     fn request_feed(&mut self, filter: Option<Filter>) {
+        if self.route != Route::Detail {
+            self.feed_backup = None;
+        }
         self.feed_return = None;
         self.feed_restore = None;
         self.filter = filter;
@@ -1137,6 +1164,18 @@ impl State {
     /// navigation stacks.
     fn apply_route(&mut self, route: Route) {
         let previous = self.route;
+        if previous == Route::Detail && route != Route::Detail {
+            self.detail_id = None;
+            restore_feed_backup(self);
+        } else if route != Route::Detail {
+            self.feed_backup = None;
+        }
+        if route != Route::Detail {
+            self.detail_id = None;
+        }
+        if route != self.route && self.trash_confirm_empty {
+            self.trash_confirm_empty = false;
+        }
         if route != Route::Gallery {
             self.gallery_restore = None;
             // The filter bar belongs to the wall; leaving the route closes it
@@ -1202,23 +1241,7 @@ impl State {
                 }
             }
             Route::History => self.request_history(),
-            Route::Settings => {
-                // The screen's counts are refreshed when it opens, not on a
-                // timer, so it never shows a number that has gone stale.
-                if self.stats.is_none() {
-                    if let Some(store) = self.store.as_ref() {
-                        store.stats();
-                        self.pending_views += 1;
-                    }
-                }
-                if self.backup_count.is_none() {
-                    if let Some(store) = self.store.as_ref() {
-                        store.backup_list();
-                        self.pending_views += 1;
-                        self.backup_list_quiet = true;
-                    }
-                }
-            }
+            Route::Settings => self.request_settings_data(),
             Route::Calendar => {
                 if self.calendar_month.is_empty() {
                     self.calendar_month = self
@@ -1309,7 +1332,26 @@ impl State {
             Route::Authors => self.request_authors(0),
             Route::Topics => self.request_topics(0),
             Route::History => self.request_history(),
+            Route::Settings => self.request_settings_data(),
             _ => {}
+        }
+    }
+
+    /// Ask for the Settings screen's archive counts and backup list when they
+    /// are missing. Derived invalidation clears both, so this also runs while
+    /// Settings is already on screen after a mutation.
+    fn request_settings_data(&mut self) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        if self.stats.is_none() {
+            store.stats();
+            self.pending_views += 1;
+        }
+        if self.backup_count.is_none() {
+            store.backup_list();
+            self.pending_views += 1;
+            self.backup_list_quiet = true;
         }
     }
 
@@ -1348,7 +1390,7 @@ impl State {
     /// already updated, so only derived aggregates and the graph are dropped.
     fn archive_edited(&mut self) {
         self.forget_derived(true);
-        if matches!(self.route, Route::Graph | Route::Calendar) {
+        if matches!(self.route, Route::Graph | Route::Calendar | Route::Settings) {
             self.reload_active_route();
         }
     }
@@ -1357,8 +1399,8 @@ impl State {
     /// media rows, and the open post may have new media.
     fn archive_media_changed(&mut self) {
         self.forget_derived(false);
-        if self.route == Route::Gallery {
-            self.request_gallery();
+        if matches!(self.route, Route::Gallery | Route::Settings) {
+            self.reload_active_route();
         }
     }
 
@@ -1529,7 +1571,7 @@ impl State {
             .name("eterea-file-picker".into())
             .spawn(move || {
                 let picked = rfd::FileDialog::new()
-                    .add_filter("Bookmarks", &["csv", "json", "js"])
+                    .add_filter("Bookmarks", &["csv", "json", "js", "zip"])
                     .set_title("import bookmarks exports")
                     .pick_files()
                     .unwrap_or_default();
@@ -1537,17 +1579,36 @@ impl State {
             });
     }
 
-    fn preview_import_paths(&mut self, paths: Vec<PathBuf>) {
-        let paths: Vec<PathBuf> = paths
+    fn preview_import_paths(&mut self, paths: Vec<PathBuf>, now: f64) {
+        let (paths, rejected): (Vec<PathBuf>, Vec<PathBuf>) = paths
             .into_iter()
-            .filter(|path| {
-                path.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        matches!(ext.to_ascii_lowercase().as_str(), "csv" | "json" | "js")
-                    })
-            })
-            .collect();
+            .partition(|path| import_path_supported(path));
+        if let Some(first) = rejected.first() {
+            let name = first
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("that file");
+            let message =
+                format!("{name} is not a supported import: choose CSV, JSON or X archive (.zip)");
+            if paths.is_empty() {
+                self.import_paths.clear();
+                self.import_pending = false;
+                self.import = ImportState::Error {
+                    message: message.clone(),
+                    paths: rejected,
+                };
+                self.set_status(message, now);
+                return;
+            }
+            self.set_status(
+                format!(
+                    "skipped {} unsupported file{}",
+                    rejected.len(),
+                    plural(rejected.len())
+                ),
+                now,
+            );
+        }
         if paths.is_empty() {
             return;
         }
@@ -1567,10 +1628,10 @@ impl State {
         }
     }
 
-    fn drop_import_paths(&mut self, paths: &[PathBuf]) {
+    fn drop_import_paths(&mut self, paths: &[PathBuf], now: f64) {
         stop_video(self);
         self.route = Route::Import;
-        self.preview_import_paths(paths.to_vec());
+        self.preview_import_paths(paths.to_vec(), now);
     }
 
     fn start_import(&mut self) {
@@ -1591,7 +1652,9 @@ impl State {
 
     fn refresh_feed(&mut self) {
         let filter = self.filter.clone();
+        let feed_return = self.feed_return;
         self.request_feed(filter);
+        self.feed_return = feed_return;
     }
 
     fn filtered_commands(&self) -> Vec<(&'static str, CommandItem)> {
@@ -1719,12 +1782,7 @@ impl State {
                 start_availability_check(self, now);
             }
             CommandItem::AddTagFilter => {
-                self.overlay = Overlay::FilterTag;
-                self.filter_tag_buffer = TextEdit::new("");
-                if let Some(store) = self.store.as_ref() {
-                    store.tag_suggestions("", 40);
-                    self.pending_views += 1;
-                }
+                open_tag_filter(self);
             }
             CommandItem::RestoreDeleted => {
                 if let Some(store) = self.store.as_ref() {
@@ -1786,6 +1844,7 @@ fn dismiss_overlay(state: &mut State) {
     state.graph_color_tag = None;
     state.bulk_delete = false;
     state.bulk_tag_remove = false;
+    state.trash_confirm_empty = false;
 }
 
 /// Show `target` as the lightbox image. Opening the lightbox on, or paging it
@@ -1923,7 +1982,20 @@ fn setup(state: &mut State, waker: Waker) {
         .ok();
 }
 
-fn install_store(state: &mut State, store: StoreHandle) {
+/// Extensions the import path accepts; the backend parses each of these
+/// (including the X archive `.zip`) itself.
+fn import_path_supported(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "csv" | "json" | "js" | "zip"
+            )
+        })
+}
+
+fn install_store(state: &mut State, store: StoreHandle, clock: f64) {
     let request = store.feed(BookmarkQuery {
         offset: 0,
         limit: PAGE,
@@ -1942,7 +2014,7 @@ fn install_store(state: &mut State, store: StoreHandle) {
     }
     if let Ok(path) = std::env::var("ETEREA_IMPORT") {
         state.route = Route::Import;
-        state.preview_import_paths(vec![PathBuf::from(path)]);
+        state.preview_import_paths(vec![PathBuf::from(path)], clock);
     }
     if let Ok(value) = std::env::var("ETEREA_SELECTED") {
         if let Ok(index) = value.parse::<usize>() {
@@ -2666,7 +2738,7 @@ fn poll(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
     if let Some(result) = init {
         state.init_rx = None;
         match result {
-            InitResult::Ready(store) => install_store(state, store),
+            InitResult::Ready(store) => install_store(state, store, clock),
             InitResult::Failed(message) => {
                 state.booted = true;
                 state.set_status(message, clock);
@@ -2728,7 +2800,7 @@ fn poll(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
             Ok(paths) => {
                 state.import_picker = None;
                 if !paths.is_empty() {
-                    state.preview_import_paths(paths);
+                    state.preview_import_paths(paths, clock);
                     changed = true;
                 }
             }
@@ -2906,6 +2978,9 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                         state.request_gallery();
                     }
                     let append = page.offset > 0 && !state.posts.is_empty();
+                    if state.route != Route::Detail {
+                        state.feed_backup = None;
+                    }
                     if state.latest_month.is_none() {
                         if let Some(first) = page.items.first() {
                             let month = first.tweeted_at.format("%Y-%m").to_string();
@@ -2918,6 +2993,7 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                             }
                         }
                     }
+                    let mut kept_feed = false;
                     if append {
                         // Append the next page without dropping the posts already
                         // loaded; duplicates are skipped defensively.
@@ -2933,17 +3009,48 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                         drop(known);
                         state.posts.extend(added);
                     } else {
-                        state.posts = page.items.iter().map(Post::from_bookmark).collect();
-                        state.feed_generation = state.feed_generation.wrapping_add(1);
-                        state.visible_feed.set(None);
-                        let selected = std::env::var("ETEREA_SELECTED")
-                            .ok()
-                            .and_then(|value| value.parse::<usize>().ok())
-                            .unwrap_or(state.selected);
-                        state.selected = selected.min(state.posts.len().saturating_sub(1));
+                        let replacement: Vec<Post> =
+                            page.items.iter().map(Post::from_bookmark).collect();
+                        let open_detail = if state.route == Route::Detail {
+                            state.detail_id.clone()
+                        } else {
+                            None
+                        };
+                        if let Some(detail_id) = open_detail {
+                            if let Some(index) = detail_index_in(&replacement, &detail_id) {
+                                state.posts = replacement;
+                                state.selected = index;
+                                state.feed_generation = state.feed_generation.wrapping_add(1);
+                                state.visible_feed.set(None);
+                            } else {
+                                // The refreshed page no longer holds the open
+                                // post: keep the detail's page and bookmark,
+                                // and re-read the row by id so its fields stay
+                                // current without showing another post.
+                                kept_feed = true;
+                                if let Some(store) = state.store.clone() {
+                                    let request = store.detail(detail_id.clone());
+                                    state.detail_refresh = Some((request, detail_id));
+                                    state.pending_views += 1;
+                                }
+                            }
+                        } else {
+                            state.posts = replacement;
+                            state.feed_generation = state.feed_generation.wrapping_add(1);
+                            state.visible_feed.set(None);
+                            let selected = std::env::var("ETEREA_SELECTED")
+                                .ok()
+                                .and_then(|value| value.parse::<usize>().ok())
+                                .unwrap_or(state.selected);
+                            state.selected = selected.min(state.posts.len().saturating_sub(1));
+                        }
                     }
                     state.total = page.total;
-                    state.feed_has_more = page.has_more;
+                    state.feed_has_more = if kept_feed {
+                        (state.posts.len() as i64) < state.total
+                    } else {
+                        page.has_more
+                    };
                     state.selected = state.selected.min(state.posts.len().saturating_sub(1));
                     if !append && matches!(state.route, Route::Feed | Route::Onboarding) {
                         state.route = if state.posts.is_empty() && state.filter.is_none() {
@@ -3292,6 +3399,7 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
         }
         Response::EmptyTrash { result, .. } => {
             state.pending_views = state.pending_views.saturating_sub(1);
+            state.trash_confirm_empty = false;
             let now = clock;
             match result {
                 Ok(0) => state.set_status("trash was already empty", now),
@@ -3484,54 +3592,64 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                 state.set_status(error.message, now);
             }
         },
-        Response::BulkTag { result, .. } => match result {
-            Ok(bulk) => {
-                let now = clock;
-                state.set_status(format!("{} posts tagged", bulk.affected), now);
-                clear_selection(state);
-                state.archive_edited();
-                state.refresh_feed();
-            }
-            Err(error) => {
-                let now = clock;
-                state.set_status(error.message, now);
-            }
-        },
-        Response::BulkDelete { result, .. } => match result {
-            Ok(bulk) => {
-                let now = clock;
-                state.set_status(
-                    format!(
-                        "{} posts deleted, restore last deleted to recover",
-                        bulk.affected
-                    ),
-                    now,
-                );
-                clear_selection(state);
-                leave_detail(state);
-                state.archive_removed();
-                if state.route == Route::Feed {
+        Response::BulkTag { result, .. } => {
+            state.pending_views = state.pending_views.saturating_sub(1);
+            match result {
+                Ok(bulk) => {
+                    let now = clock;
+                    state.set_status(format!("{} posts tagged", bulk.affected), now);
+                    clear_selection(state);
+                    state.archive_edited();
                     state.refresh_feed();
                 }
+                Err(error) => {
+                    let now = clock;
+                    state.set_status(error.message, now);
+                }
             }
-            Err(error) => {
-                let now = clock;
-                state.set_status(error.message, now);
+        }
+        Response::BulkDelete { result, .. } => {
+            state.pending_views = state.pending_views.saturating_sub(1);
+            match result {
+                Ok(bulk) => {
+                    let now = clock;
+                    state.set_status(
+                        format!(
+                            "{} posts deleted, restore last deleted to recover",
+                            bulk.affected
+                        ),
+                        now,
+                    );
+                    clear_selection(state);
+                    leave_detail(state);
+                    state.archive_removed();
+                    if state.route == Route::Feed {
+                        state.refresh_feed();
+                    }
+                }
+                Err(error) => {
+                    let now = clock;
+                    state.set_status(error.message, now);
+                }
             }
-        },
-        Response::BulkSetRead { result, .. } => match result {
-            Ok(bulk) => {
-                let now = clock;
-                state.set_status(format!("{} posts updated", bulk.affected), now);
-                clear_selection(state);
-                state.refresh_feed();
+        }
+        Response::BulkSetRead { result, .. } => {
+            state.pending_views = state.pending_views.saturating_sub(1);
+            match result {
+                Ok(bulk) => {
+                    let now = clock;
+                    state.set_status(format!("{} posts updated", bulk.affected), now);
+                    clear_selection(state);
+                    state.refresh_feed();
+                }
+                Err(error) => {
+                    let now = clock;
+                    state.set_status(error.message, now);
+                }
             }
-            Err(error) => {
-                let now = clock;
-                state.set_status(error.message, now);
-            }
-        },
+        }
         Response::DeleteBookmark { result, .. } => {
+            state.pending_views = state.pending_views.saturating_sub(1);
             let target = state.delete_request.take().map(|(_, id)| id);
             match result {
                 Ok(true) => {
@@ -3689,8 +3807,41 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                 state.archive_added();
             }
         }
-        Response::Detail { result, .. } => {
+        Response::Detail { id, result } => {
+            if let Some((request, wanted)) = state.detail_refresh.clone() {
+                if request == id {
+                    state.detail_refresh = None;
+                    state.pending_views = state.pending_views.saturating_sub(1);
+                    match *result {
+                        Ok(Some(bookmark)) if bookmark.id == wanted => {
+                            if let Some(post) =
+                                state.posts.iter_mut().find(|post| post.id == wanted)
+                            {
+                                let media_page = post.media_page;
+                                let media_loaded = post.media_loaded;
+                                *post = Post::from_bookmark(&bookmark);
+                                post.media_page = media_page;
+                                post.media_loaded = media_loaded;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            let now = clock;
+                            state.set_status(error.message, now);
+                        }
+                    }
+                    return;
+                }
+            }
+            if state.gallery_detail_request != Some(id) {
+                // A superseded detail read; its pending count was reserved
+                // when the request was issued.
+                state.pending_views = state.pending_views.saturating_sub(1);
+                return;
+            }
+            state.gallery_detail_request = None;
             let Some((bookmark_id, display_url)) = state.gallery_open.take() else {
+                state.pending_views = state.pending_views.saturating_sub(1);
                 return;
             };
             state.pending_views = state.pending_views.saturating_sub(1);
@@ -3698,14 +3849,22 @@ fn handle_response(state: &mut State, response: Response, clock: f64) {
                 Ok(Some(bookmark)) if bookmark.id == bookmark_id => {
                     // A tile is a media item, so the post opens with that image
                     // in the lightbox. The feed page in memory is not this
-                    // post's context, so replace it and let Back return to the
-                    // wall.
+                    // post's context, so hide it while Detail shows this row;
+                    // leaving Detail puts the page back.
                     let post = Post::from_bookmark(&bookmark);
                     let media_index = post
                         .media
                         .iter()
                         .position(|item| item.key == model::best_media_url(&display_url))
                         .unwrap_or(0);
+                    if state.feed_backup.is_none() {
+                        state.feed_backup = Some(FeedBackup {
+                            posts: std::mem::take(&mut state.posts),
+                            selected: state.selected,
+                            total: state.total,
+                            feed_has_more: state.feed_has_more,
+                        });
+                    }
                     state.posts = vec![post];
                     state.selected = 0;
                     state.thread.clear();
@@ -3999,12 +4158,18 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 state.thread.clear();
                 state.thread_anchor = None;
                 state.thread_request = None;
-                state.route = Route::Feed;
-                if state.back_stack.last() == Some(&Route::Feed) {
-                    state.back_stack.pop();
+                if state.back_stack.is_empty() {
+                    state.detail_id = None;
+                    restore_feed_backup(state);
+                    state.route = Route::Feed;
+                    let filter = state.filter.clone();
+                    state.request_feed(filter);
+                } else {
+                    // Same path as the mouse back button: a gallery-opened
+                    // detail returns to the wall (restoring the hidden feed
+                    // snapshot), a feed-opened one returns to the loaded page.
+                    navigate_back(state, tx);
                 }
-                state.feed_restore = state.feed_return.take();
-                restore_feed_position(state, tx);
             } else if state.route != Route::Feed {
                 state.open_route(Route::Feed);
             } else if state.filter.is_some() {
@@ -4199,6 +4364,11 @@ fn overlay_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
             Key::Enter => restore_selected_trash(state, tx.clock()),
             Key::Text(t) if t.as_str() == "e" => {
+                // A held key's auto-repeat is still one press: never let it
+                // arm and empty the trash in a single keystroke.
+                if tx.key_repeat() {
+                    return true;
+                }
                 if state.trash_confirm_empty {
                     if let Some(store) = state.store.as_ref() {
                         store.empty_trash();
@@ -4421,6 +4591,8 @@ fn navigate_back(state: &mut State, tx: &mut Tx) {
         state.thread.clear();
         state.thread_anchor = None;
         state.thread_request = None;
+        state.detail_id = None;
+        restore_feed_backup(state);
         state.feed_restore = state.feed_return.take();
         state.route = Route::Feed;
         restore_feed_position(state, tx);
@@ -5241,6 +5413,7 @@ fn apply_bulk_tag(state: &mut State) {
     };
     if let Some(store) = state.store.as_ref() {
         store.bulk_tag(selection, mutation);
+        state.pending_views += 1;
     }
     state.overlay = Overlay::None;
 }
@@ -5261,6 +5434,7 @@ fn bulk_delete(state: &mut State) {
     let selection = current_selection(state);
     if let Some(store) = state.store.as_ref() {
         store.bulk_delete(selection);
+        state.pending_views += 1;
     }
     state.bulk_delete = false;
     state.overlay = Overlay::None;
@@ -5273,6 +5447,7 @@ fn bulk_read(state: &mut State, read: bool) {
     let selection = current_selection(state);
     if let Some(store) = state.store.as_ref() {
         store.bulk_set_read(selection, read);
+        state.pending_views += 1;
     }
 }
 
@@ -5316,6 +5491,26 @@ fn restore_feed_position(state: &mut State, tx: &mut Tx) {
     } else {
         tx.scroll_to_y("feed", returning.scroll);
     }
+}
+
+/// Put the feed page back after a gallery-opened detail is left. The detail
+/// only borrowed the post list to render one bookmark; the reader's feed must
+/// not become a one-post page.
+fn restore_feed_backup(state: &mut State) {
+    let Some(backup) = state.feed_backup.take() else {
+        return;
+    };
+    state.posts = backup.posts;
+    state.selected = backup.selected;
+    state.total = backup.total;
+    state.feed_has_more = backup.feed_has_more;
+    state.feed_generation = state.feed_generation.wrapping_add(1);
+    state.visible_feed.set(None);
+}
+
+/// The index of the open detail's bookmark in a replacement feed page.
+fn detail_index_in(posts: &[Post], detail_id: &str) -> Option<usize> {
+    posts.iter().position(|post| post.id == detail_id)
 }
 
 fn open_trash(state: &mut State) {
@@ -5399,6 +5594,7 @@ fn open_save_search(state: &mut State, now: f64) {
     }
     state.overlay = Overlay::SaveSearch;
     state.saved_search_buffer = TextEdit::new("");
+    state.pending_focus = Some("save-search-input".into());
 }
 
 fn save_search_now(state: &mut State, now: f64) {
@@ -5488,6 +5684,24 @@ fn open_tag_sheet(state: &mut State, tx: &mut Tx) {
         return;
     }
     begin_tag_edit(state, tx);
+}
+
+/// Open the graph's tag search and focus its field.
+fn open_graph_search(state: &mut State) {
+    state.overlay = Overlay::GraphSearch;
+    state.graph_search_buffer = TextEdit::new(state.graph_filter.clone().unwrap_or_default());
+    state.pending_focus = Some("graph-search-input".into());
+}
+
+/// Open the feed's add-tag-filter overlay and focus its field.
+fn open_tag_filter(state: &mut State) {
+    state.overlay = Overlay::FilterTag;
+    state.filter_tag_buffer = TextEdit::new("");
+    state.pending_focus = Some("filter-tag-input".into());
+    if let Some(store) = state.store.as_ref() {
+        store.tag_suggestions("", 40);
+        state.pending_views += 1;
+    }
 }
 
 /// Start renaming one tag in place. The sheet stays open around it.
@@ -5587,6 +5801,8 @@ fn next_unread(state: &mut State) {
     }
     if state.route == Route::Detail {
         stop_video(state);
+        state.detail_id = None;
+        restore_feed_backup(state);
         state.route = Route::Feed;
         if state.back_stack.last() == Some(&Route::Feed) {
             state.back_stack.pop();
@@ -5603,6 +5819,7 @@ fn open_note_editor(state: &mut State) {
     state.note_target = Some(post.id.clone());
     state.note_buffer = TextEdit::new(post.note.clone().unwrap_or_default());
     state.overlay = Overlay::Note;
+    state.pending_focus = Some("note-input".into());
 }
 
 fn save_note(state: &mut State) {
@@ -5627,24 +5844,29 @@ fn open_detail(state: &mut State) {
     if state.posts.get(state.selected).is_none() {
         return;
     }
+    let id = state.posts[state.selected].id.clone();
+    state.detail_id = Some(id.clone());
     state.note_navigation(Route::Detail);
     state.route = Route::Detail;
-    let id = {
+    let newly_read = {
         let Some(post) = state.posts.get_mut(state.selected) else {
             return;
         };
         if post.is_read {
-            return;
+            false
+        } else {
+            post.is_read = true;
+            true
         }
-        post.is_read = true;
-        post.id.clone()
     };
-    state.thread.clear();
-    state.thread_anchor = Some(id.clone());
-    if let Some(store) = state.store.as_ref() {
-        store.set_read(id.clone(), true);
-        state.thread_request = Some(store.thread(id));
-        state.pending_views += 1;
+    if newly_read {
+        state.thread.clear();
+        state.thread_anchor = Some(id.clone());
+        if let Some(store) = state.store.as_ref() {
+            store.set_read(id.clone(), true);
+            state.thread_request = Some(store.thread(id));
+            state.pending_views += 1;
+        }
     }
 }
 
@@ -5795,6 +6017,7 @@ fn confirm_delete(state: &mut State) {
     if let Some(store) = state.store.as_ref() {
         let request = store.delete_bookmark(id.clone());
         state.delete_request = Some((request, id));
+        state.pending_views += 1;
     }
     state.overlay = Overlay::None;
 }
@@ -5942,10 +6165,10 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             PointerButton::Forward => navigate_forward(state, tx),
             _ => {}
         })
-        .on_drop_files(|state: &mut State, files: &[PathBuf], _tx: &mut Tx| {
-            state.drop_import_paths(files);
+        .on_drop_files(|state: &mut State, files: &[PathBuf], tx: &mut Tx| {
+            state.drop_import_paths(files, tx.clock());
         })
-        .accepts_extensions(&["csv", "json", "js"])
+        .accepts_extensions(&["csv", "json", "js", "zip"])
         .on_drop_hover(|state: &mut State, over: bool, _tx: &mut Tx| {
             state.import_drop = over;
         })
@@ -7905,9 +8128,7 @@ fn graph_key(state: &mut State, event: &KeyEvent) -> Option<bool> {
             Some(true)
         }
         Key::Text(t) if t.as_str() == "/" => {
-            state.overlay = Overlay::GraphSearch;
-            state.graph_search_buffer =
-                TextEdit::new(state.graph_filter.clone().unwrap_or_default());
+            open_graph_search(state);
             Some(true)
         }
         Key::Text(t) if t.as_str() == "c" => {
@@ -8817,6 +9038,7 @@ fn overlay_view(state: &State, p: Palette) -> El {
                         .color(p.ink)
                         .placeholder("tag name", p.muted)
                         .single_line()
+                        .on_input_key(on_input_escape)
                         .on_edit(|state: &mut State| &mut state.graph_search_buffer),
                 )
                 .child(
@@ -9057,6 +9279,7 @@ fn overlay_view(state: &State, p: Palette) -> El {
                         .color(p.ink)
                         .placeholder("name this filter combination", p.muted)
                         .single_line()
+                        .on_input_key(on_input_escape)
                         .on_edit(|state: &mut State| &mut state.saved_search_buffer)
                         .on_submit(|state: &mut State, tx: &mut Tx| {
                             save_search_now(state, tx.clock())
@@ -9115,6 +9338,7 @@ fn overlay_view(state: &State, p: Palette) -> El {
                         .color(p.ink)
                         .placeholder("tag name", p.muted)
                         .single_line()
+                        .on_input_key(on_input_escape)
                         .on_edit(|state: &mut State| &mut state.filter_tag_buffer)
                         .on_submit(|state: &mut State, _tx: &mut Tx| compose_tag_filter(state)),
                 );
@@ -9266,6 +9490,7 @@ fn overlay_view(state: &State, p: Palette) -> El {
                         .color(p.ink)
                         .placeholder("tag", p.muted)
                         .single_line()
+                        .on_input_key(on_input_escape)
                         .on_edit(|state: &mut State| &mut state.tag_buffer)
                         .on_submit(|state: &mut State, _tx| apply_bulk_tag(state)),
                 )
@@ -9565,6 +9790,7 @@ fn overlay_view(state: &State, p: Palette) -> El {
                                     .placeholder("new tag name", p.muted)
                                     .label("new tag name")
                                     .single_line()
+                                    .on_input_key(on_input_escape)
                                     .on_edit(|state: &mut State| &mut state.tag_rename_buffer)
                                     .on_submit(|state: &mut State, _tx| save_tag_rename(state)),
                             )
@@ -9624,6 +9850,7 @@ fn overlay_view(state: &State, p: Palette) -> El {
                         .placeholder("add tag", p.muted)
                         .label("add tag")
                         .single_line()
+                        .on_input_key(on_input_escape)
                         .on_edit(|state: &mut State| &mut state.tag_buffer)
                         .on_submit(|state: &mut State, _tx| add_tag(state)),
                 );
@@ -9693,6 +9920,7 @@ fn overlay_view(state: &State, p: Palette) -> El {
                         .border(1.0, p.line)
                         .color(p.ink)
                         .placeholder("a private note about this post", p.muted)
+                        .on_input_key(on_input_escape)
                         .on_edit(|state: &mut State| &mut state.note_buffer)
                         .on_submit(|state: &mut State, _tx| save_note(state)),
                 );
@@ -10005,10 +10233,10 @@ fn import_view(state: &State, p: Palette) -> El {
         .padding(24.0)
         .fill(if state.import_drop { p.band } else { p.bg })
         .border(1.0, if state.import_drop { p.accent } else { p.line })
-        .on_drop_files(|state: &mut State, files: &[PathBuf], _tx: &mut Tx| {
-            state.drop_import_paths(files);
+        .on_drop_files(|state: &mut State, files: &[PathBuf], tx: &mut Tx| {
+            state.drop_import_paths(files, tx.clock());
         })
-        .accepts_extensions(&["csv", "json", "js"])
+        .accepts_extensions(&["csv", "json", "js", "zip"])
         .on_drop_hover(|state: &mut State, over: bool, _tx: &mut Tx| {
             state.import_drop = over;
         })
@@ -10465,17 +10693,34 @@ fn settings_view(state: &State, p: Palette) -> El {
                 p,
             ))
             .child(
-                text("empty")
-                    .font(theme::ui(12.0, 400.0))
-                    .color(p.accent)
-                    .role("button")
-                    .label("empty the trash")
-                    .on_press(|state: &mut State| {
+                text(if state.trash_confirm_empty {
+                    "press again to empty"
+                } else {
+                    "empty"
+                })
+                .font(theme::ui(12.0, 400.0))
+                .color(if state.trash_confirm_empty {
+                    p.ink
+                } else {
+                    p.accent
+                })
+                .role("button")
+                .label(if state.trash_confirm_empty {
+                    "press again to empty the trash permanently"
+                } else {
+                    "empty the trash"
+                })
+                .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                    if settings_empty_trash_press(state) {
                         if let Some(store) = state.store.as_ref() {
                             store.empty_trash();
                             state.pending_views += 1;
                         }
-                    }),
+                    } else {
+                        let now = tx.clock();
+                        state.set_status("press empty again to permanently delete the trash", now);
+                    }
+                }),
             ),
     );
 
@@ -10886,6 +11131,50 @@ fn clear_offline_images(state: &mut State, now: f64) {
             now,
         );
     }
+}
+
+/// Two-step guard for the Settings trash row: the first press arms, the
+/// second returns `true` so the caller can send `empty_trash`. Leaving
+/// Settings or dismissing an overlay resets the armed flag.
+fn settings_empty_trash_press(state: &mut State) -> bool {
+    if state.trash_confirm_empty {
+        state.trash_confirm_empty = false;
+        true
+    } else {
+        state.trash_confirm_empty = true;
+        false
+    }
+}
+
+/// `Esc` in an overlay text field closes the same top overlay the app-level
+/// key handler would, instead of only blurring the field.
+fn text_field_escape(state: &mut State, event: &KeyEvent) -> bool {
+    if event.key != Key::Escape {
+        return false;
+    }
+    match state.overlay {
+        Overlay::Tags => {
+            if state.tag_rename_from.is_some() {
+                cancel_tag_rename(state);
+            } else {
+                dismiss_overlay(state);
+            }
+        }
+        Overlay::GraphSearch => {
+            state.overlay = Overlay::None;
+            state.graph_filter = None;
+            state.graph_search_buffer = TextEdit::new("");
+        }
+        Overlay::Note | Overlay::SaveSearch | Overlay::FilterTag | Overlay::BulkTag => {
+            dismiss_overlay(state)
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn on_input_escape(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
+    text_field_escape(state, event)
 }
 
 fn clear_caches(state: &mut State, now: f64) {
@@ -12393,5 +12682,158 @@ mod media_demand_tests {
         assert_eq!(parsed("200"), Some(200));
         assert_eq!(parsed("1"), None);
         assert_eq!(parsed("nope"), None);
+    }
+}
+
+#[cfg(test)]
+mod remediation_tests {
+    use super::*;
+
+    fn post(id: &str) -> Post {
+        Post {
+            id: id.to_string(),
+            tweet_url: String::new(),
+            name: String::new(),
+            handle: "@example".into(),
+            date: String::new(),
+            time: String::new(),
+            text: String::new(),
+            note: None,
+            tags: Vec::new(),
+            links: Vec::new(),
+            is_read: false,
+            avatar_key: None,
+            quote: None,
+            media: Vec::new(),
+            favorite: false,
+            unavailable: false,
+            matched_by_image: false,
+            media_loaded: false,
+            media_page: 0,
+        }
+    }
+
+    fn escape() -> KeyEvent {
+        KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        }
+    }
+
+    #[test]
+    fn import_accepts_x_archive_zip_and_rejects_unknown_files() {
+        for name in ["a.csv", "a.JSON", "a.js", "archive.zip", "ARCHIVE.ZIP"] {
+            assert!(
+                import_path_supported(Path::new(name)),
+                "{name} should be accepted"
+            );
+        }
+        assert!(!import_path_supported(Path::new("notes.txt")));
+        assert!(!import_path_supported(Path::new("archive")));
+    }
+
+    #[test]
+    fn settings_empty_trash_needs_two_presses_and_resets() {
+        let mut state = State::new();
+        assert!(!settings_empty_trash_press(&mut state));
+        assert!(state.trash_confirm_empty);
+        assert!(settings_empty_trash_press(&mut state));
+        assert!(!state.trash_confirm_empty);
+
+        // Dismissing an overlay or leaving Settings disarms it.
+        assert!(!settings_empty_trash_press(&mut state));
+        dismiss_overlay(&mut state);
+        assert!(!state.trash_confirm_empty);
+
+        assert!(!settings_empty_trash_press(&mut state));
+        state.route = Route::Settings;
+        state.apply_route(Route::Feed);
+        assert!(!state.trash_confirm_empty);
+    }
+
+    #[test]
+    fn feed_replacement_finds_the_open_detail_by_bookmark_id() {
+        let page = vec![post("a"), post("b"), post("c")];
+        assert_eq!(detail_index_in(&page, "c"), Some(2));
+        assert_eq!(detail_index_in(&page, "gone"), None);
+    }
+
+    #[test]
+    fn leaving_gallery_detail_restores_the_hidden_feed() {
+        let mut state = State::new();
+        state.posts = vec![post("feed-a"), post("feed-b")];
+        state.selected = 1;
+        state.total = 2;
+        state.feed_has_more = true;
+        state.feed_backup = Some(FeedBackup {
+            posts: std::mem::take(&mut state.posts),
+            selected: state.selected,
+            total: state.total,
+            feed_has_more: state.feed_has_more,
+        });
+        state.posts = vec![post("gallery")];
+        state.selected = 0;
+        state.detail_id = Some("gallery".into());
+        state.route = Route::Detail;
+        state.apply_route(Route::Gallery);
+        assert_eq!(state.posts.len(), 2, "the feed page must come back");
+        assert_eq!(state.posts[0].id, "feed-a");
+        assert_eq!(state.selected, 1);
+        assert!(state.feed_backup.is_none());
+        assert_eq!(state.detail_id, None);
+        assert_eq!(state.route, Route::Gallery);
+    }
+
+    #[test]
+    fn text_entry_overlays_focus_their_field_on_open() {
+        let mut state = State::new();
+        state.posts = demo_deck();
+        state.selected = 0;
+        open_note_editor(&mut state);
+        assert_eq!(state.overlay, Overlay::Note);
+        assert_eq!(state.pending_focus.as_deref(), Some("note-input"));
+
+        state.filter = Some(Filter::Favorites);
+        open_save_search(&mut state, 1.0);
+        assert_eq!(state.overlay, Overlay::SaveSearch);
+        assert_eq!(state.pending_focus.as_deref(), Some("save-search-input"));
+
+        open_graph_search(&mut state);
+        assert_eq!(state.overlay, Overlay::GraphSearch);
+        assert_eq!(state.pending_focus.as_deref(), Some("graph-search-input"));
+
+        open_tag_filter(&mut state);
+        assert_eq!(state.overlay, Overlay::FilterTag);
+        assert_eq!(state.pending_focus.as_deref(), Some("filter-tag-input"));
+    }
+
+    #[test]
+    fn escape_in_text_fields_closes_tag_and_bulk_tag_overlays_once() {
+        let mut state = State::new();
+        state.overlay = Overlay::BulkTag;
+        assert!(text_field_escape(&mut state, &escape()));
+        assert_eq!(state.overlay, Overlay::None);
+
+        state.overlay = Overlay::Tags;
+        state.tag_rename_from = Some("old".into());
+        assert!(text_field_escape(&mut state, &escape()));
+        assert_eq!(state.overlay, Overlay::Tags);
+        assert!(state.tag_rename_from.is_none());
+        assert!(text_field_escape(&mut state, &escape()));
+        assert_eq!(state.overlay, Overlay::None);
+
+        state.overlay = Overlay::GraphSearch;
+        state.graph_filter = Some("design".into());
+        assert!(text_field_escape(&mut state, &escape()));
+        assert_eq!(state.overlay, Overlay::None);
+        assert!(state.graph_filter.is_none());
+
+        state.overlay = Overlay::Note;
+        let typed = KeyEvent {
+            key: Key::Text("x".into()),
+            mods: Default::default(),
+        };
+        assert!(!text_field_escape(&mut state, &typed));
+        assert_eq!(state.overlay, Overlay::Note);
     }
 }

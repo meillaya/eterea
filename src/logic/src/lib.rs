@@ -1,6 +1,6 @@
-//! Pure logic shared by the app and the verification harnesses.
+//! Pure logic shared by the app and the media crate.
 //!
-//! This crate performs no I/O. It is the target for the Verus/Kani proofs.
+//! This crate performs no I/O.
 
 #![forbid(unsafe_code)]
 
@@ -203,9 +203,8 @@ pub fn is_image_mime(mime: &str) -> bool {
 
 /// Classification of one external URL entity attached to a post.
 ///
-/// The data layer stores the same three kinds; this crate stays dependency-free
-/// so the classification can be model-checked. The storage model converts
-/// [`LinkKind`] into its serde representation.
+/// The data layer stores the same three kinds; this crate stays dependency-free.
+/// The storage model converts [`LinkKind`] into its serde representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LinkKind {
     /// Another X/Twitter post (a status URL or a quote link).

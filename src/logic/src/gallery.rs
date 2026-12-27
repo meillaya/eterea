@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(hue_at(&[], &[], 0.0), None);
     }
 
-    /// Exhaustive bounded proof of the stream's contract: for every aspect
+    /// Exhaustive bounded check of the stream's contract: for every aspect
     /// vector of 1-4 tiles drawn from the wall's clamp points and 1-3 columns,
     /// every tile is placed exactly once, in its own column, inside the inset
     /// content width, and no two tiles in a column overlap. Enumerating the

@@ -10,37 +10,16 @@ use super::query::{BookmarkQuery, BookmarkSelection};
 use crate::models::Bookmark;
 use crate::{Error, Result};
 use chrono::{DateTime, Utc};
+use rusqlite::params_from_iter;
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter};
 use std::collections::BTreeSet;
 use tracing::debug;
 
 impl Database {
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Bookmark>> {
-        let query = Self::prepare_fts_query(query);
-
-        let mut stmt = self.conn.prepare(
-            r#"SELECT b.id, b.tweet_url, b.content, b.note_text, b.tweeted_at, b.imported_at,
-                      b.author_handle, b.author_name, b.author_profile_url, b.author_profile_image,
-                      b.comments, b.is_favorite, b.is_read, b.links_json,
-                      b.conversation_id,
-                      b.unavailable
-               FROM bookmarks b
-               JOIN bookmarks_search_docs fc ON fc.bookmark_id = b.id
-               JOIN bookmarks_fts fts ON fts.rowid = fc.rowid
-               WHERE bookmarks_fts MATCH ?1
-               ORDER BY bm25(bookmarks_fts), b.tweeted_at DESC, b.id DESC
-               LIMIT ?2"#,
-        )?;
-
-        let mut bookmarks: Vec<Bookmark> = stmt
-            .query_map(params![query, limit as i64], |row| {
-                self.row_to_bookmark(row)
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        self.hydrate_bookmarks(&mut bookmarks)?;
-
+        let rank = Self::prepare_fts_query(query);
+        let rank = (!rank.is_empty()).then_some(rank);
+        let (bookmarks, _) = self.run_filtered_page(String::new(), Vec::new(), 0, limit, rank)?;
         Ok(bookmarks)
     }
 
@@ -106,7 +85,8 @@ impl Database {
         );
         let rank = query
             .filter(|query| !query.trim().is_empty())
-            .map(Self::prepare_fts_query);
+            .map(Self::prepare_fts_query)
+            .filter(|expression| !expression.is_empty());
         self.run_filtered_page(where_clause, params, offset, limit, rank)
     }
 
@@ -118,7 +98,8 @@ impl Database {
     pub fn search_query_page(&self, query: &BookmarkQuery) -> Result<(Vec<Bookmark>, i64)> {
         let rank = query
             .normalized_query()
-            .map(|query| Self::prepare_fts_query(&query));
+            .map(|query| Self::prepare_fts_query(&query))
+            .filter(|expression| !expression.is_empty());
         // When ranking, the FTS match lives in the ranking join; keeping the
         // same condition in the predicate would duplicate both work and the
         // bound term. Build the remaining filters without the text query.
@@ -273,16 +254,19 @@ impl Database {
 
         if let Some(q) = query {
             if !q.trim().is_empty() {
-                // FTS via subquery: query the virtual table first (its optimized MATCH path),
-                // then look up bookmark_id via the rowid link to our content table.
-                // No outer JOIN → no row multiplication, no DISTINCT needed.
-                conditions.push(
-                    "id IN (SELECT fc.bookmark_id FROM bookmarks_fts fts \
-                     JOIN bookmarks_search_docs fc ON fc.rowid = fts.rowid \
-                     WHERE bookmarks_fts MATCH ?)"
-                        .to_string(),
-                );
-                params.push(Value::Text(Self::prepare_fts_query(q)));
+                let expression = Self::prepare_fts_query(q);
+                if !expression.is_empty() {
+                    // FTS via subquery: query the virtual table first (its optimized MATCH path),
+                    // then look up bookmark_id via the rowid link to our content table.
+                    // No outer JOIN → no row multiplication, no DISTINCT needed.
+                    conditions.push(
+                        "id IN (SELECT fc.bookmark_id FROM bookmarks_fts fts \
+                         JOIN bookmarks_search_docs fc ON fc.rowid = fts.rowid \
+                         WHERE bookmarks_fts MATCH ?)"
+                            .to_string(),
+                    );
+                    params.push(Value::Text(expression));
+                }
             }
         }
 
@@ -901,5 +885,44 @@ mod reader_search_syntax_tests {
         let db = fixture();
         assert!(contents(&db, "12:30").is_empty());
         assert_eq!(contents(&db, "rust desktop").len(), 1);
+    }
+
+    #[test]
+    fn symbol_only_queries_skip_fts_instead_of_erroring() {
+        let db = fixture();
+        for query in ["\"", "AND", "OR"] {
+            let page = db
+                .search_query_page(&BookmarkQuery {
+                    query: Some(query.to_string()),
+                    limit: 10,
+                    ..BookmarkQuery::default()
+                })
+                .unwrap_or_else(|error| panic!("search_query_page({query:?}) failed: {error}"));
+            assert_eq!(
+                page.1, 5,
+                "query {query:?} has no searchable terms, so no text filter applies"
+            );
+
+            let hits = db
+                .search(query, 10)
+                .unwrap_or_else(|error| panic!("search({query:?}) failed: {error}"));
+            assert_eq!(hits.len(), 5, "search({query:?}) should not error");
+
+            let filtered = db
+                .search_with_filters(Some(query), None, None, None, None, false, None, 10)
+                .unwrap_or_else(|error| panic!("search_with_filters({query:?}) failed: {error}"));
+            assert_eq!(filtered.len(), 5);
+        }
+
+        // An empty translation must not drop the other filters.
+        let page = db
+            .search_query_page(&BookmarkQuery {
+                query: Some("\"".to_string()),
+                tag: Some("rust".to_string()),
+                limit: 10,
+                ..BookmarkQuery::default()
+            })
+            .unwrap();
+        assert_eq!(page.1, 1);
     }
 }

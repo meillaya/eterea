@@ -131,14 +131,16 @@ impl Database {
                    WHERE bookmark_id IN (SELECT id FROM _eterea_tag_edit)"#,
                 [],
             )?;
-            let affected: i64 =
-                self.conn
-                    .query_row("SELECT COUNT(*) FROM _eterea_tag_edit", [], |row| {
-                        row.get(0)
-                    })?;
+            let affected_ids: Vec<String> = {
+                let mut statement = self.conn.prepare("SELECT id FROM _eterea_tag_edit")?;
+                let rows = statement.query_map([], |row| row.get(0))?;
+                rows.collect::<std::result::Result<Vec<String>, _>>()?
+            };
+            self.queue_embeddings(&affected_ids)?;
+            self.refresh_stats_snapshot()?;
             Ok(TagRenameReport {
                 tag: to.to_string(),
-                affected: affected as usize,
+                affected: affected_ids.len(),
                 merged,
             })
         })();
@@ -178,6 +180,7 @@ impl Database {
                 "DELETE FROM tag_colors WHERE tag NOT IN (SELECT name FROM tags)",
                 [],
             )?;
+            self.refresh_stats_snapshot()?;
             Ok(deleted)
         })();
         match result {
@@ -300,6 +303,10 @@ impl Database {
                    WHERE bookmark_id IN (SELECT id FROM _eterea_tag_bridge)"#,
                 [],
             )?;
+            let affected_ids: Vec<String> =
+                plan.iter().map(|item| item.bookmark_id.clone()).collect();
+            self.queue_embeddings(&affected_ids)?;
+            self.refresh_stats_snapshot()?;
             report.posts = plan.len();
             Ok(report)
         })();
@@ -532,5 +539,103 @@ mod tests {
         assert!(db.reset_tag_color("colourful").unwrap());
         assert!(db.tag_colors().unwrap().is_empty());
         assert!(!db.reset_tag_color("colourful").unwrap());
+    }
+
+    #[test]
+    fn rename_and_prune_refresh_the_cached_stats_snapshot() {
+        let db = Database::open_memory().unwrap();
+        db.insert_bookmarks(&[
+            bookmark("1", &["rustlang"]),
+            bookmark("2", &["rust"]),
+            bookmark("3", &["orphan"]),
+        ])
+        .unwrap();
+        let initial = db.get_stats().unwrap();
+        assert_eq!(initial.unique_tags, 3);
+
+        db.rename_tag("rustlang", "rust").unwrap();
+        let after_rename = db.get_stats().unwrap();
+        assert_eq!(after_rename.unique_tags, 2);
+        let rust_count = after_rename
+            .top_tags
+            .iter()
+            .find(|(tag, _)| tag == "rust")
+            .map(|(_, count)| *count);
+        assert_eq!(rust_count, Some(2));
+        assert!(after_rename
+            .top_tags
+            .iter()
+            .all(|(tag, _)| tag != "rustlang"));
+
+        // Deleting the only post that carried `orphan` leaves its tag row
+        // behind until the pruning action runs.
+        let orphan = db
+            .get_bookmarks(0, 10)
+            .unwrap()
+            .into_iter()
+            .find(|stored| stored.content.ends_with('3'))
+            .expect("orphan fixture post");
+        db.delete_bookmark(&orphan.id).unwrap();
+        assert_eq!(db.get_stats().unwrap().unique_tags, 2);
+
+        assert_eq!(db.prune_unused_tags().unwrap(), 1);
+        let after_prune = db.get_stats().unwrap();
+        assert_eq!(after_prune.unique_tags, 1);
+        assert!(after_prune.top_tags.iter().all(|(tag, _)| tag != "orphan"));
+    }
+
+    #[test]
+    fn rename_queues_only_the_affected_posts_for_embedding() {
+        let db = Database::open_memory().unwrap();
+        let first = bookmark("1", &["rustlang"]);
+        let second = bookmark("2", &["rustlang"]);
+        let untouched = bookmark("3", &["design"]);
+        db.insert_bookmarks(&[first.clone(), second.clone(), untouched.clone()])
+            .unwrap();
+        for queued in db.pending_embeddings(10).unwrap() {
+            db.store_embedding(&queued, "m1", &[1.0, 0.0]).unwrap();
+        }
+        assert_eq!(db.pending_embedding_count().unwrap(), 0);
+
+        db.rename_tag("rustlang", "rust").unwrap();
+        let mut pending = db.pending_embeddings(10).unwrap();
+        pending.sort();
+        let mut expected = vec![first.id.clone(), second.id.clone()];
+        expected.sort();
+        assert_eq!(pending, expected);
+        assert!(!pending.contains(&untouched.id));
+    }
+
+    #[test]
+    fn bridge_refreshes_stats_and_queues_changed_posts_for_embedding() {
+        let db = Database::open_memory().unwrap();
+        let post = {
+            let mut builder = BookmarkBuilder::new()
+                .tweet_url("https://x.com/tags/status/bridge".to_string())
+                .content("Notes on #rust".to_string())
+                .tweeted_at(Utc.with_ymd_and_hms(2024, 6, 1, 12, 0, 0).unwrap())
+                .author_handle("tags")
+                .author_name("Tags");
+            builder = builder.add_tag("design");
+            builder.build().unwrap()
+        };
+        db.insert_bookmarks(&[post.clone(), bookmark("2", &["kept"])])
+            .unwrap();
+        for queued in db.pending_embeddings(10).unwrap() {
+            db.store_embedding(&queued, "m1", &[1.0, 0.0]).unwrap();
+        }
+        assert_eq!(db.pending_embedding_count().unwrap(), 0);
+        assert_eq!(db.get_stats().unwrap().unique_tags, 2);
+
+        let report = db.apply_hashtag_bridge().unwrap();
+        assert_eq!(report.posts, 1);
+        let stats = db.get_stats().unwrap();
+        assert_eq!(stats.unique_tags, 3);
+        assert!(stats
+            .top_tags
+            .iter()
+            .any(|(tag, count)| tag == "rust" && *count == 1));
+        assert_eq!(db.pending_embeddings(10).unwrap(), vec![post.id.clone()]);
+        assert_eq!(db.pending_embedding_count().unwrap(), 1);
     }
 }

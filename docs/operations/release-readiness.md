@@ -2,7 +2,7 @@
 
 Status: **draft release candidate**, not a public release.
 
-The archive path, the Rune shell, the release workflow and the verification gate
+The archive path, the Rune shell, the release workflow and the local test gates
 run locally. The desktop is rendered headlessly for the UI matrix; a live
 graphical session and a GitHub-hosted release dispatch are still unproven.
 
@@ -11,16 +11,17 @@ graphical session and a GitHub-hosted release dispatch are still unproven.
 ```bash
 devenv shell -- cargo test --workspace
 devenv shell -- cargo build -p eterea-desktop --release
-bash scripts/verify/ci.sh
+bash scripts/fuzz/fuzz.sh
 python3 scripts/validate-github-workflows.py
+python3 scripts/test_validate_github_workflows.py
 python3 scripts/check-doc-links.py README.md 'docs/**/*.md'
 ```
 
 | Gate | Evidence | Limit |
 |:---|:---|:---|
 | Workspace tests | `cargo test --workspace` passes on the reference host. | Host toolchain has no rustfmt or clippy; devenv supplies them. |
-| Verification | `scripts/verify/ci.sh` passes Verus, the five gated Kani harnesses and Miri; `scripts/verify/fuzz.sh` passes URL and import targets. | Seven expensive URL/MIME Kani harnesses are advisory only. See `verification/COVERAGE.md`. |
-| UI matrix | Headless captures and accessibility-tree checks in `verification/ui/`; 128/128 pass with no clipping warnings. | Software Vulkan (lavapipe); interaction flows are script-captured, not exhaustively driven. |
+| Fuzzing | `scripts/fuzz/fuzz.sh` passes the URL and import targets. | Short smoke window, not a security proof. |
+| UI matrix | Headless captures and accessibility-tree checks in `verification/ui/`; the committed matrix has 18 script cases and the committed manifest records 136 captures (24 script) with image and tree hashes. Reference run 2026-12-27: 136/136 image and tree goldens matched, copy-lint 0 errors, two clipping warnings in `scene/keys/960x640` (the 713 pt key sheet exceeds the 640 pt window). | Software Vulkan (lavapipe); interaction flows are script-captured, not exhaustively driven; `--strict` fails the two key-sheet cases. |
 | Draft release workflow | YAML validates; builds and packages `eterea` with bundled non-GPU runtime libs, icons, desktop entry and checksums; direct ELF and launcher pass fresh-Xvfb `--snap/--tree` and process smokes. | No GitHub-hosted run has been observed. The artifact is unsigned. |
 
 ## Known gaps

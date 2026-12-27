@@ -56,6 +56,25 @@ impl Database {
         Ok(())
     }
 
+    /// Queue several bookmarks for embedding inside the caller's transaction.
+    ///
+    /// Tag edits and duplicate merges change indexed tag text without updating
+    /// the `bookmarks` row, so the schema triggers cannot see them; callers
+    /// invoke this after rebuilding `tags_text`.
+    pub(crate) fn queue_embeddings(&self, bookmark_ids: &[String]) -> Result<()> {
+        if bookmark_ids.is_empty() {
+            return Ok(());
+        }
+        let mut statement = self.conn.prepare_cached(
+            "INSERT OR REPLACE INTO embedding_queue (bookmark_id, queued_at)
+             VALUES (?1, CAST(strftime('%s', 'now') AS INTEGER))",
+        )?;
+        for bookmark_id in bookmark_ids {
+            statement.execute(params![bookmark_id])?;
+        }
+        Ok(())
+    }
+
     /// Bookmark ids waiting to be embedded, oldest request first.
     pub fn pending_embeddings(&self, limit: usize) -> Result<Vec<String>> {
         let mut statement = self.conn.prepare(
@@ -197,6 +216,10 @@ impl Database {
         if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let expression = Self::prepare_fts_query(query);
+        if expression.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut statement = self.conn.prepare(
             r#"SELECT b.id
                FROM bookmarks b
@@ -207,10 +230,7 @@ impl Database {
                LIMIT ?2"#,
         )?;
         let ids = statement
-            .query_map(
-                params![Self::prepare_fts_query(query), limit as i64],
-                |row| row.get(0),
-            )?
+            .query_map(params![expression, limit as i64], |row| row.get(0))?
             .collect::<std::result::Result<Vec<String>, _>>()?;
         Ok(ids)
     }
@@ -401,5 +421,16 @@ mod tests {
         assert_eq!(queued, 3);
         assert_eq!(db.embedding_count("m1").unwrap(), 0);
         assert_eq!(db.pending_embedding_count().unwrap(), 3);
+    }
+
+    #[test]
+    fn empty_keyword_translation_skips_the_fts_match() {
+        let (db, ids) = fixture();
+        db.store_embedding(&ids[0], "m1", &[1.0, 0.0]).unwrap();
+        for query in ["\"", "AND", "OR"] {
+            assert!(db.keyword_ids(query, 10).unwrap().is_empty());
+            let ranked = db.hybrid_search(query, "m1", &[1.0, 0.0], 3).unwrap();
+            assert_eq!(ranked, vec![ids[0].clone()]);
+        }
     }
 }

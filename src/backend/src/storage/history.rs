@@ -417,6 +417,13 @@ impl Database {
                 continue;
             }
             if self.reinsert_bookmarks(std::slice::from_ref(&bookmark))? > 0 {
+                // The post is live again, so its recoverable deletion is no
+                // longer pending. Leaving the row behind inflates the trash
+                // count and leaves restore-latest stuck on a stale entry.
+                self.conn.execute(
+                    "DELETE FROM trash WHERE bookmark_id = ?1",
+                    params![bookmark.id],
+                )?;
                 result.affected += 1;
             } else {
                 result.skipped += 1;
@@ -595,5 +602,42 @@ mod tests {
             detail.items[0].after,
             Some(HistoryState::Tags(vec!["after".to_string()]))
         );
+    }
+
+    #[test]
+    fn undo_delete_clears_the_trash_row_and_reaches_older_entries() {
+        let db = Database::open_memory().unwrap();
+        let first = bookmark("t1", "one");
+        let second = bookmark("t2", "two");
+        db.insert_bookmarks(&[first.clone(), second.clone()])
+            .unwrap();
+
+        db.delete_bookmark(&first.id).unwrap();
+        assert_eq!(db.trash_count().unwrap(), 1);
+        let undo = db.undo_latest().unwrap();
+        assert_eq!(undo.affected, 1);
+        assert_eq!(
+            db.trash_count().unwrap(),
+            0,
+            "undo must clear the trash row"
+        );
+        assert!(
+            db.restore_latest_trash().unwrap().is_none(),
+            "a restored post must not remain recoverable in the trash"
+        );
+
+        // With two deleted posts, undoing the newest one must leave the older
+        // deletion as the newest trash entry.
+        db.delete_bookmark(&first.id).unwrap();
+        db.delete_bookmark(&second.id).unwrap();
+        assert_eq!(db.trash_count().unwrap(), 2);
+        let undo = db.undo_latest().unwrap();
+        assert_eq!(undo.affected, 1);
+        assert_eq!(db.trash_count().unwrap(), 1);
+        let restored = db
+            .restore_latest_trash()
+            .unwrap()
+            .expect("the older deletion is reachable");
+        assert_eq!(restored.id, first.id);
     }
 }

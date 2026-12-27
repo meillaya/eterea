@@ -162,6 +162,19 @@ def draft_dry_run(workflow_dir: Path) -> None:
     write_workflow(workflow_dir, DRAFT_NAME, replace_once(text, "--draft \\", "--draft --dry-run \\"))
 
 
+def nested_release_artifact_dir(workflow_dir: Path) -> None:
+    text = workflow_text(workflow_dir, DRAFT_NAME)
+    write_workflow(
+        workflow_dir,
+        DRAFT_NAME,
+        replace_once(
+            text,
+            'artifact_dir="release-artifacts"',
+            'artifact_dir="release-artifacts/eterea-${GITHUB_REF_NAME}-${RUNNER_OS}-${RUNNER_ARCH}"',
+        ),
+    )
+
+
 def if_false_draft(workflow_dir: Path) -> None:
     text = workflow_text(workflow_dir, DRAFT_NAME)
     write_workflow(
@@ -176,8 +189,8 @@ def inert_function_draft(workflow_dir: Path) -> None:
     text = replace_once(text, "run: |\n          gh release create", "run: |\n          create_release() {\n            gh release create")
     text = replace_once(
         text,
-        '            --notes "Draft release generated from ${GITHUB_SHA}. See artifact PROVENANCE.md and SHA256SUMS.txt inside the archive."',
-        '            --notes "Draft release generated from ${GITHUB_SHA}. See artifact PROVENANCE.md and SHA256SUMS.txt inside the archive."\n          }',
+        '            --notes "Draft release generated from ${GITHUB_SHA}. The bundle contains collected runtime libraries, a desktop entry, hicolor icons, PROVENANCE.md and SHA256SUMS. Packaging: scripts/package-linux-release.sh. Smoke: scripts/smoke-linux-bundle.sh under Xvfb with Mesa lavapipe. Not a whole-app verification artifact."',
+        '            --notes "Draft release generated from ${GITHUB_SHA}. The bundle contains collected runtime libraries, a desktop entry, hicolor icons, PROVENANCE.md and SHA256SUMS. Packaging: scripts/package-linux-release.sh. Smoke: scripts/smoke-linux-bundle.sh under Xvfb with Mesa lavapipe. Not a whole-app verification artifact."\n          }',
     )
     write_workflow(workflow_dir, DRAFT_NAME, text)
 
@@ -252,6 +265,7 @@ CASES: Final = (
     Case("CI top-level packages:write", ci_packages_write),
     Case("echo-only draft", echo_only_draft),
     Case("draft dry-run/no-op", draft_dry_run),
+    Case("nested release artifact directory", nested_release_artifact_dir),
     Case("if-false draft", if_false_draft),
     Case("inert shell function draft", inert_function_draft),
     Case("inline extra trigger", inline_extra_trigger),

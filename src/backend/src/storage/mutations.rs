@@ -82,20 +82,26 @@ impl Database {
             self.sync_fts_tags_for_selection()?;
             self.delete_orphan_tags()?;
 
+            let affected_ids: Vec<String> = changed.iter().map(|(id, _, _)| id.clone()).collect();
             let summary = HistorySummary {
-                affected: changed.len(),
-                skipped: requested.saturating_sub(changed.len()),
-                label: format!("{} tags on {} posts", mutation.kind_str(), changed.len()),
+                affected: affected_ids.len(),
+                skipped: requested.saturating_sub(affected_ids.len()),
+                label: format!(
+                    "{} tags on {} posts",
+                    mutation.kind_str(),
+                    affected_ids.len()
+                ),
                 tags: mutation.tags().to_vec(),
                 files: Vec::new(),
             };
-            let history_id = self.journal_tag(summary, &mutation, changed.clone())?;
+            let history_id = self.journal_tag(summary, &mutation, changed)?;
+            self.queue_embeddings(&affected_ids)?;
             self.refresh_stats_snapshot()?;
 
             Ok(BulkResult {
-                affected: changed.len(),
-                skipped: requested.saturating_sub(changed.len()),
-                affected_ids: changed.into_iter().map(|(id, _, _)| id).collect(),
+                affected: affected_ids.len(),
+                skipped: requested.saturating_sub(affected_ids.len()),
+                affected_ids,
                 history_id: Some(history_id),
             })
         })();
@@ -219,6 +225,7 @@ impl Database {
                WHERE bookmark_id = ?1"#,
             params![bookmark_id],
         )?;
+        self.queue_embedding(bookmark_id)?;
         Ok(())
     }
 
@@ -679,5 +686,39 @@ mod tests {
             })
             .unwrap();
         assert_eq!(unread.1, 2);
+    }
+
+    #[test]
+    fn tag_mutation_queues_changed_posts_for_embedding() {
+        let db = Database::open_memory().unwrap();
+        db.insert_bookmarks(&fixture()).unwrap();
+        for queued in db.pending_embeddings(10).unwrap() {
+            db.store_embedding(&queued, "m1", &[1.0, 0.0]).unwrap();
+        }
+        assert_eq!(db.pending_embedding_count().unwrap(), 0);
+
+        let target = db.get_bookmarks_by_tag("rust", 0, 10).unwrap().remove(0);
+        db.set_bookmark_tags(&target.id, &["systems".to_string()])
+            .unwrap();
+        assert_eq!(db.pending_embeddings(10).unwrap(), vec![target.id.clone()]);
+        assert_eq!(db.pending_embedding_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn tag_undo_queues_changed_posts_for_embedding() {
+        let db = Database::open_memory().unwrap();
+        db.insert_bookmarks(&fixture()).unwrap();
+        for queued in db.pending_embeddings(10).unwrap() {
+            db.store_embedding(&queued, "m1", &[1.0, 0.0]).unwrap();
+        }
+        let target = db.get_bookmarks_by_tag("rust", 0, 10).unwrap().remove(0);
+        db.set_bookmark_tags(&target.id, &["systems".to_string()])
+            .unwrap();
+        db.store_embedding(&target.id, "m1", &[0.5, 0.5]).unwrap();
+        assert_eq!(db.pending_embedding_count().unwrap(), 0);
+
+        db.undo_latest().unwrap();
+        assert_eq!(db.pending_embeddings(10).unwrap(), vec![target.id.clone()]);
+        assert_eq!(db.pending_embedding_count().unwrap(), 1);
     }
 }

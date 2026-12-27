@@ -21,7 +21,10 @@ use tracing::info;
 pub const AUTOMATIC_BACKUPS_KEPT: usize = 5;
 /// Directory beside the archive that holds automatic and manual copies.
 pub const BACKUP_DIR_NAME: &str = "backups";
-const BACKUP_FILE_PREFIX: &str = "bookmarks-";
+/// Automatic pre-migration copies, the only ones rotation may prune.
+const AUTOMATIC_BACKUP_FILE_PREFIX: &str = "bookmarks-";
+/// Manual copies made on demand; automatic rotation never removes these.
+const MANUAL_BACKUP_FILE_PREFIX: &str = "manual-";
 
 /// Result of `PRAGMA integrity_check` and `PRAGMA foreign_key_check`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,10 +103,10 @@ impl Database {
         let dir = Self::backup_dir_for(db_path);
         fs::create_dir_all(&dir)?;
         let stamp = Self::backup_stamp();
-        let mut name = format!("{BACKUP_FILE_PREFIX}{stamp}.db");
+        let mut name = format!("{AUTOMATIC_BACKUP_FILE_PREFIX}{stamp}.db");
         let mut suffix = 1u32;
         while dir.join(&name).exists() {
-            name = format!("{BACKUP_FILE_PREFIX}{stamp}-{suffix}.db");
+            name = format!("{AUTOMATIC_BACKUP_FILE_PREFIX}{stamp}-{suffix}.db");
             suffix += 1;
         }
         self.write_backup_to(&dir.join(&name))?;
@@ -125,10 +128,10 @@ impl Database {
         let dir = Self::backup_dir_for(db_path);
         fs::create_dir_all(&dir)?;
         let stamp = Self::backup_stamp();
-        let mut name = format!("{BACKUP_FILE_PREFIX}{stamp}.db");
+        let mut name = format!("{MANUAL_BACKUP_FILE_PREFIX}{stamp}.db");
         let mut suffix = 1u32;
         while dir.join(&name).exists() {
-            name = format!("{BACKUP_FILE_PREFIX}{stamp}-{suffix}.db");
+            name = format!("{MANUAL_BACKUP_FILE_PREFIX}{stamp}-{suffix}.db");
             suffix += 1;
         }
         let path = dir.join(name);
@@ -151,7 +154,7 @@ impl Database {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if !name.starts_with(BACKUP_FILE_PREFIX) || !name.ends_with(".db") {
+            if !is_backup_file_name(name) {
                 continue;
             }
             let Ok(metadata) = entry.metadata() else {
@@ -239,7 +242,7 @@ fn prune_backups(dir: &Path, keep: usize) -> Result<()> {
         .filter_map(|entry| {
             let path = entry.path();
             let name = path.file_name()?.to_str()?;
-            if !name.starts_with(BACKUP_FILE_PREFIX) || !name.ends_with(".db") {
+            if !name.starts_with(AUTOMATIC_BACKUP_FILE_PREFIX) || !name.ends_with(".db") {
                 return None;
             }
             let modified = entry.metadata().ok().and_then(|meta| meta.modified().ok());
@@ -251,6 +254,12 @@ fn prune_backups(dir: &Path, keep: usize) -> Result<()> {
         let _ = fs::remove_file(path);
     }
     Ok(())
+}
+
+fn is_backup_file_name(name: &str) -> bool {
+    name.ends_with(".db")
+        && (name.starts_with(AUTOMATIC_BACKUP_FILE_PREFIX)
+            || name.starts_with(MANUAL_BACKUP_FILE_PREFIX))
 }
 
 #[cfg(test)]
@@ -345,5 +354,53 @@ mod tests {
             backups.len()
         );
         assert!(!backups.is_empty());
+    }
+
+    #[test]
+    fn automatic_rotation_keeps_manual_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks.db");
+        let manual = {
+            let db = Database::open(&path).unwrap();
+            db.insert_bookmarks(&[bookmark("1")]).unwrap();
+            db.backup_now(&path).unwrap()
+        };
+        assert!(Path::new(&manual.path).is_file());
+
+        // Each open of an existing archive writes and rotates an automatic
+        // copy. More opens than the retention limit must not evict the manual
+        // copy.
+        for _ in 0..(AUTOMATIC_BACKUPS_KEPT + 3) {
+            let db = Database::open(&path).unwrap();
+            assert_eq!(db.count_bookmarks().unwrap(), 1);
+        }
+
+        assert!(
+            Path::new(&manual.path).is_file(),
+            "manual backup was pruned by automatic rotation: {}",
+            manual.path
+        );
+        let backups = Database::list_backups(&path).unwrap();
+        assert!(
+            backups.iter().any(|backup| backup.path == manual.path),
+            "list_backups must include manual copies: {:?}",
+            backups
+                .iter()
+                .map(|backup| backup.path.clone())
+                .collect::<Vec<_>>()
+        );
+        let automatic = backups
+            .iter()
+            .filter(|backup| {
+                Path::new(&backup.path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(AUTOMATIC_BACKUP_FILE_PREFIX))
+            })
+            .count();
+        assert!(
+            automatic <= AUTOMATIC_BACKUPS_KEPT,
+            "kept {automatic} automatic backups"
+        );
     }
 }

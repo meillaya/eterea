@@ -32,9 +32,8 @@ palette, search and a key sheet.
 
 Screenshots are captures of the maintainer's live archive (11,841 posts).
 
-The application is Rust. The verification harness and release scripts are Python
-and Shell, and the development shell is Nix; the GitHub language bar reflects all
-four.
+The application is Rust. The UI harness and release scripts are Python and Shell,
+and the development shell is Nix; the GitHub language bar reflects all four.
 
 ---
 
@@ -203,7 +202,7 @@ selections, bylines, tags, media and navigation work too.
 | `src/ui-model` | Pure routes, modes and keymap. |
 | `src/media` | HTTPS image workers, image and video caches, video and audio playback. |
 | `src/desktop` | Rune shell, theme, views and input. |
-| `verification` | Verus, Kani and Miri harnesses, coverage and findings. |
+| `verification` | Headless Rune UI captures, matrix and goldens. |
 
 [`docs/architecture.md`](docs/architecture.md) covers the crate boundaries and
 trust boundaries. The UI contract is in
@@ -211,28 +210,21 @@ trust boundaries. The UI contract is in
 
 ---
 
-## Develop and verify
+## Develop and test
 
 ```bash
 devenv shell -- cargo test --workspace
 devenv shell -- cargo build -p eterea-desktop --release
-bash scripts/verify/all.sh --strict --fast
-FUZZ_TIME=10 bash scripts/verify/fuzz.sh
+FUZZ_TIME=10 bash scripts/fuzz/fuzz.sh
+bash scripts/ui-harness.sh
 ```
-
-`verification/kani` and `verification/miri` are standalone crates, so they are
-tested by the verification scripts rather than by `cargo test --workspace`. The
-formula for the pure layers is in
-[`docs/verification/formal-verification.md`](docs/verification/formal-verification.md).
 
 Desktop UI captures are produced by Rune's headless compositor. The harness
 command and its limits are in
 [`docs/verification/ui-harness.md`](docs/verification/ui-harness.md).
 
-The repository also ships Verus reference models, bounded Kani harnesses, Miri
-tests and fuzz targets for the pure crates and import parsers, plus a headless UI
-matrix. This is not whole-app verification; see
-[verification/COVERAGE.md](verification/COVERAGE.md).
+The fuzz targets cover the pure URL/MIME policy and the import parsers; see
+[`fuzz/README.md`](fuzz/README.md).
 
 ---
 
@@ -246,14 +238,19 @@ without cookies or referrer, and a redirect is followed only when the next hop
 is safe too. Stored links open only through an explicit action. Preferences are a
 small JSON file. History payloads for the last five actions also stay local.
 
-The optional `repair media` command is the only feature that fetches post data
-from X after import. It uses X's public embed payload endpoint
+Two optional passes fetch post data from X after import: `repair media` and
+`check availability`. Both use X's public embed payload endpoint
 (`cdn.syndication.twimg.com`), which needs no account, cookies or bearer token,
-and only runs when the reader invokes it. It stores metadata in the archive and
-never pre-downloads media bytes; the payload comes from an undocumented endpoint
-that X may change or rate-limit at any time, and deleted or protected posts
-cannot be recovered. If that is not acceptable, do not run the command: the
-archive otherwise makes no network requests except for media you can see.
+and each runs only when the reader invokes it. `repair media` targets posts
+without media and merges additive metadata into their existing rows;
+`check availability` checks bookmarks and sets or clears the unavailable flag.
+Either pass marks a row unavailable when the payload is a tombstone for a
+deleted or protected post or a deactivated account. Both are paced and
+cancellable, and neither pre-downloads media bytes; the payload comes from an
+undocumented endpoint that X may change or rate-limit at any time, and deleted
+or protected posts cannot be recovered. If that is not acceptable, do not run
+either command: the archive otherwise makes no network requests except for
+media you can see.
 
 ---
 

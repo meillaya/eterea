@@ -82,38 +82,53 @@ impl AppServices {
     }
 
     /// Dry-run preview for several files; parses everything, writes nothing.
+    ///
+    /// Duplicate counts use the same batch rules as the committed import: a
+    /// row is skipped when its tweet URL or id is already in the archive or
+    /// appeared earlier in the batch, including in an earlier file.
     pub fn preview_import_files(&self, paths: &[PathBuf]) -> Result<ImportBatchPreview> {
         if paths.is_empty() {
             anyhow::bail!("choose at least one file to import");
         }
-        let mut files = Vec::with_capacity(paths.len());
-        let mut total_parsed = 0;
-        let mut total_duplicates = 0;
-        let mut parsed_any = false;
+        let mut parsed: Vec<Result<Vec<Bookmark>, String>> = Vec::with_capacity(paths.len());
         for path in paths {
-            match self.preview_import_file(path) {
-                Ok(preview) => {
-                    parsed_any = true;
-                    total_parsed += preview.bookmark_count;
-                    total_duplicates += preview.duplicate_count;
-                    files.push(preview);
+            match self.parse_import_file(path) {
+                Ok(bookmarks) => parsed.push(Ok(bookmarks)),
+                Err(error) => parsed.push(Err(format!("{error:#}"))),
+            }
+        }
+        if !parsed.iter().any(|entry| entry.is_ok()) {
+            let message = parsed
+                .first()
+                .and_then(|entry| entry.as_ref().err())
+                .cloned()
+                .unwrap_or_else(|| "no importable files".to_string());
+            anyhow::bail!(message);
+        }
+        let parsed_slices: Vec<&[Bookmark]> = parsed
+            .iter()
+            .filter_map(|entry| entry.as_ref().ok().map(Vec::as_slice))
+            .collect();
+        let counts = self.batch_duplicate_counts(&parsed_slices)?;
+        let mut counts = counts.into_iter();
+        let mut files = Vec::with_capacity(paths.len());
+        let mut total_parsed = 0usize;
+        let mut total_duplicates = 0usize;
+        for (path, entry) in paths.iter().zip(parsed) {
+            match entry {
+                Ok(bookmarks) => {
+                    let duplicates = counts.next().unwrap_or(0);
+                    total_parsed += bookmarks.len();
+                    total_duplicates += duplicates;
+                    files.push(build_import_preview_with_duplicates(
+                        path, &bookmarks, duplicates,
+                    ));
                 }
                 Err(error) => {
                     let mut failed = import_error_preview(&source_label(path), file_format(path));
-                    failed.error = Some(format!("{error:#}"));
+                    failed.error = Some(error);
                     files.push(failed);
                 }
-            }
-        }
-        if !parsed_any {
-            if let Some(first) = files.first() {
-                anyhow::bail!(
-                    "{}",
-                    first
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "no importable files".to_string())
-                );
             }
         }
         Ok(ImportBatchPreview {
@@ -205,37 +220,18 @@ impl AppServices {
 
         // Duplicate estimate with the exact rules `INSERT OR IGNORE` applies:
         // conflicts on the existing archive or on an earlier row of this batch.
-        let all_urls: Vec<String> = parsed_files
+        let parsed_slices: Vec<&[Bookmark]> = parsed_files
             .iter()
-            .flat_map(|(_, _, bookmarks)| bookmarks.iter().map(|b| b.tweet_url.clone()))
+            .map(|(_, _, bookmarks)| bookmarks.as_slice())
             .collect();
-        let all_ids: Vec<String> = parsed_files
-            .iter()
-            .flat_map(|(_, _, bookmarks)| bookmarks.iter().map(|b| b.id.clone()))
-            .collect();
-        let (existing_urls, existing_ids) = self
-            .db
-            .existing_bookmark_keys(&all_urls, &all_ids)
-            .context("failed to count import duplicates")?;
-        let mut seen_urls = HashSet::new();
-        let mut seen_ids = HashSet::new();
+        let duplicate_counts = self.batch_duplicate_counts(&parsed_slices)?;
         let mut previews = Vec::with_capacity(parsed_files.len());
         let mut files = Vec::with_capacity(parsed_files.len() + failures.len());
         let mut batch = Vec::with_capacity(parsed_files.len());
         let mut total_duplicates = 0usize;
-        for (label, format, bookmarks) in &parsed_files {
-            let mut file_duplicates = 0usize;
-            for bookmark in bookmarks {
-                let duplicate = existing_urls.contains(&bookmark.tweet_url)
-                    || existing_ids.contains(&bookmark.id)
-                    || seen_urls.contains(&bookmark.tweet_url)
-                    || seen_ids.contains(&bookmark.id);
-                if duplicate {
-                    file_duplicates += 1;
-                }
-                seen_urls.insert(bookmark.tweet_url.clone());
-                seen_ids.insert(bookmark.id.clone());
-            }
+        for ((label, format, bookmarks), file_duplicates) in
+            parsed_files.iter().zip(duplicate_counts)
+        {
             total_duplicates += file_duplicates;
             previews.push(build_import_preview_with_duplicates(
                 Path::new(label),
@@ -300,29 +296,50 @@ impl AppServices {
             .with_context(|| format!("failed to parse import file at {}", path.display()))
     }
 
-    /// Dry-run duplicate count using the insert's conflict rules.
-    fn duplicate_count(&self, bookmarks: &[Bookmark]) -> Result<usize> {
-        let urls: Vec<String> = bookmarks.iter().map(|b| b.tweet_url.clone()).collect();
-        let ids: Vec<String> = bookmarks.iter().map(|b| b.id.clone()).collect();
+    /// Per-file duplicate counts for an ordered parsed batch, using the exact
+    /// rules `INSERT OR IGNORE` applies: a row is a duplicate when its tweet
+    /// URL or id is already in the archive or appeared earlier in the batch.
+    ///
+    /// Shared by the dry-run batch preview and the committed import so the two
+    /// cannot disagree on cross-file repeats.
+    fn batch_duplicate_counts(&self, files: &[&[Bookmark]]) -> Result<Vec<usize>> {
+        let all_urls: Vec<String> = files
+            .iter()
+            .flat_map(|bookmarks| bookmarks.iter().map(|bookmark| bookmark.tweet_url.clone()))
+            .collect();
+        let all_ids: Vec<String> = files
+            .iter()
+            .flat_map(|bookmarks| bookmarks.iter().map(|bookmark| bookmark.id.clone()))
+            .collect();
         let (existing_urls, existing_ids) = self
             .db
-            .existing_bookmark_keys(&urls, &ids)
+            .existing_bookmark_keys(&all_urls, &all_ids)
             .context("failed to count import duplicates")?;
         let mut seen_urls = HashSet::new();
         let mut seen_ids = HashSet::new();
-        let mut duplicates = 0usize;
-        for bookmark in bookmarks {
-            if existing_urls.contains(&bookmark.tweet_url)
-                || existing_ids.contains(&bookmark.id)
-                || seen_urls.contains(&bookmark.tweet_url)
-                || seen_ids.contains(&bookmark.id)
-            {
-                duplicates += 1;
+        let mut counts = Vec::with_capacity(files.len());
+        for bookmarks in files {
+            let mut duplicates = 0usize;
+            for bookmark in *bookmarks {
+                if existing_urls.contains(&bookmark.tweet_url)
+                    || existing_ids.contains(&bookmark.id)
+                    || seen_urls.contains(&bookmark.tweet_url)
+                    || seen_ids.contains(&bookmark.id)
+                {
+                    duplicates += 1;
+                }
+                seen_urls.insert(bookmark.tweet_url.clone());
+                seen_ids.insert(bookmark.id.clone());
             }
-            seen_urls.insert(bookmark.tweet_url.clone());
-            seen_ids.insert(bookmark.id.clone());
+            counts.push(duplicates);
         }
-        Ok(duplicates)
+        Ok(counts)
+    }
+
+    /// Dry-run duplicate count using the insert's conflict rules.
+    fn duplicate_count(&self, bookmarks: &[Bookmark]) -> Result<usize> {
+        let counts = self.batch_duplicate_counts(&[bookmarks])?;
+        Ok(counts.first().copied().unwrap_or(0))
     }
 }
 

@@ -494,6 +494,13 @@ mod tests {
     }
 
     #[test]
+    fn symbol_only_input_translates_to_empty() {
+        assert_eq!(to_fts_match("\""), "");
+        assert_eq!(to_fts_match("AND"), "");
+        assert_eq!(to_fts_match("OR"), "");
+    }
+
+    #[test]
     fn highlight_terms_drop_syntax_and_stopwords() {
         assert_eq!(
             highlight_terms("author:ada -spam \"graphic design\" OR art"),

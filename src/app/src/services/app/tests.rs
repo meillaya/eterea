@@ -257,6 +257,135 @@ fn preview_duplicate_count_matches_the_committed_duplicates() {
 }
 
 #[test]
+fn batch_preview_counts_cross_file_duplicates_like_the_commit() {
+    let services = AppServices::open_memory().expect("in-memory services should open");
+    let json = r#"[
+        {"tweet_url":"https://x.com/batch/status/9001","full_text":"new in both files","tweeted_at":"2024-05-01T10:00:00Z","screen_name":"batch","name":"Batch"}
+    ]"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let first = dir.path().join("first.json");
+    let second = dir.path().join("second.json");
+    std::fs::write(&first, json).expect("first fixture writes");
+    std::fs::write(&second, json).expect("second fixture writes");
+
+    // The same file selected twice, then two files carrying the same new URL:
+    // the second copy is a duplicate in both cases.
+    let repeated = services
+        .preview_import_files(&[first.clone(), first.clone()])
+        .expect("preview should parse");
+    assert_eq!(repeated.total_parsed, 2);
+    assert_eq!(repeated.total_duplicates, 1);
+    assert_eq!(repeated.files[0].duplicate_count, 0);
+    assert_eq!(repeated.files[1].duplicate_count, 1);
+
+    let across_files = services
+        .preview_import_files(&[first.clone(), second.clone()])
+        .expect("preview should parse");
+    assert_eq!(across_files.total_parsed, 2);
+    assert_eq!(across_files.total_duplicates, 1);
+    assert_eq!(across_files.files[0].duplicate_count, 0);
+    assert_eq!(across_files.files[1].duplicate_count, 1);
+
+    let summary = services
+        .import_files(&[first, second])
+        .expect("import should succeed");
+    assert_eq!(summary.inserted, 1);
+    assert_eq!(summary.duplicates, 1);
+    assert_eq!(
+        summary.preview.total_duplicates, across_files.total_duplicates,
+        "preview and commit must report the same cross-file duplicate total"
+    );
+    assert_eq!(summary.files[0].inserted, 1);
+    assert_eq!(summary.files[1].duplicates, 1);
+}
+
+#[test]
+fn restoring_a_backup_snapshots_the_current_archive_first() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let archive = dir.path().join("bookmarks.db");
+    let mut services = AppServices::open(&archive).expect("disk-backed services should open");
+    let imported = services
+        .import_content("sample.json", sample_json())
+        .expect("json import should succeed");
+    assert_eq!(imported, 3);
+
+    // Five copies fill the backup pool; the next snapshot prunes the oldest.
+    for _ in 0..5 {
+        services.backup_now().expect("manual backup");
+    }
+    let backups = services.backup_list().expect("backup list");
+    assert_eq!(backups.len(), 5);
+    let chosen = std::path::PathBuf::from(backups.last().expect("oldest backup").path.clone());
+
+    let page = services.list_bookmarks(0, 10).expect("seed page");
+    let target = page.items[0].id.clone();
+    assert!(services.delete_bookmark(&target).expect("delete"));
+    assert_eq!(
+        services.list_bookmarks(0, 10).expect("page").total,
+        2,
+        "the live archive now differs from every backup"
+    );
+    let known: std::collections::HashSet<String> =
+        backups.iter().map(|backup| backup.path.clone()).collect();
+
+    let summary = services
+        .restore_backup(&chosen)
+        .expect("restore should succeed even when the snapshot prunes the chosen copy");
+    assert_eq!(summary.bookmarks, 3, "the chosen backup was restored");
+
+    let after = services.backup_list().expect("backup list after restore");
+    let safety = after
+        .iter()
+        .find(|backup| !known.contains(&backup.path))
+        .expect("restore must write a safety snapshot of the live archive");
+    let snapshot =
+        AppServices::open(std::path::Path::new(&safety.path)).expect("safety snapshot opens");
+    assert_eq!(
+        snapshot.list_bookmarks(0, 10).expect("snapshot page").total,
+        2,
+        "the safety snapshot holds the pre-restore archive"
+    );
+}
+
+#[test]
+fn a_failed_restore_still_snapshots_the_current_archive() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let archive = dir.path().join("bookmarks.db");
+    let mut services = AppServices::open(&archive).expect("disk-backed services should open");
+    services
+        .import_content("sample.json", sample_json())
+        .expect("json import should succeed");
+    let before = services.backup_list().expect("backup list");
+
+    let error = services
+        .restore_backup(&dir.path().join("not-a-backup.db"))
+        .expect_err("a missing backup cannot be restored");
+    assert!(
+        error.to_string().to_lowercase().contains("backup"),
+        "unexpected restore error: {error}"
+    );
+    let after = services
+        .backup_list()
+        .expect("backup list after failed restore");
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "the failed restore still wrote one safety snapshot"
+    );
+    let safety = after
+        .iter()
+        .find(|backup| !before.iter().any(|old| old.path == backup.path))
+        .expect("new safety snapshot");
+    let snapshot =
+        AppServices::open(std::path::Path::new(&safety.path)).expect("safety snapshot opens");
+    assert_eq!(
+        snapshot.list_bookmarks(0, 10).expect("snapshot page").total,
+        3,
+        "the failed restore left the current archive in a snapshot"
+    );
+}
+
+#[test]
 fn saved_searches_persist_dedupe_and_delete() {
     use crate::types::FilterSpec;
 

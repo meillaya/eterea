@@ -364,7 +364,7 @@ cache-clear 252.4 MiB with a 0 B cache. The cold archive auto-media row varied
 while the first network image fetches are still arriving (the 300.8 MiB run had
 11.86 s user CPU against 2.7–2.9 s for the others, with the same 4.5 MiB
 14-slot cache), so the 300 MiB threshold has little headroom on a cold network
-run; warm-cache and every other row keep clear margin. The verification gates
+run; warm-cache and every other row keep clear margin. The test gates
 (workspace tests, clippy, rustfmt, doc links, the 130-case UI matrix refreshed
 against this frozen tree, and the memory rows above) were re-run on that build.
 
@@ -375,8 +375,8 @@ to exceed the soft budget rather than evict pixels the current screen still
 needs, so a transient overshoot can appear before the protected rows unmount.
 
 The remaining release gates (workspace tests, clippy, the 130/130 UI harness
-matrix, `nix build` and `nix flake check`) are owned by the verification task and
-are not re-run here; this section covers memory and the performance regressions
+matrix, `nix build` and `nix flake check`) are owned by the release-gate task
+and are not re-run here; this section covers memory and the performance regressions
 that the plan names.
 
 ### Test-only memory switches

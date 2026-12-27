@@ -174,7 +174,7 @@ A semantic build (the Nix package) adds a `semantic` chip inside the header sear
 
 ### Command palette
 
-`:` or `Ctrl/Cmd-P`. 560px wide, top 80px, centered, `bg` panel with a 1px `line` border, 2px radius. One field, one list. Commands, lowercase, no descriptions, keycaps only where a shortcut exists: feed, favorites, authors, topics, gallery, graph, calendar, import, settings, favorite, load media, copy link, open on x, clear filter, reload, repair media, cancel repair. `repair media` is the only command that touches the network after import; it reports progress in the footer and `cancel repair` (shown only while one is running) stops it. Filter with substring; arrows move; Enter runs; Esc closes. No footer hints.
+`:` or `Ctrl/Cmd-P`. 560px wide, top 80px, centered, `bg` panel with a 1px `line` border, 2px radius. One field, one list. Commands, lowercase, no descriptions, keycaps only where a shortcut exists: feed, favorites, authors, topics, gallery, graph, calendar, import, settings, favorite, load media, copy link, open on x, clear filter, reload, repair media, check availability, cancel repair. `repair media` and `check availability` are the only commands that fetch post metadata from X after import; both call X's public embed payload (`cdn.syndication.twimg.com`, no account, cookies or token) and neither runs automatically. `repair media` fills missing media and merges additive metadata; `check availability` sets or clears the unavailable flag. Each reports progress in the footer and `cancel repair` (shown only while one is running) stops it. Filter with substring; arrows move; Enter runs; Esc closes. No footer hints.
 
 ### Key sheet
 
@@ -403,4 +403,4 @@ Known deletions: `READING FEED`, `Showing 48 of 7,873 bookmarks`, `— ANALYTICS
 - Copy: `python3 scripts/copy-lint.py src` returns 0 errors.
 - Motion: durations within section 5; reduced motion snaps; no animation on first frame.
 - Accessibility: every route's accessibility tree passes the harness; contrast tokens pass.
-- Performance and verification gates from the implementation plan.
+- Performance and quality gates from the implementation plan.

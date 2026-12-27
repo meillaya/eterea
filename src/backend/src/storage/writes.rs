@@ -516,6 +516,7 @@ impl Database {
         }
 
         if !bookmark.tags.is_empty() {
+            let mut tags_changed = false;
             for tag in &bookmark.tags {
                 let tag_id = match statements.tag_ids.get(tag).copied() {
                     Some(tag_id) => tag_id,
@@ -528,9 +529,13 @@ impl Database {
                         tag_id
                     }
                 };
-                statements
+                if statements
                     .bookmark_tag
-                    .execute(params![existing_id, tag_id])?;
+                    .execute(params![existing_id, tag_id])?
+                    > 0
+                {
+                    tags_changed = true;
+                }
             }
             self.conn.execute(
                 r#"UPDATE bookmarks_search_docs
@@ -546,6 +551,9 @@ impl Database {
                    WHERE bookmark_id = ?1"#,
                 params![existing_id],
             )?;
+            if tags_changed {
+                self.queue_embedding(&existing_id)?;
+            }
         }
 
         if existing_has_media == 0 && !bookmark.media.is_empty() {
@@ -915,6 +923,25 @@ mod tests {
             history_before,
             "a no-op import must not add a history event"
         );
+    }
+
+    #[test]
+    fn duplicate_tag_enrichment_queues_the_post_for_embedding() {
+        let db = Database::open_memory().unwrap();
+        let sparse = bookmark("1", "rust");
+        let id = sparse.id.clone();
+        db.insert_bookmarks(&[sparse]).unwrap();
+        for queued in db.pending_embeddings(10).unwrap() {
+            db.store_embedding(&queued, "m1", &[1.0, 0.0]).unwrap();
+        }
+        assert_eq!(db.pending_embedding_count().unwrap(), 0);
+
+        // The same tweet with an extra tag merges into the existing row.
+        let mut enriched = bookmark("1", "rust");
+        enriched.tags.push("systems".to_string());
+        assert_eq!(db.insert_bookmarks(&[enriched]).unwrap(), 0);
+        assert_eq!(db.pending_embeddings(10).unwrap(), vec![id]);
+        assert_eq!(db.pending_embedding_count().unwrap(), 1);
     }
 
     #[test]

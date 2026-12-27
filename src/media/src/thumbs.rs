@@ -21,6 +21,7 @@ use image::imageops::FilterType;
 use image::{ImageFormat, ImageReader};
 
 use crate::digest::hex_encode;
+use crate::image_decode::decode_limits;
 
 /// Stable identity tag for thumbnail file names.
 const THUMB_TAG: &[u8] = b"eterea-media-thumbs-v1\0";
@@ -134,18 +135,30 @@ fn is_jpeg(bytes: &[u8]) -> bool {
 ///
 /// Only the first frame of an animated source is used, and alpha is discarded:
 /// the wall draws pictures, not transparency. An image already smaller than
-/// [`THUMB_SIDE`] is kept at its own size rather than enlarged.
+/// [`THUMB_SIDE`] is kept at its own size rather than enlarged. The source
+/// decode uses the crate's shared dimension and allocation limits; an
+/// oversized or undecodable source returns `None` so the caller keeps the
+/// source bytes.
+///
+/// AVIF is accepted by the URL/MIME gate but this crate's `image` dependency is
+/// built without an AVIF decoder. AVIF is therefore rejected explicitly here
+/// and the wall keeps the source bytes; it is not silently treated as a corrupt
+/// image.
 pub fn make_thumbnail(source: &[u8]) -> Option<Vec<u8>> {
-    let reader = ImageReader::new(Cursor::new(source))
+    let mut reader = ImageReader::new(Cursor::new(source))
         .with_guessed_format()
         .ok()?;
     let format = reader.format()?;
+    if format == ImageFormat::Avif {
+        return None;
+    }
     if !matches!(
         format,
         ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif
     ) {
         return None;
     }
+    reader.limits(decode_limits());
     let decoded = reader.decode().ok()?;
     let (width, height) = (decoded.width().max(1), decoded.height().max(1));
     let scaled = if width.max(height) > THUMB_SIDE {
@@ -196,6 +209,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::{is_jpeg, make_thumbnail, MediaThumbs, THUMB_SIDE};
+    use crate::test_support::{avif_header, png_bytes};
 
     fn png(width: u32, height: u32, colour: [u8; 3]) -> Vec<u8> {
         let mut image = image::RgbImage::new(width, height);
@@ -232,6 +246,20 @@ mod tests {
     #[test]
     fn an_unreadable_source_has_no_thumbnail() {
         assert!(make_thumbnail(b"not an image").is_none());
+    }
+
+    #[test]
+    fn oversized_dimensions_are_rejected_by_the_shared_decode_limits() {
+        let source = png_bytes(crate::image_decode::MAX_DECODE_EDGE + 1, 1, [1, 2, 3, 255]);
+        assert!(
+            make_thumbnail(&source).is_none(),
+            "a source wider than MAX_DECODE_EDGE must not be decoded"
+        );
+    }
+
+    #[test]
+    fn avif_explicitly_falls_back_without_a_thumbnail() {
+        assert!(make_thumbnail(&avif_header(1200, 800)).is_none());
     }
 
     #[test]

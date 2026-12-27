@@ -6,16 +6,14 @@
 //! text query are not part of the fusion yet, so a filtered feed falls back to
 //! the normal keyword path.
 
+use super::semantic_fusion::fuse_page;
 use super::AppServices;
 use crate::types::BookmarkPage;
 use anyhow::{anyhow, bail, Context, Result};
 use eterea_core::semantic_model::{default_model_paths, Embedder};
 use eterea_core::siglip_model::{self, SiglipText, SIGLIP_MODEL_NAME};
-use eterea_core::{
-    BookmarkQuery, DEFAULT_MODEL, HYBRID_CANDIDATES, IMAGE_MIN_SIMILARITY, IMAGE_WEIGHT,
-    RRF_RANK_CONSTANT, SEMANTIC_WEIGHT,
-};
-use eterea_logic::semantic::{rank_rows, reciprocal_rank_fusion_many};
+use eterea_core::{BookmarkQuery, DEFAULT_MODEL, HYBRID_CANDIDATES, IMAGE_MIN_SIMILARITY};
+use eterea_logic::semantic::rank_rows;
 use std::path::PathBuf;
 
 /// Posts scanned for tag-neighbour suggestions before taking the closest.
@@ -379,9 +377,11 @@ impl AppServices {
 
     /// Hybrid keyword + vector page for a text query.
     ///
-    /// Fusion currently runs over the top 200 candidates from each side, so the
-    /// reported total is capped there; the plain keyword path has the exact
-    /// total and remains the default.
+    /// Each side contributes up to [`HYBRID_CANDIDATES`] candidates and fusion
+    /// runs over that whole bounded union, so `total` is the union size (at
+    /// most three sides' candidates) for every page and is not an exact
+    /// archive-wide match count. The plain keyword path has the exact total and
+    /// remains the default.
     pub fn semantic_page(&self, query: &BookmarkQuery) -> Result<BookmarkPage> {
         let text = query.query.as_deref().unwrap_or("").trim();
         let has_other_filters = query.tag.is_some()
@@ -440,23 +440,7 @@ impl AppServices {
         if debug {
             eprintln!("semantic: images ranked {}", images.len());
         }
-        let wanted = query.offset.saturating_add(query.limit);
-        let fused = reciprocal_rank_fusion_many(
-            &[
-                (&keyword, 1.0),
-                (&semantic, SEMANTIC_WEIGHT),
-                (&images, IMAGE_WEIGHT),
-            ],
-            RRF_RANK_CONSTANT,
-            wanted,
-        );
-        let total = fused.len() as i64;
-        let page_ids: Vec<String> = fused
-            .into_iter()
-            .skip(query.offset)
-            .take(query.limit)
-            .map(|(id, _)| id)
-            .collect();
+        let (total, page_ids) = fuse_page(&keyword, &semantic, &images, query);
         let mut items = self
             .db
             .bookmarks_by_ids(&page_ids)

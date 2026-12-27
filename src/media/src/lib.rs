@@ -26,8 +26,10 @@
 //!
 //! HTTP goes through `ureq` with rustls, no cookie jar (the crate is compiled
 //! without the `cookies` feature), no `Referer` header, a stable user agent, a
-//! 20 second timeout, a 32 MiB image response cap, and at most four validated
-//! redirect hops.
+//! 20 second connect/header/read-stall timeout, a 32 MiB image response cap,
+//! and at most four validated redirect hops. Video bodies are not capped by
+//! the stall timeout alone: each bounded exchange has a wall-clock budget
+//! derived from its byte cap, so a large video can finish on a slow link.
 //!
 //! Images use an opt-in, bounded, SHA-256-addressed disk cache. A caller that
 //! wants the archive to keep working offline can also supply a
@@ -145,7 +147,9 @@ pub fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
 /// Maximum bytes accepted for a single image response: 32 MiB.
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Per-exchange HTTP timeout used by the media worker pool and video downloads.
+/// Per-I/O HTTP timeout (connect, response headers, and each body read) used by
+/// the media worker pool and video downloads. Video bodies additionally get an
+/// explicit wall-clock budget per bounded exchange.
 pub const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Maximum number of validated redirect hops followed per request.

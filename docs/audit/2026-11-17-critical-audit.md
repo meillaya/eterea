@@ -32,7 +32,7 @@ unread queue).
 | Dimension | Assessment |
 | --- | --- |
 | Architecture and boundaries | Strong. One service boundary (`AppServices` + `StoreHandle`), pure logic crates, local-first, no account/server, media bytes never in SQLite. |
-| Verification honesty | Strong. Verus/Kani/Miri/fuzz/UI matrix are scoped in `verification/COVERAGE.md` with explicit non-claims. Two claims are now stale and are fixed here (COVERAGE test counts, SPEC key-sheet generation). |
+| Verification honesty | Strong. The pure-crate, fuzz and UI checks at audit time were scoped with explicit non-claims. Two claims are now stale and are fixed here (coverage test counts, key-sheet generation). |
 | Reader core loop | **Was broken in four places**, all user-visible and all fixed here: pagination, rhythm, search discoverability, search completeness. |
 | Data safety | **Weakest area.** Import parser silent field loss and millisecond-epoch corruption are P1; there is no backup, integrity check, trash or multi-step undo. A single `bookmarks.db` is the whole archive. |
 | Media robustness | **Fixed P1s here:** failed video decode no longer respawns ffmpeg forever; image MIME policy is enforced; queue overflow retries instead of blacklisting. Large-video downloads still cannot survive a slow link (20 s whole-body budget, no Range). |
@@ -88,7 +88,7 @@ tests and headless captures. The user-reported defects are marked **user**.
 | --- | --- | --- |
 | B-media-1 P1 | A feed page enqueued up to 48 avatars + 48×20 media into a 64-slot queue; `QueueFull` was treated as a permanent per-key failure, so everything after ~64 slots stayed blank for the session. | `images.rs` now defers `QueueFull` keys and re-drives them from `poll`; only terminal errors reach the failed set. Clearing the cache also resets in-memory slots and re-requests media. |
 | B-media-2 P1 | Undecodable video + always-looping playback = unbounded ffmpeg respawn loop, exit status ignored, stderr discarded, no error surfaced. | Decoder stderr piped and drained; child reaped; non-zero exit or zero frames becomes `MediaError::DecodeFailed` (`PlaybackEvent::Failed`), which breaks the loop before any respawn. 8 new regression tests including a real-ffmpeg garbage fixture and spawn-count assertions. |
-| B-media-4 P2 | The image MIME allowlist (`is_image_mime`, SPEC INV-MED-09) had no production caller. | `HttpClient::fetch_bytes` rejects disallowed/missing/non-ASCII content types with `UnsupportedType` before reading the body; video downloads get a documented progressive-MP4 gate. |
+| B-media-4 P2 | The image MIME allowlist (`is_image_mime`) had no production caller. | `HttpClient::fetch_bytes` rejects disallowed/missing/non-ASCII content types with `UnsupportedType` before reading the body; video downloads get a documented progressive-MP4 gate. |
 | B-media-7 partial | Video cache had no integrity metadata. | Content-Length mismatch is rejected and `sync_all()` runs before success; per-entry digest remains open. |
 
 ### 2.4 Backend data-integrity fixes (delegated workstream, `src/backend`)
@@ -362,9 +362,8 @@ the explicit `retry media` command still re-requests the page.
 - `CHANGELOG.md`: new Unreleased entries; stale Dioxus/dashboard lines replaced
   with the Rune shell reality.
 - `docs/architecture.md`: schema version 3 and the migration-v3 reason.
-- `verification/COVERAGE.md`, `docs/operations/release-readiness.md`,
-  `docs/verification/formal-verification.md`, `verification/README.md`:
-  UI-matrix and media-test counts corrected (128 captures, 101+16 media tests).
+- `docs/operations/release-readiness.md`: UI-matrix and media-test counts
+  corrected (128 captures, 101+16 media tests).
 
 ---
 
@@ -382,7 +381,7 @@ the raw files carry reproduction recipes, confidence and effort.
 | B-CD-3 | P1 | **Fixed in this pass.** Magnitude + plausibility policy; ms epochs import at the true date and Calendar stays usable. |
 | B-CD-4 | P1 | **Search is chronological and capped.** 48 newest matches, never `bm25`-ranked (`filtered_queries.rs:114-155`); quote text, alt text and link targets are not in the FTS columns. *Pagination fixed in this pass; relevance ordering and FTS coverage are the follow-up.* |
 | B-CD-5 | P2 | Preview duplicate counts ≠ import duplicates skipped (in-file and cross-file repeats). |
-| B-CD-6 | P2 | Malformed rows are silently dropped by every parser; batch accounting has no error count (INV-DATA-04). |
+| B-CD-6 | P2 | Malformed rows are silently dropped by every parser; batch accounting has no error count. |
 | B-CD-7 | P2 | Deleting bookmarks never prunes orphan tags: ghost topics, inflated counts, orphaned tag colors. |
 | B-CD-8 | P2 | `bulk_set_read` counts matched rows, not changed rows. |
 | B-CD-9 | P2 | Unicode tag folding disagrees between Rust and SQLite NOCASE; `Remove` can report success (and journal history) while changing nothing, so undo lies. |
@@ -532,11 +531,11 @@ Still open, with citations:
 | README/SPEC "X archive" import | Accepts `.csv/.json/.js` only; the `.zip` an X export arrives as is rejected (no zip dependency). | `app.rs` file picker filter; product findings U-PUX-7 |
 | Import SPEC "progress, cancel, Escape cancels" | No cancel command; Escape leaves the route and the import commits. | `src/app/src/store.rs` Command enum (B-app-store-2) |
 | "The key sheet ... cannot drift" | Already drifted (u/r inverted before this pass; g/G absent). | `findings-desktop.md` B-DSK-5 |
-| COVERAGE "57 unit + 7 public-API" media tests | **Fixed**: 97 + 16 after this pass. | `verification/COVERAGE.md` |
-| COVERAGE "dedup runtime-validated" | **Partly fixed**: array-JSON equality and ms-epoch tests were added; in-file duplicate accounting still differs between preview and import (B-CD-5). | `COVERAGE.md` import table |
+| Coverage table "57 unit + 7 public-API" media tests | **Fixed**: 97 + 16 after this pass. | `docs/operations/release-readiness.md` |
+| Coverage table "dedup runtime-validated" | **Partly fixed**: array-JSON equality and ms-epoch tests were added; in-file duplicate accounting still differs between preview and import (B-CD-5). | `docs/operations/release-readiness.md` |
 | README "no account and no server" (still true) vs architecture "Dioxus shell" history | CHANGELOG's Dioxus lines were stale (fixed here); no runtime issue. | `CHANGELOG.md` |
 
-The verification *statements* are otherwise unusually honest: COVERAGE
+The testing *statements* are otherwise unusually honest: the coverage table
 explicitly does not claim whole-app verification, and the release-readiness
 page lists the unproven parts (live GUI, unsigned tarball, hosted CI run). Two
 process notes: the UI harness needed a regeneration after this pass's
@@ -559,8 +558,8 @@ cannot prove real-GPU text shaping or input-device behaviour.
 
 Residual risks from this pass: pagination is offset-based without a server
 snapshot, so an import/undo mid-scroll can still duplicate or skip a row
-(B-app-store-1/4); the new image Content-Type gate is strict by design
-(INV-MED-09), so an image host that omits or lies about its type now fails
+(B-app-store-1/4); the new image Content-Type gate is strict by design, so an
+image host that omits or lies about its type now fails
 rather than silently decoding; the decoder-failure stderr tail contains the
 local cache digest path, never a URL; the video cache still has no per-entry
 digest; feed rhythm and the footer hint are intentional SPEC deltas documented

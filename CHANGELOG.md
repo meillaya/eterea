@@ -36,8 +36,8 @@ has actually been captured.
   `ETEREA_EMBED_MODEL`/`ETEREA_EMBED_TOKENIZER`, and
   `docs/design/semantic-search.md` has the measurements. Default builds are
   unchanged and do not compile ONNX Runtime.
-- The archive schema is now v9, with the storage half of the optional semantic
-  index: `post_embeddings` holds one vector per bookmark keyed by model name,
+- The archive schema is now v10. Schema v9 added the storage half of the
+  optional semantic index: `post_embeddings` holds one vector per bookmark keyed by model name,
   `embedding_queue` is kept fed by triggers on bookmark and quoted-post text,
   and opening an existing archive queues its bookmarks once while leaving posts
   that already carry a vector out. `Database` can store, load and rank vectors
@@ -48,6 +48,11 @@ has actually been captured.
   a release hybrid search takes 17.9 ms. No model runtime or desktop surface
   ships yet; the embedder that fills the queue is the next step, and the design
   and measurements are in `docs/design/semantic-search.md`.
+- Schema v10 adds the media index: `media_analysis`, `media_embeddings`,
+  `media_palette_queue` and `media_embedding_queue` cover palette/hue analysis
+  for the colour gallery and optional image embeddings, keyed to the media row
+  rather than the cache path. Triggers feed both queues for new media and URL
+  updates, and opening an older archive queues every existing media row once.
 - A `release-fast` profile now exists for local performance checks. It inherits
   the shipped `release` settings and swaps fat LTO and one codegen unit for thin
   LTO and sixteen, which took a cold desktop build from 5 min 44 s to 1 min 42 s

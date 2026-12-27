@@ -84,7 +84,7 @@ size.
 | Scenes: `detail`, `selected`, `quote`, `video`, `hidden`, `palette`, `keys`, `searching`, `lightbox`, `repair`, `note`, `filters`, `saved`, `unavailable`, `trash` | 15 x 3 sizes x 2 themes = **90** | `ETEREA_DEMO=1`, bundled demo deck, no database, no network |
 | Routes: `feed`, `authors`, `topics`, `graph`, `gallery`, `calendar`, `import`, `settings`, `detail` | 9 x 1 size x 2 themes = **18** | main temp archive + `ETEREA_ROUTE` |
 | Route sets: `data/empty/history` (empty archive) and `data/carousel/feed` (twenty-media archive) | 2 x 2 themes = **4** | secondary temp archives + `ETEREA_ROUTE` |
-| Scripts: 14 `--script` interactions (export sheet, selection bar, carousel pages 1-2, keys sheet, search field, mouse back, authors filter, click-to-open, feed return, calendar year/week, delete-then-graph, delete-then-calendar) | 6 x 2 themes + 8 x 1 theme = **20** | main/carousel/script-only archives + Rune `--script` |
+| Scripts: 18 `--script` interactions (export sheet, selection bar, carousel pages 1-2, keys sheet, search field, mouse back, authors filter, click-to-open, feed return, calendar year/week, delete-then-graph, delete-then-calendar, tag rename, tag prune, tag suggest, tag suggest apply) | 6 x 2 themes + 12 x 1 theme = **24** | main, carousel, tags and script-only archives + Rune `--script` |
 
 Sizes: `1440x900`, `1280x820`, `960x640` (the app's default, its `size`, and its
 `min_size`). Themes: `light`, `dark`, passed as `--theme`; the tree's
@@ -194,9 +194,9 @@ corrupt, if a hash/signature does not match, or if an input file changed.
 
 ## Known findings and limits
 
-- **Clipping warnings are currently zero.** The detail viewer is now a scroll
-  viewport (56 pt top / 200 pt bottom padding) so media-heavy posts stay
-  reachable at small heights. The media-heavy scenes expose a clipped
+- **One clipping site remains at the minimum window height.** The detail viewer
+  is a scroll viewport (56 pt top / 200 pt bottom padding) so media-heavy posts
+  stay reachable at small heights. The media-heavy scenes expose a clipped
   `scroll-view` (`scene/hidden/960x640`: viewport `[0, 56, 960, 584]`,
   scroll range 228.4 pt; `scene/hidden/1280x820`: range 48.4 pt;
   `scene/video/960x640`: range 2.3 pt), so the overflow sites the harness
@@ -204,9 +204,12 @@ corrupt, if a hash/signature does not match, or if an input file changed.
   window) are now inside a scrolling ancestor with a `clips` state and are no
   longer reported. The old 960 px date-rail clipping is gone too: the 740 pt
   detail content keeps `detail`/`quote`/`video`/`hidden` rails inside the
-  window. The full matrix run reports **0 clipping warnings**; `--strict` would
-  fail on any new one. These captures show the top of the viewer, not the
-  bottom after scrolling (the tree carries the scroll range and
+  window. A full 136-case run on 2026-12-27 matched every image and tree golden
+  and reported two clipping warnings, both `scene/keys/960x640/{light,dark}`:
+  the 713 pt keyboard-shortcut panel extends above the 640 pt window. The
+  default run passes with those warnings; `--strict` fails the two cases.
+  These captures show the top of the viewer, not the bottom after scrolling
+  (the tree carries the scroll range and
   `scroll-up`/`scroll-down`/`set-scroll-offset` actions; scrolling itself is
   not scripted).
 - **`ETEREA_HIDE_MEDIA` does not affect demo scenes.** Demo setup marks every
@@ -240,7 +243,7 @@ corrupt, if a hash/signature does not match, or if an input file changed.
   code, not a silent pass.
 - **Cost.** Each capture is a full offscreen app launch (debug build, GPU init,
   virtual frames): roughly 17-18 s for a demo scene and 2-5 s for a
-  database/script route; the full 132-case matrix takes ~140-160 s on this host
+  database/script route; the full 136-case matrix takes ~140-160 s on this host
   with the default 8 workers (plus the cargo build). The debug `eterea` binary
   is ~650 MB.
 - **copy-lint scope.** It lints the aggregate of accessibility and paint text

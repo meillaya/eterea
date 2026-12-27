@@ -3,10 +3,14 @@
 Standalone cargo-fuzz crate. It is not a member of the root workspace.
 
 ```bash
-bash scripts/verify/fuzz.sh                 # 10 s per target
-FUZZ_TIME=30 bash scripts/verify/fuzz.sh    # longer local run
-bash scripts/verify/fuzz.sh url_policy      # one target
+bash scripts/fuzz/fuzz.sh                 # 10 s per target
+FUZZ_TIME=30 bash scripts/fuzz/fuzz.sh    # longer local run
+bash scripts/fuzz/fuzz.sh url_policy      # one target
 ```
+
+Install the pinned nightly toolchain and cargo-fuzz once with
+`bash scripts/fuzz/install.sh`; see
+[`../scripts/fuzz/README.md`](../scripts/fuzz/README.md).
 
 The script keeps the working corpus under `.tools/fuzz-corpus/`, artifacts
 under `fuzz/artifacts/`, and the compiler temp dir under `.tools/tmp/`, so a run
@@ -20,8 +24,10 @@ Targets:
   for the scheme (RFC 3986).
 - `import_text`: arbitrary UTF-8 into the JSON, archive-JS and CSV entry points.
   Malformed input must return an error, not panic. This target found F-5, the
-  archive-JS range panic recorded in `verification/FINDINGS.md`.
+  archive-JS range panic, now regression-locked by
+  `malformed_archive_wrapper_is_an_error_not_a_panic` in
+  `src/backend/src/ingestion/json_parser.rs`.
 
-CI runs a 5 s-per-target smoke step in the `verification` job. A crash writes to
+CI runs a 5 s-per-target smoke step in the `fuzz` job. A crash writes to
 `fuzz/artifacts/` and fails the job; the input is then minimized with
 `cargo fuzz tmin` and added to the regression tests before the fix.

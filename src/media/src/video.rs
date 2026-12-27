@@ -64,8 +64,9 @@ impl VideoJob {
         self
     }
 
-    /// Override the per-exchange timeout. A zero duration falls back to
-    /// [`HTTP_TIMEOUT`].
+    /// Override the per-I/O (connect, header, read-stall) timeout. A zero
+    /// duration falls back to [`HTTP_TIMEOUT`]. The body's wall-clock budget is
+    /// derived from the byte cap, not this timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = if timeout.is_zero() {
             HTTP_TIMEOUT
@@ -90,7 +91,7 @@ impl VideoJob {
         self.max_bytes
     }
 
-    /// The per-exchange timeout applied to the download.
+    /// The per-I/O timeout applied to the download.
     pub fn timeout(&self) -> Duration {
         self.timeout
     }

@@ -101,7 +101,7 @@ jobs:
       - name: Assemble release artifacts
         run: |
           set -eu
-          artifact_dir="release-artifacts/eterea-${GITHUB_REF_NAME}-${RUNNER_OS}-${RUNNER_ARCH}"
+          artifact_dir="release-artifacts"
           mkdir -p "${artifact_dir}"
           cp dist/*.tar.gz dist/*.tar.gz.sha256 "${artifact_dir}/"
           cat > "${artifact_dir}/PROVENANCE.md" <<EOF
@@ -117,7 +117,7 @@ jobs:
           - Smoke check: scripts/smoke-linux-bundle.sh under Xvfb with Mesa lavapipe (3 s)
           - Signing/notarization: not performed by this draft workflow
           EOF
-          (cd "${artifact_dir}" && sha256sum * > SHA256SUMS.txt)
+          (cd "${artifact_dir}" && sha256sum *.tar.gz *.sha256 PROVENANCE.md > SHA256SUMS.txt)
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v7
@@ -139,6 +139,7 @@ jobs:
             release-artifacts/*.tar.gz \
             release-artifacts/*.sha256 \
             release-artifacts/SHA256SUMS.txt \
+            release-artifacts/PROVENANCE.md \
             --draft \
             --title "eterea ${GITHUB_REF_NAME}" \
             --notes "Draft release generated from ${GITHUB_SHA}. The bundle contains collected runtime libraries, a desktop entry, hicolor icons, PROVENANCE.md and SHA256SUMS. Packaging: scripts/package-linux-release.sh. Smoke: scripts/smoke-linux-bundle.sh under Xvfb with Mesa lavapipe. Not a whole-app verification artifact."

@@ -18,7 +18,9 @@
 //! Concurrent callers that ask for the same URL share one download: the leader
 //! fetches, the followers wait for its result. A cancelled waiter returns
 //! [`MediaError::Cancelled`] immediately; the leader's download continues for
-//! the other waiters unless it is cancelled too.
+//! the other waiters unless the leader's owner cancels it. A live follower that
+//! wakes to the leader's cancellation re-elects itself as a new leader instead
+//! of inheriting the leader's failure.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -299,46 +301,43 @@ impl VideoCache {
             return Err(MediaError::TooLarge);
         }
         let key = sha256(url.as_bytes());
-        if let Some(hit) = self.lookup(&key) {
-            return Ok(hit);
-        }
-
-        let (slot, leader) = {
-            let mut inflight = self
-                .inflight
-                .lock()
-                .expect("video cache in-flight lock poisoned");
-            match inflight.get(&key) {
-                Some(slot) => (Arc::clone(slot), false),
-                None => {
-                    let slot = Arc::new(DownloadSlot::default());
-                    inflight.insert(key, Arc::clone(&slot));
-                    (slot, true)
+        loop {
+            if let Some(hit) = self.lookup(&key) {
+                return Ok(hit);
+            }
+            let (slot, leader) = {
+                let mut inflight = self
+                    .inflight
+                    .lock()
+                    .expect("video cache in-flight lock poisoned");
+                match inflight.get(&key) {
+                    Some(slot) => (Arc::clone(slot), false),
+                    None => {
+                        let slot = Arc::new(DownloadSlot::default());
+                        inflight.insert(key, Arc::clone(&slot));
+                        (slot, true)
+                    }
+                }
+            };
+            if !leader {
+                match wait_for_download(&slot, cancel) {
+                    Ok(video) => return Ok(video),
+                    // The leader's owner cancelled the shared download, but
+                    // this caller is still live: loop back and elect a new
+                    // leader (or join whichever caller wins the race).
+                    Err(MediaError::Cancelled) if !cancel.load(Ordering::Relaxed) => continue,
+                    Err(error) => return Err(error),
                 }
             }
-        };
-
-        if !leader {
-            return wait_for_download(&slot, cancel);
+            let guard = LeaderGuard {
+                cache: self,
+                key,
+                slot: Arc::clone(&slot),
+                released: false,
+            };
+            let result = self.download(url, max_bytes, cancel, key);
+            return guard.publish(result);
         }
-
-        let guard = LeaderGuard {
-            cache: self,
-            key,
-            slot: Arc::clone(&slot),
-            released: false,
-        };
-        let result = self.download(url, max_bytes, cancel, key);
-        {
-            let mut done = slot
-                .result
-                .lock()
-                .expect("video cache download slot lock poisoned");
-            *done = Some(result.clone());
-        }
-        slot.ready.notify_all();
-        drop(guard);
-        result
     }
 
     fn lookup(&self, key: &[u8; 32]) -> Option<CachedVideo> {
@@ -495,11 +494,42 @@ struct LeaderGuard<'a> {
 }
 
 impl LeaderGuard<'_> {
+    /// Unregister this leader and publish its result to waiting followers.
+    fn publish(
+        mut self,
+        result: Result<CachedVideo, MediaError>,
+    ) -> Result<CachedVideo, MediaError> {
+        self.released = true;
+        // Remove the in-flight marker before publishing the result: a follower
+        // that observes a cancelled leader and retries must start a fresh
+        // download rather than immediately rejoin this finished slot.
+        self.cache
+            .inflight
+            .lock()
+            .expect("video cache in-flight lock poisoned")
+            .remove(&self.key);
+        {
+            let mut done = self
+                .slot
+                .result
+                .lock()
+                .expect("video cache download slot lock poisoned");
+            *done = Some(result.clone());
+        }
+        self.slot.ready.notify_all();
+        result
+    }
+
     fn release(&mut self) {
         if self.released {
             return;
         }
         self.released = true;
+        self.cache
+            .inflight
+            .lock()
+            .expect("video cache in-flight lock poisoned")
+            .remove(&self.key);
         let mut done = self
             .slot
             .result
@@ -510,11 +540,6 @@ impl LeaderGuard<'_> {
         }
         drop(done);
         self.slot.ready.notify_all();
-        self.cache
-            .inflight
-            .lock()
-            .expect("video cache in-flight lock poisoned")
-            .remove(&self.key);
     }
 }
 
@@ -811,6 +836,103 @@ mod tests {
         );
     }
 
+    /// Mirrors the real client's cleanup policy: a retryable failure keeps the
+    /// partial bytes for the next attempt, while a terminal failure deletes
+    /// them. The cache must therefore own the retry loop and resume from the
+    /// bytes the previous attempt left on disk.
+    struct HttpClientShapedFetcher {
+        calls: AtomicUsize,
+        offsets: Mutex<Vec<u64>>,
+    }
+
+    impl VideoFetcher for HttpClientShapedFetcher {
+        fn fetch_to(
+            &self,
+            url: &str,
+            destination: &Path,
+            max_bytes: u64,
+            cancel: &AtomicBool,
+        ) -> Result<u64, MediaError> {
+            self.fetch_to_resuming(url, destination, max_bytes, cancel, 0)
+        }
+
+        fn fetch_to_resuming(
+            &self,
+            _url: &str,
+            destination: &Path,
+            _max_bytes: u64,
+            _cancel: &AtomicBool,
+            resume_from: u64,
+        ) -> Result<u64, MediaError> {
+            use std::io::Write;
+
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.offsets
+                .lock()
+                .expect("resume offsets lock")
+                .push(resume_from);
+            let result = match resume_from {
+                0 => {
+                    std::fs::write(destination, b"abcd").map_err(|_| MediaError::Io)?;
+                    Err(MediaError::Connection)
+                }
+                4 => {
+                    let mut file = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(destination)
+                        .map_err(|_| MediaError::Io)?;
+                    file.write_all(b"efgh").map_err(|_| MediaError::Io)?;
+                    Err(MediaError::Connection)
+                }
+                _ => {
+                    let mut file = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(destination)
+                        .map_err(|_| MediaError::Io)?;
+                    file.write_all(b"ijkl").map_err(|_| MediaError::Io)?;
+                    Ok(12)
+                }
+            };
+            match result {
+                Ok(bytes) => Ok(bytes),
+                // Retryable: leave the partial file in place.
+                Err(error @ (MediaError::Connection | MediaError::Timeout)) => Err(error),
+                // Terminal: the real client deletes the partial.
+                Err(error) => {
+                    let _ = std::fs::remove_file(destination);
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resume_works_with_the_real_client_cleanup_policy() {
+        let scratch = ScratchDir::new("video-cache-http-shaped-resume");
+        let fetcher = Arc::new(HttpClientShapedFetcher {
+            calls: AtomicUsize::new(0),
+            offsets: Mutex::new(Vec::new()),
+        });
+        let cache = VideoCache::open_with_fetcher(
+            VideoCacheConfig::new(scratch.path()).with_max_bytes(1024 * 1024),
+            fetcher.clone(),
+        )
+        .expect("cache");
+        let cached = cache
+            .ensure("https://video.twimg.com/http-shaped.mp4", 1024)
+            .expect("resumed download should complete");
+        assert_eq!(cached.byte_len, 12);
+        assert_eq!(
+            std::fs::read(&cached.path).expect("cached bytes"),
+            b"abcdefghijkl"
+        );
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *fetcher.offsets.lock().expect("resume offsets lock"),
+            vec![0, 4, 8]
+        );
+    }
+
     #[test]
     fn downloaded_entry_name_is_a_sha256_digest() {
         let scratch = ScratchDir::new("video-cache-digest-name");
@@ -1020,6 +1142,88 @@ mod tests {
             .join()
             .expect("leader thread")
             .expect("leader result");
+        assert_eq!(cache.stats().entries, 1);
+    }
+
+    struct ReelectFetcher {
+        calls: AtomicUsize,
+        started: Mutex<Option<Sender<()>>>,
+    }
+
+    impl VideoFetcher for ReelectFetcher {
+        fn fetch_to(
+            &self,
+            _url: &str,
+            destination: &Path,
+            _max_bytes: u64,
+            cancel: &AtomicBool,
+        ) -> Result<u64, MediaError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+            if call == 1 {
+                std::fs::write(destination, b"leader-partial").map_err(|_| MediaError::Io)?;
+                if let Some(started) = self.started.lock().expect("started lock").take() {
+                    let _ = started.send(());
+                }
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                return Err(MediaError::Cancelled);
+            }
+            std::fs::write(destination, b"follower-download").map_err(|_| MediaError::Io)?;
+            Ok(b"follower-download".len() as u64)
+        }
+    }
+
+    #[test]
+    fn cancelling_the_leader_lets_a_live_follower_download_instead() {
+        let scratch = ScratchDir::new("video-cache-reelect-leader");
+        let (started_tx, started_rx) = channel();
+        let fetcher = Arc::new(ReelectFetcher {
+            calls: AtomicUsize::new(0),
+            started: Mutex::new(Some(started_tx)),
+        });
+        let cache = Arc::new(
+            VideoCache::open_with_fetcher(
+                VideoCacheConfig::new(scratch.path()).with_max_bytes(1024 * 1024),
+                fetcher.clone(),
+            )
+            .expect("cache"),
+        );
+        let target = url("reelect-leader");
+        let leader_cancel = Arc::new(AtomicBool::new(false));
+        let follower_cancel = Arc::new(AtomicBool::new(false));
+        let leader = {
+            let cache = Arc::clone(&cache);
+            let target = target.clone();
+            let cancel = Arc::clone(&leader_cancel);
+            std::thread::spawn(move || cache.ensure_cancellable(&target, 1024, &cancel))
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader started");
+        let follower = {
+            let cache = Arc::clone(&cache);
+            let target = target.clone();
+            let cancel = Arc::clone(&follower_cancel);
+            std::thread::spawn(move || cache.ensure_cancellable(&target, 1024, &cancel))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        leader_cancel.store(true, Ordering::SeqCst);
+
+        assert_eq!(
+            leader.join().expect("leader thread"),
+            Err(MediaError::Cancelled)
+        );
+        let follower = follower
+            .join()
+            .expect("follower thread")
+            .expect("a live follower must re-elect and download");
+        assert!(!follower.from_cache);
+        assert_eq!(
+            std::fs::read(&follower.path).expect("follower bytes"),
+            b"follower-download"
+        );
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
         assert_eq!(cache.stats().entries, 1);
     }
 

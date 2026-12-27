@@ -50,9 +50,10 @@ devenv shell -- cargo build -p eterea-desktop --release
 # Release-like build for local performance checks (thin LTO; much faster link)
 devenv shell -- cargo build --profile release-fast -p eterea-desktop
 
-# Verification gate (pinned tools in .tools/)
-bash scripts/verify/all.sh --strict --fast
-FUZZ_TIME=10 bash scripts/verify/fuzz.sh
+# Fuzzing and headless UI captures
+bash scripts/fuzz/install.sh
+FUZZ_TIME=10 bash scripts/fuzz/fuzz.sh
+bash scripts/ui-harness.sh
 ```
 
 Run Cargo through [cargo-gc](https://github.com/leostera/cargo-gc) when you

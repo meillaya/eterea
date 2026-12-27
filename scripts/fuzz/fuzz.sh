@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Run the cargo-fuzz targets against the pure URL policy and the import parsers.
 #
-#   scripts/verify/fuzz.sh                 # 10 s per target
-#   FUZZ_TIME=30 scripts/verify/fuzz.sh    # longer local run
-#   scripts/verify/fuzz.sh url_policy      # one target
+#   scripts/fuzz/fuzz.sh                 # 10 s per target
+#   FUZZ_TIME=30 scripts/fuzz/fuzz.sh    # longer local run
+#   scripts/fuzz/fuzz.sh url_policy      # one target
 #
-# All state stays under the workspace: .tools/target/fuzz, .tools/fuzz-corpora,
+# All state stays under the workspace: .tools/target/fuzz, .tools/fuzz-corpus,
 # .tools/cache and fuzz/artifacts. The committed seeds live in fuzz/corpus/.
 set -uo pipefail
 
@@ -16,15 +16,16 @@ source "${SCRIPT_DIR}/versions.env"
 
 TOOLS="${ROOT}/.tools"
 FUZZ_BIN="${TOOLS}/cargo-fuzz/bin/cargo-fuzz"
-NIGHTLY_BIN="${TOOLS}/rustup/toolchains/${MIRI_NIGHTLY}-x86_64-unknown-linux-gnu/bin"
+NIGHTLY_BIN="${TOOLS}/rustup/toolchains/${FUZZ_NIGHTLY}-x86_64-unknown-linux-gnu/bin"
 
 if [ ! -x "${FUZZ_BIN}" ]; then
     echo "fuzz: cargo-fuzz is not installed under ${TOOLS}" >&2
-    echo "fuzz: install it with: bash scripts/verify/install.sh fuzz" >&2
+    echo "fuzz: install it with: bash scripts/fuzz/install.sh" >&2
     exit 4
 fi
 if [ ! -x "${NIGHTLY_BIN}/cargo" ]; then
     echo "fuzz: pinned nightly is not installed under ${TOOLS}" >&2
+    echo "fuzz: install it with: bash scripts/fuzz/install.sh" >&2
     exit 4
 fi
 if [ ! -f "${ROOT}/fuzz/Cargo.toml" ]; then
@@ -37,7 +38,7 @@ export CARGO_HOME="${ROOT}/.work/cargo-home"
 export CARGO_TARGET_DIR="${TOOLS}/target/fuzz"
 export XDG_CACHE_HOME="${TOOLS}/cache"
 export TMPDIR="${TOOLS}/tmp"
-export RUSTUP_TOOLCHAIN="${MIRI_NIGHTLY}"
+export RUSTUP_TOOLCHAIN="${FUZZ_NIGHTLY}"
 export PATH="${NIGHTLY_BIN}:${TOOLS}/cargo-fuzz/bin:${PATH}"
 mkdir -p "${CARGO_TARGET_DIR}" "${XDG_CACHE_HOME}" "${TMPDIR}" "${ROOT}/fuzz/artifacts"
 

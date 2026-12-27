@@ -90,6 +90,40 @@ pub(crate) fn png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     out
 }
 
+/// A minimal AVIF container header (`ftyp` + `meta/iprp/ipco/ispe`) with the
+/// given pixel dimensions and no image payload.
+///
+/// The crate's `image` dependency has no AVIF decoder, so this fixture is for
+/// header sniffing, dimension estimates and explicit fallback tests only.
+pub(crate) fn avif_header(width: u32, height: u32) -> Vec<u8> {
+    fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8 + payload.len()).expect("fixture box fits u32");
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let mut ispe_payload = vec![0_u8; 4];
+    ispe_payload.extend_from_slice(&width.to_be_bytes());
+    ispe_payload.extend_from_slice(&height.to_be_bytes());
+    let ispe = boxed(b"ispe", &ispe_payload);
+    let ipco = boxed(b"ipco", &ispe);
+    let iprp = boxed(b"iprp", &ipco);
+    let mut meta_payload = vec![0_u8; 4];
+    meta_payload.extend_from_slice(&iprp);
+    let meta = boxed(b"meta", &meta_payload);
+
+    let mut ftyp_payload = Vec::new();
+    ftyp_payload.extend_from_slice(b"avif");
+    ftyp_payload.extend_from_slice(&0_u32.to_be_bytes());
+    ftyp_payload.extend_from_slice(b"mif1");
+    let mut out = boxed(b"ftyp", &ftyp_payload);
+    out.extend_from_slice(&meta);
+    out
+}
+
 /// A solid-colour JPEG, encoded in memory.
 pub(crate) fn jpeg_bytes(width: u32, height: u32) -> Vec<u8> {
     use image::{ExtendedColorType, ImageEncoder};

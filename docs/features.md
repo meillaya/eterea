@@ -164,7 +164,7 @@ same actions.
 - Switches between system, light and dark appearance, three text sizes, automatic
   or on-demand media, and system or reduced motion. Preferences persist.
 
-The evidence behind these claims is indexed in
-[`verification/COVERAGE.md`](../verification/COVERAGE.md): plenty of it is
-runtime validation, not proof. Feature depth is also listed as a backlog in the
+The evidence behind these claims is the workspace test suite and the
+[`headless UI matrix`](verification/ui-harness.md); it is runtime validation,
+not proof. Feature depth is also listed as a backlog in the
 [2026-11-17 critical audit](audit/2026-11-17-critical-audit.md).
